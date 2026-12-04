@@ -33,7 +33,7 @@ jobs:
     # The "Show Xcode version" step below prints the exact version used so
     # every run is traceable; if a future Xcode breaks the build, pin with
     # `sudo xcode-select -s /Applications/Xcode_<ver>.app` in that step.
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout app code
         uses: actions/checkout@v4
