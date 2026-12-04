@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import 'ruler_page.dart';
+import 'home_page.dart';
 
 void main() {
   runApp(const UniversalRulerApp());
@@ -15,7 +15,7 @@ class UniversalRulerApp extends StatelessWidget {
       title: '万能尺',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(useMaterial3: true),
-      home: const RulerPage(),
+      home: const HomePage(),
     );
   }
 }
