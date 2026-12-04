@@ -1,7 +1,7 @@
 name: universal_ruler
 description: "万能尺：屏幕尺 v1（iOS）。按 iPhone 型号查 PPI 自动校准，查不到时用银行卡校准兜底。"
 publish_to: 'none'
-version: 1.0.0+2
+version: 1.0.0+3
 
 environment:
   sdk: ^3.13.7
