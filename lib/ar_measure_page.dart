@@ -7,9 +7,15 @@ import 'package:vector_math/vector_math_64.dart' as vector;
 import 'ar_measure_model.dart';
 import 'ruler_painter.dart';
 
+/// 准星状态：没打到东西 / 打到了 / 吸住角点 / 靠上已有端点。
+enum _ReticleState { noHit, hit, cornerSnapped, endpointSnapped }
+
 /// AR 尺：照着苹果官方“测距仪”抄。
 /// 屏幕中央一个十字准星，底部圆钮按一下就在准星位置放一个点；
-/// 准星对着角点（墙边、桌角、物体边缘）时会自动小幅吸附过去并变色。
+/// 两点完成一条线段，第三个点开始量下一条，量好的线段都留在画面上；
+/// 准星对着角点（墙边、桌角、物体边缘）时会自动小幅吸附过去并变色，
+/// 新点非常趋近已有端点时会自动靠过去共用端点；
+/// 橡皮擦模式下把十字对准一条线段、按圆钮就能擦掉它。
 /// 只在真机上能跑（ARKit 需要真机摄像头和传感器，模拟器测不了）。
 class ArMeasurePage extends StatefulWidget {
   const ArMeasurePage({super.key});
@@ -27,9 +33,11 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
   String? _error;
   bool _ready = false;
 
-  /// 准星当前状态：射线有没有打到东西、落点有没有吸住角点。
-  bool _hasHit = false;
-  bool _snapped = false;
+  /// 准星当前状态，由每 300ms 的中心命中测试 + 吸附算出来。
+  _ReticleState _reticle = _ReticleState.noHit;
+
+  /// 橡皮擦模式：开着时圆钮不再放点，而是擦掉十字对准的线段。
+  bool _eraseMode = false;
   bool _placing = false;
   bool _previewInFlight = false;
   Timer? _previewTimer;
@@ -40,6 +48,12 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     _controller?.dispose();
     super.dispose();
   }
+
+  String _idleHint() => _eraseMode
+      ? '橡皮擦：把十字对准一条线段，按圆钮擦掉'
+      : (_measurement.isEmpty
+          ? '把十字对准要量的点，按下面圆钮'
+          : '再对准下一个点，按圆钮');
 
   void _onARKitViewCreated(ARKitController controller) {
     _controller = controller;
@@ -52,9 +66,7 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
           case ARTrackingState.limited:
             _hint = '移动手机，寻找有纹理的平面';
           case ARTrackingState.normal:
-            _hint = _measurement.points.isEmpty
-                ? '把十字对准要量的点，按下面圆钮'
-                : '再对准下一个点，按圆钮';
+            _hint = _idleHint();
         }
       });
     };
@@ -68,11 +80,11 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     };
     controller.onSessionInterruptionEnded = () {
       if (!mounted) return;
-      setState(() => _hint = '把十字对准要量的点，按下面圆钮');
+      setState(() => _hint = _idleHint());
     };
     setState(() => _ready = true);
     // 准星状态轮询：每 300ms 对屏幕中心做一次命中测试，
-    // 有没有打到东西、落点吸没吸住角点，都反映在准星颜色上。
+    // 有没有打到东西、落点吸没吸住角点、靠没靠上端点，都反映在准星颜色上。
     _previewTimer =
         Timer.periodic(const Duration(milliseconds: 300), (_) {
       _updateReticle();
@@ -88,14 +100,18 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     try {
       final hits = await controller.performHitTest(x: 0.5, y: 0.5);
       final snap = snapCenterHit(_toCandidates(hits));
-      final hasHit = snap != null;
-      final snapped = snap?.snapped ?? false;
+      final state = snap == null
+          ? _ReticleState.noHit
+          : findEndpointSnapTarget(
+                      snap.position, _measurement.completedEndpoints) !=
+                  null
+              ? _ReticleState.endpointSnapped
+              : snap.snapped
+                  ? _ReticleState.cornerSnapped
+                  : _ReticleState.hit;
       if (!mounted) return;
-      if (hasHit != _hasHit || snapped != _snapped) {
-        setState(() {
-          _hasHit = hasHit;
-          _snapped = snapped;
-        });
+      if (state != _reticle) {
+        setState(() => _reticle = state);
       }
     } catch (_) {
       // 偶发失败不管，下一次轮询再试。
@@ -114,8 +130,12 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     }).toList();
   }
 
-  /// 底部圆钮：在准星位置放一个点（带吸附）。
+  /// 底部圆钮：量测模式放点，橡皮擦模式擦线段。
   Future<void> _onCapturePressed() async {
+    if (_eraseMode) {
+      await _onErasePressed();
+      return;
+    }
     final controller = _controller;
     if (controller == null || !_ready || _placing) return;
     setState(() => _placing = true);
@@ -123,42 +143,99 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
       final hits = await controller.performHitTest(x: 0.5, y: 0.5);
       final snap = snapCenterHit(_toCandidates(hits));
       if (snap == null) return;
-      await _addPoint(snap.position);
+      // 先棱角吸附，再端点靠拢：离已有端点非常近就靠过去共用端点。
+      final endpoint = findEndpointSnapTarget(
+        snap.position,
+        _measurement.completedEndpoints,
+      );
+      await _addPoint(endpoint ?? snap.position);
     } finally {
       if (mounted) setState(() => _placing = false);
     }
   }
 
+  /// 橡皮擦：擦掉十字对准的那条线段，其他线段不动。
+  Future<void> _onErasePressed() async {
+    final controller = _controller;
+    if (controller == null || !_ready || _placing) return;
+    setState(() => _placing = true);
+    try {
+      final hits = await controller.performHitTest(x: 0.5, y: 0.5);
+      final best = selectBestHitIndex(hits.map((h) => h.type.name).toList());
+      if (best < 0) return;
+      final column = hits[best].worldTransform.getColumn(3);
+      final target = _measurement.findSegmentNear(
+        ArPoint(column.x, column.y, column.z),
+      );
+      if (target == null) {
+        if (mounted) setState(() => _hint = '没对准线段，挪一下十字再试');
+        return;
+      }
+      _measurement.removeSegment(target.id);
+      await _removeSegmentNodes(target.id);
+      if (mounted) {
+        setState(() {
+          _hint = _measurement.completedSegments.isEmpty
+              ? '已擦掉，画面上没有线段了'
+              : '已擦掉一条线段';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _placing = false);
+    }
+  }
+
+  Future<void> _removeSegmentNodes(int segmentId) async {
+    final controller = _controller;
+    if (controller == null) return;
+    await controller.remove('seg_${segmentId}_a');
+    await controller.remove('seg_${segmentId}_b');
+    await controller.remove('seg_${segmentId}_line');
+    await controller.remove('seg_${segmentId}_label');
+  }
+
+  /// 测量点的小白球（每次新建几何对象，两个节点不共用）。
+  ARKitNode _ballNode(ArPoint position, String name) {
+    return ARKitNode(
+      geometry: ARKitSphere(
+        radius: 0.008,
+        materials: [
+          ARKitMaterial(
+            lightingModelName: ARKitLightingModel.constant,
+            diffuse: ARKitMaterialProperty.color(Colors.white),
+          ),
+        ],
+      ),
+      position: vector.Vector3(position.x, position.y, position.z),
+      name: name,
+    );
+  }
+
+  /// 放一个点：第一个点是待定点（只画白球）；第二个点与它成段，
+  /// 画出整条线段 + 距离标签，第三个点重新开始量下一条。
   Future<void> _addPoint(ArPoint position) async {
     final controller = _controller;
-    final index = _measurement.points.length;
-    _measurement.addPoint(position);
-
-    // 点：白色小球
+    final segment = _measurement.addPoint(position);
     if (controller != null) {
-      await controller.add(
-        ARKitNode(
-          geometry: ARKitSphere(
-            radius: 0.008,
-            materials: [
-              ARKitMaterial(
-                lightingModelName: ARKitLightingModel.constant,
-                diffuse: ARKitMaterialProperty.color(Colors.white),
-              ),
-            ],
-          ),
-          position: vector.Vector3(position.x, position.y, position.z),
-          name: 'point_$index',
-        ),
-      );
-      // 线 + 距离标签：连上一个点
-      if (index > 0) {
-        final prev = _measurement.points[index - 1];
+      if (segment == null) {
+        await controller.add(_ballNode(position, 'pending_point'));
+      } else {
+        await controller.remove('pending_point');
+        await controller.add(_ballNode(segment.from, 'seg_${segment.id}_a'));
+        await controller.add(_ballNode(segment.to, 'seg_${segment.id}_b'));
         await controller.add(
           ARKitNode(
             geometry: ARKitLine(
-              fromVector: vector.Vector3(prev.x, prev.y, prev.z),
-              toVector: vector.Vector3(position.x, position.y, position.z),
+              fromVector: vector.Vector3(
+                segment.from.x,
+                segment.from.y,
+                segment.from.z,
+              ),
+              toVector: vector.Vector3(
+                segment.to.x,
+                segment.to.y,
+                segment.to.z,
+              ),
               materials: [
                 ARKitMaterial(
                   lightingModelName: ARKitLightingModel.constant,
@@ -166,22 +243,21 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                 ),
               ],
             ),
-            name: 'line_$index',
+            name: 'seg_${segment.id}_line',
           ),
         );
-        await _addLabel(index);
+        await _addLabel(segment);
       }
     }
     if (!mounted) return;
     setState(() {
-      _hint = '再对准下一个点，按圆钮';
+      _hint = _idleHint();
     });
   }
 
-  Future<void> _addLabel(int segmentIndex) async {
+  Future<void> _addLabel(ArSegment segment) async {
     final controller = _controller;
     if (controller == null) return;
-    final segment = _measurement.segments[segmentIndex - 1];
     final mid = segment.from.midpoint(segment.to);
     await controller.add(
       ARKitNode(
@@ -197,7 +273,7 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
         ),
         position: vector.Vector3(mid.x, mid.y + 0.01, mid.z),
         scale: vector.Vector3.all(0.0015),
-        name: 'label_$segmentIndex',
+        name: 'seg_${segment.id}_label',
       ),
     );
   }
@@ -205,9 +281,9 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
   Future<void> _refreshLabels() async {
     final controller = _controller;
     if (controller == null) return;
-    for (var i = 1; i < _measurement.points.length; i++) {
-      await controller.remove('label_$i');
-      await _addLabel(i);
+    for (final segment in _measurement.completedSegments) {
+      await controller.remove('seg_${segment.id}_label');
+      await _addLabel(segment);
     }
   }
 
@@ -218,48 +294,57 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     _refreshLabels();
   }
 
-  Future<void> _undo() async {
-    final controller = _controller;
-    if (_measurement.points.isEmpty) return;
-    final index = _measurement.points.length - 1;
-    _measurement.undo();
-    if (controller != null) {
-      await controller.remove('point_$index');
-      if (index > 0) {
-        await controller.remove('line_$index');
-        await controller.remove('label_$index');
-      }
-    }
-    if (!mounted) return;
+  void _toggleEraseMode() {
     setState(() {
-      _hint = _measurement.points.isEmpty
-          ? '把十字对准要量的点，按下面圆钮'
-          : '再对准下一个点，按圆钮';
+      _eraseMode = !_eraseMode;
+      _hint = _idleHint();
     });
+  }
+
+  /// 撤销上一个还没成段的点；已完成的线段只能用橡皮擦删。
+  Future<void> _undo() async {
+    if (!_measurement.hasPendingPoint) return;
+    _measurement.undo();
+    await _controller?.remove('pending_point');
+    if (!mounted) return;
+    setState(() => _hint = _idleHint());
   }
 
   Future<void> _clear() async {
     final controller = _controller;
-    final count = _measurement.points.length;
+    final segments = _measurement.completedSegments;
+    final hadPending = _measurement.hasPendingPoint;
     _measurement.clear();
     if (controller != null) {
-      for (var i = 0; i < count; i++) {
-        await controller.remove('point_$i');
-        if (i > 0) {
-          await controller.remove('line_$i');
-          await controller.remove('label_$i');
-        }
+      if (hadPending) await controller.remove('pending_point');
+      for (final segment in segments) {
+        await _removeSegmentNodes(segment.id);
       }
     }
     if (!mounted) return;
-    setState(() => _hint = '把十字对准要量的点，按下面圆钮');
+    setState(() {
+      _eraseMode = false;
+      _hint = _idleHint();
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final last = _measurement.lastSegmentMeters;
     final total = _measurement.totalMeters;
-    final canCapture = _ready && _hasHit && !_placing;
+    final canCapture =
+        _ready && _reticle != _ReticleState.noHit && !_placing;
+    final reticleColor = switch (_reticle) {
+      _ReticleState.noHit => Colors.white54,
+      _ReticleState.hit => Colors.white,
+      _ReticleState.cornerSnapped => Colors.amber,
+      _ReticleState.endpointSnapped => Colors.greenAccent,
+    };
+    final reticleSize =
+        (_reticle == _ReticleState.cornerSnapped ||
+                _reticle == _ReticleState.endpointSnapped)
+            ? 32.0
+            : 26.0;
     return Scaffold(
       appBar: AppBar(
         title: const Text('AR 尺'),
@@ -292,17 +377,15 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                   onARKitViewCreated: _onARKitViewCreated,
                 ),
                 // 中央十字准星：没打到东西是灰的，打到了是白的，
-                // 吸住角点变黄色放大，告诉用户这一按会落在角点上。
+                // 吸住角点变黄色，靠上已有端点变绿色。
                 Center(
                   child: IgnorePointer(
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 150),
                       child: Icon(
                         Icons.add,
-                        color: _snapped
-                            ? Colors.amber
-                            : (_hasHit ? Colors.white : Colors.white54),
-                        size: _snapped ? 32 : 26,
+                        color: reticleColor,
+                        size: reticleSize,
                       ),
                     ),
                   ),
@@ -342,15 +425,16 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
                             IconButton(
-                              onPressed: _measurement.points.isEmpty
-                                  ? null
-                                  : _undo,
+                              onPressed: _measurement.hasPendingPoint
+                                  ? _undo
+                                  : null,
                               icon: const Icon(Icons.undo),
                               color: Colors.white,
                               tooltip: '撤销',
                             ),
-                            const SizedBox(width: 28),
-                            // 选点圆钮：照苹果测距仪的大圆钮，白圈白芯。
+                            const SizedBox(width: 20),
+                            // 选点圆钮：照苹果测距仪的大圆钮，白圈白芯；
+                            // 橡皮擦模式变红色，表示这一按是擦掉。
                             GestureDetector(
                               onTap: canCapture ? _onCapturePressed : null,
                               child: Opacity(
@@ -361,7 +445,9 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
                                     border: Border.all(
-                                      color: Colors.white,
+                                      color: _eraseMode
+                                          ? Colors.red
+                                          : Colors.white,
                                       width: 3,
                                     ),
                                   ),
@@ -369,23 +455,33 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                                     child: Container(
                                       width: 56,
                                       height: 56,
-                                      decoration: const BoxDecoration(
+                                      decoration: BoxDecoration(
                                         shape: BoxShape.circle,
-                                        color: Colors.white,
+                                        color: _eraseMode
+                                            ? Colors.red
+                                            : Colors.white,
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 28),
+                            const SizedBox(width: 20),
                             IconButton(
-                              onPressed: _measurement.points.isEmpty
-                                  ? null
-                                  : _clear,
+                              onPressed: _measurement.isEmpty ? null : _clear,
                               icon: const Icon(Icons.delete_outline),
                               color: Colors.white,
                               tooltip: '清除',
+                            ),
+                            const SizedBox(width: 20),
+                            IconButton(
+                              onPressed:
+                                  _measurement.completedSegments.isEmpty
+                                      ? null
+                                      : _toggleEraseMode,
+                              icon: const Icon(Icons.cleaning_services),
+                              color: _eraseMode ? Colors.red : Colors.white,
+                              tooltip: '橡皮擦',
                             ),
                           ],
                         ),

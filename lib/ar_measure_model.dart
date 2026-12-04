@@ -29,10 +29,13 @@ class ArPoint {
 
 /// 两个点之间的一段距离。
 class ArSegment {
-  const ArSegment({required this.from, required this.to});
+  const ArSegment({required this.from, required this.to, this.id = 0});
 
   final ArPoint from;
   final ArPoint to;
+
+  /// 线段编号（量完一条加一），UI 用它给 AR 节点起名、橡皮擦按它删。
+  final int id;
 
   double get meters => from.distanceTo(to);
 }
@@ -120,28 +123,121 @@ SnapResult? snapCenterHit(List<HitCandidate> hits) {
   return SnapResult(position: base, snapped: baseIsFeaturePoint);
 }
 
-/// 一次测量的全部点和段：点一点加一个点，相邻两点连成一段。
+/// 端点靠拢半径：新点离已有端点 3 厘米内就靠过去，共用端点。
+const double kEndpointSnapRadiusMeters = 0.03;
+
+/// 橡皮擦选中半径：十字对准的点离某条线段 10 厘米内就选中它擦掉。
+const double kErasePickRadiusMeters = 0.10;
+
+/// 新点非常趋近已有端点时返回那个端点（靠过去共用端点，方便量闭合
+/// 形状、量相邻的边），否则返回 null。
+/// 候选只取已完成线段的端点，不含正在量的第一个点——否则第二点靠回
+/// 起点会量出一条长度为 0 的线段。
+ArPoint? findEndpointSnapTarget(ArPoint point, List<ArPoint> existing) {
+  ArPoint? nearest;
+  var nearestDist = kEndpointSnapRadiusMeters;
+  for (final p in existing) {
+    final d = p.distanceTo(point);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearest = p;
+    }
+  }
+  return nearest;
+}
+
+double _pointToSegmentDistance(ArPoint p, ArSegment s) {
+  final vx = s.to.x - s.from.x;
+  final vy = s.to.y - s.from.y;
+  final vz = s.to.z - s.from.z;
+  final lenSq = vx * vx + vy * vy + vz * vz;
+  if (lenSq == 0) return p.distanceTo(s.from);
+  var t = ((p.x - s.from.x) * vx +
+          (p.y - s.from.y) * vy +
+          (p.z - s.from.z) * vz) /
+      lenSq;
+  t = t.clamp(0.0, 1.0);
+  final closest = ArPoint(
+    s.from.x + t * vx,
+    s.from.y + t * vy,
+    s.from.z + t * vz,
+  );
+  return p.distanceTo(closest);
+}
+
+/// 两点算一条线段：按两下圆钮完成一条；第三个点重新定位，开始量下一条。
+/// 量好的线段都留在画面上，各自显示距离。
 class ArMeasurement {
-  final List<ArPoint> _points = [];
+  final List<ArSegment> _completed = [];
+  final List<ArPoint> _current = [];
+  int _nextSegmentId = 1;
 
-  List<ArPoint> get points => List.unmodifiable(_points);
+  /// 已完成的线段（每条都有自己的距离）。
+  List<ArSegment> get completedSegments => List.unmodifiable(_completed);
 
-  List<ArSegment> get segments => [
-        for (var i = 1; i < _points.length; i++)
-          ArSegment(from: _points[i - 1], to: _points[i]),
-      ];
+  /// 正在量的线段的第一个点：0 个或 1 个。
+  List<ArPoint> get currentPoints => List.unmodifiable(_current);
+
+  /// 已完成线段的全部端点，供端点靠拢用。
+  List<ArPoint> get completedEndpoints =>
+      [for (final s in _completed) ...[s.from, s.to]];
+
+  bool get hasPendingPoint => _current.isNotEmpty;
+
+  bool get isEmpty => _completed.isEmpty && _current.isEmpty;
 
   double get totalMeters =>
-      segments.fold(0.0, (sum, segment) => sum + segment.meters);
+      _completed.fold(0.0, (sum, segment) => sum + segment.meters);
 
   double? get lastSegmentMeters =>
-      segments.isEmpty ? null : segments.last.meters;
+      _completed.isEmpty ? null : _completed.last.meters;
 
-  void addPoint(ArPoint point) => _points.add(point);
-
-  void undo() {
-    if (_points.isNotEmpty) _points.removeLast();
+  /// 放一个点：没有待定点时记为新线段的起点；已有待定点时与它成段。
+  /// 成段时返回那条线段，否则返回 null。
+  ArSegment? addPoint(ArPoint point) {
+    if (_current.isEmpty) {
+      _current.add(point);
+      return null;
+    }
+    final segment = ArSegment(
+      from: _current.first,
+      to: point,
+      id: _nextSegmentId++,
+    );
+    _completed.add(segment);
+    _current.clear();
+    return segment;
   }
 
-  void clear() => _points.clear();
+  /// 撤销上一个还没成段的点；没有待定点时什么都不做。
+  void undo() {
+    if (_current.isNotEmpty) _current.removeLast();
+  }
+
+  /// 橡皮擦：删掉一条已完成的整条线段，其他线段不动。
+  void removeSegment(int id) {
+    _completed.removeWhere((s) => s.id == id);
+  }
+
+  /// 找到离 [point] 最近的线段，在 [maxDistance] 内返回它，否则返回 null。
+  ArSegment? findSegmentNear(
+    ArPoint point, {
+    double maxDistance = kErasePickRadiusMeters,
+  }) {
+    ArSegment? nearest;
+    var nearestDist = maxDistance;
+    for (final s in _completed) {
+      final d = _pointToSegmentDistance(point, s);
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearest = s;
+      }
+    }
+    return nearest;
+  }
+
+  void clear() {
+    _completed.clear();
+    _current.clear();
+  }
 }

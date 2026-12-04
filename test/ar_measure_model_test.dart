@@ -130,38 +130,81 @@ void main() {
     });
   });
 
-  group('ArMeasurement', () {
-    test('加点、段、总长', () {
+  group('ArMeasurement：两点成一段', () {
+    test('放一个点是待定点，不成段', () {
       final m = ArMeasurement();
-      m.addPoint(const ArPoint(0, 0, 0));
-      expect(m.segments, isEmpty);
+      expect(m.addPoint(const ArPoint(0, 0, 0)), isNull);
+      expect(m.completedSegments, isEmpty);
+      expect(m.hasPendingPoint, isTrue);
       expect(m.totalMeters, 0.0);
-      m.addPoint(const ArPoint(0.3, 0, 0));
-      expect(m.segments.length, 1);
-      expect(m.lastSegmentMeters, closeTo(0.3, 1e-9));
-      m.addPoint(const ArPoint(0.3, 0.4, 0));
-      expect(m.segments.length, 2);
-      expect(m.totalMeters, closeTo(0.7, 1e-9));
+      expect(m.lastSegmentMeters, isNull);
     });
 
-    test('撤销去掉最后一段', () {
+    test('放两个点成一段，第三个点开新段，上一条还在', () {
+      final m = ArMeasurement();
+      m.addPoint(const ArPoint(0, 0, 0));
+      final seg1 = m.addPoint(const ArPoint(0.3, 0, 0));
+      expect(seg1, isNotNull);
+      expect(seg1!.meters, closeTo(0.3, 1e-9));
+      expect(m.completedSegments.length, 1);
+      expect(m.hasPendingPoint, isFalse);
+      m.addPoint(const ArPoint(0.3, 0.4, 0));
+      expect(m.completedSegments.length, 1);
+      expect(m.hasPendingPoint, isTrue);
+      expect(m.totalMeters, closeTo(0.3, 1e-9));
+      final seg2 = m.addPoint(const ArPoint(0.7, 0.4, 0));
+      expect(seg2, isNotNull);
+      expect(m.completedSegments.length, 2);
+      expect(m.totalMeters, closeTo(0.7, 1e-9));
+      expect(m.lastSegmentMeters, closeTo(0.4, 1e-9));
+    });
+
+    test('线段编号递增', () {
+      final m = ArMeasurement();
+      m.addPoint(const ArPoint(0, 0, 0));
+      final seg1 = m.addPoint(const ArPoint(0.3, 0, 0))!;
+      m.addPoint(const ArPoint(0.3, 0.4, 0));
+      final seg2 = m.addPoint(const ArPoint(0.7, 0.4, 0))!;
+      expect(seg2.id, greaterThan(seg1.id));
+    });
+
+    test('撤销只撤还没成段的点，已完成的段不动', () {
       final m = ArMeasurement();
       m.addPoint(const ArPoint(0, 0, 0));
       m.addPoint(const ArPoint(0.3, 0, 0));
       m.addPoint(const ArPoint(0.3, 0.4, 0));
       m.undo();
-      expect(m.points.length, 2);
-      expect(m.segments.length, 1);
+      expect(m.hasPendingPoint, isFalse);
+      expect(m.completedSegments.length, 1);
+      expect(m.totalMeters, closeTo(0.3, 1e-9));
+      m.undo(); // 没有待定点，什么都不做
+      expect(m.completedSegments.length, 1);
       expect(m.totalMeters, closeTo(0.3, 1e-9));
     });
 
-    test('清除后为空', () {
+    test('橡皮擦删整条线段，其他不动', () {
+      final m = ArMeasurement();
+      m.addPoint(const ArPoint(0, 0, 0));
+      final seg1 = m.addPoint(const ArPoint(0.3, 0, 0))!;
+      m.addPoint(const ArPoint(0.3, 0.4, 0));
+      m.addPoint(const ArPoint(0.7, 0.4, 0));
+      expect(m.completedSegments.length, 2);
+      m.removeSegment(seg1.id);
+      expect(m.completedSegments.length, 1);
+      expect(m.totalMeters, closeTo(0.4, 1e-9));
+      m.removeSegment(999); // 不存在的编号不报错
+      expect(m.completedSegments.length, 1);
+    });
+
+    test('清除后全空', () {
       final m = ArMeasurement();
       m.addPoint(const ArPoint(0, 0, 0));
       m.addPoint(const ArPoint(1, 0, 0));
+      m.addPoint(const ArPoint(1, 1, 0));
       m.clear();
-      expect(m.points, isEmpty);
-      expect(m.segments, isEmpty);
+      expect(m.isEmpty, isTrue);
+      expect(m.completedSegments, isEmpty);
+      expect(m.hasPendingPoint, isFalse);
       expect(m.totalMeters, 0.0);
       expect(m.lastSegmentMeters, isNull);
     });
@@ -170,7 +213,78 @@ void main() {
       final m = ArMeasurement();
       m.undo();
       m.clear();
-      expect(m.points, isEmpty);
+      expect(m.isEmpty, isTrue);
+    });
+  });
+
+  group('findEndpointSnapTarget：端点靠拢', () {
+    const existing = [
+      ArPoint(0, 0, 0),
+      ArPoint(1, 0, 0),
+    ];
+
+    test('3 厘米内靠到最近的端点', () {
+      final target =
+          findEndpointSnapTarget(const ArPoint(0.02, 0, 0), existing);
+      expect(target, isNotNull);
+      expect((target!.x, target.y, target.z), (0.0, 0.0, 0.0));
+    });
+
+    test('超出 3 厘米不靠', () {
+      expect(findEndpointSnapTarget(const ArPoint(0.05, 0, 0), existing),
+          isNull);
+    });
+
+    test('多个端点取最近的', () {
+      final target =
+          findEndpointSnapTarget(const ArPoint(0.98, 0, 0), existing);
+      expect(target, isNotNull);
+      expect(target!.x, closeTo(1.0, 1e-9));
+    });
+
+    test('没有候选端点返回 null', () {
+      expect(findEndpointSnapTarget(const ArPoint(0, 0, 0), []), isNull);
+    });
+  });
+
+  group('findSegmentNear：橡皮擦选段', () {
+    ArMeasurement twoSegments() {
+      final m = ArMeasurement();
+      m.addPoint(const ArPoint(0, 0, 0));
+      m.addPoint(const ArPoint(1, 0, 0));
+      m.addPoint(const ArPoint(1, 0, 0));
+      m.addPoint(const ArPoint(1, 1, 0));
+      return m;
+    }
+
+    test('点在线段中点附近 10 厘米内：选中它', () {
+      final m = twoSegments();
+      final found = m.findSegmentNear(const ArPoint(0.5, 0.05, 0));
+      expect(found, isNotNull);
+      expect(found!.meters, closeTo(1.0, 1e-9));
+    });
+
+    test('点离线段超过 10 厘米：不选中', () {
+      final m = twoSegments();
+      expect(m.findSegmentNear(const ArPoint(0.5, 0.5, 0)), isNull);
+    });
+
+    test('点在线段延长线外、但离端点近：选中（按端点算）', () {
+      final m = twoSegments();
+      final found = m.findSegmentNear(const ArPoint(-0.05, 0, 0));
+      expect(found, isNotNull);
+    });
+
+    test('两条线段取最近的一条', () {
+      final m = twoSegments();
+      final found = m.findSegmentNear(const ArPoint(1.0, 0.5, 0.05));
+      expect(found, isNotNull);
+      expect((found!.from.x, found.from.y), (1.0, 0.0));
+    });
+
+    test('没有线段返回 null', () {
+      final m = ArMeasurement();
+      expect(m.findSegmentNear(const ArPoint(0, 0, 0)), isNull);
     });
   });
 }
