@@ -102,6 +102,8 @@ jobs:
           # xcodebuild / Xcode convention: ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8
           mkdir -p ~/.appstoreconnect/private_keys
           printf '%s' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          # Plain <KEY_ID>.p8 copy in the same dir (same key, alternate name).
+          printf '%s' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/${ASC_KEY_ID}.p8
           # xcrun altool looks the key up as ~/private_keys/AuthKey_<KEY_ID>.p8
           # (this is the location the shared workflow uses); keep both copies.
           mkdir -p ~/private_keys
