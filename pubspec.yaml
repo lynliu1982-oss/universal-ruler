@@ -1,7 +1,7 @@
 name: universal_ruler
 description: "万能尺：屏幕尺 + AR 尺（iOS）。屏幕尺按 iPhone 型号查 PPI 自动校准，查不到时用银行卡校准兜底；AR 尺用摄像头点一点量长度。"
 publish_to: 'none'
-version: 1.0.0+7
+version: 1.0.0+8
 
 environment:
   sdk: ^3.13.7

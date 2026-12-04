@@ -156,6 +156,82 @@ void main() {
     });
   });
 
+  group('snapCenterHit 迟滞：进 8 厘米、出 10 厘米', () {
+    const plane = HitCandidate(
+      type: 'existingPlaneUsingExtent',
+      position: ArPoint(0, 0, -1),
+    );
+
+    test('特征点在 9 厘米：没吸住时不吸', () {
+      final result = snapCenterHit([
+        plane,
+        const HitCandidate(
+          type: 'featurePoint',
+          position: ArPoint(0.09, 0, -1),
+        ),
+      ]);
+      expect(result!.snapped, isFalse);
+    });
+
+    test('特征点在 9 厘米：已经吸住时不脱开', () {
+      final result = snapCenterHit(
+        [
+          plane,
+          const HitCandidate(
+            type: 'featurePoint',
+            position: ArPoint(0.09, 0, -1),
+          ),
+        ],
+        wasCornerSnapped: true,
+      );
+      expect(result!.snapped, isTrue);
+    });
+
+    test('特征点在 11 厘米：已经吸住也脱开', () {
+      final result = snapCenterHit(
+        [
+          plane,
+          const HitCandidate(
+            type: 'featurePoint',
+            position: ArPoint(0.11, 0, -1),
+          ),
+        ],
+        wasCornerSnapped: true,
+      );
+      expect(result!.snapped, isFalse);
+    });
+  });
+
+  group('ReticleSmoother：准星落点平滑', () {
+    test('第一个点原样通过', () {
+      final s = ReticleSmoother();
+      final p = s.smooth(const ArPoint(0, 0, -1));
+      expect((p.x, p.y, p.z), (0.0, 0.0, -1.0));
+    });
+
+    test('小幅抖动被平滑：5 毫米抖动只走 40%', () {
+      final s = ReticleSmoother();
+      s.smooth(const ArPoint(0, 0, -1));
+      final p = s.smooth(const ArPoint(0.005, 0, -1));
+      expect(p.x, closeTo(0.002, 1e-9));
+    });
+
+    test('大跳直接跟过去：一次跳 10 厘米不拖尾巴', () {
+      final s = ReticleSmoother();
+      s.smooth(const ArPoint(0, 0, -1));
+      final p = s.smooth(const ArPoint(0.1, 0, -1));
+      expect(p.x, closeTo(0.1, 1e-9));
+    });
+
+    test('reset 后第一个点原样通过', () {
+      final s = ReticleSmoother();
+      s.smooth(const ArPoint(0, 0, -1));
+      s.reset();
+      final p = s.smooth(const ArPoint(0.5, 0, -1));
+      expect(p.x, closeTo(0.5, 1e-9));
+    });
+  });
+
   group('ArMeasurement：两点成一段', () {
     test('放一个点是待定点，不成段', () {
       final m = ArMeasurement();
@@ -264,6 +340,30 @@ void main() {
     test('超出 5 厘米不靠', () {
       expect(findEndpointSnapTarget(const ArPoint(0.06, 0, 0), existing),
           isNull);
+    });
+
+    test('6 厘米：没靠上时不靠，靠上后不脱开（迟滞进 5 出 7）', () {
+      expect(findEndpointSnapTarget(const ArPoint(0.06, 0, 0), existing),
+          isNull);
+      expect(
+        findEndpointSnapTarget(
+          const ArPoint(0.06, 0, 0),
+          existing,
+          wasEndpointSnapped: true,
+        ),
+        isNotNull,
+      );
+    });
+
+    test('8 厘米：靠上后也脱开', () {
+      expect(
+        findEndpointSnapTarget(
+          const ArPoint(0.08, 0, 0),
+          existing,
+          wasEndpointSnapped: true,
+        ),
+        isNull,
+      );
     });
 
     test('多个端点取最近的', () {
@@ -544,9 +644,13 @@ void main() {
   });
 
   group('discTransform：水平盘', () {
-    // 旋转部分作用在圆环局部 Z 轴上，应该等于平面法线。
-    ArPoint rotatedZ(vector.Matrix4 m) {
-      final r = m.getRotation();
+    // 原生侧实际生效的旋转 = 返回矩阵旋转部分的转置（arkit_plugin
+    // 在 iOS 侧把 Dart 的列主序 storage 按行主序读进 SCNMatrix4，
+    // 旋转被转置了一遍）。圆环局部 Z 轴在生效旋转下应该等于平面法线。
+    // 构建 7 只断言了 Dart 矩阵本身，漏了插件这一层，所以方向反了
+    // 也没被单测拦住。
+    ArPoint effectiveRotatedZ(vector.Matrix4 m) {
+      final r = effectiveDiscRotation(m);
       final v = r * vector.Vector3(0, 0, 1);
       return ArPoint(v.x, v.y, v.z);
     }
@@ -557,7 +661,7 @@ void main() {
         normal: ArPoint(0, 1, 0),
       );
       final m = discTransform(pose);
-      final z = rotatedZ(m);
+      final z = effectiveRotatedZ(m);
       expect(z.x, closeTo(0.0, 1e-9));
       expect(z.y, closeTo(1.0, 1e-9));
       expect(z.z, closeTo(0.0, 1e-9));
@@ -570,7 +674,7 @@ void main() {
         position: ArPoint(0, 1.0, -0.5),
         normal: ArPoint(1, 0, 0),
       );
-      final z = rotatedZ(discTransform(pose));
+      final z = effectiveRotatedZ(discTransform(pose));
       expect(z.x, closeTo(1.0, 1e-9));
       expect(z.y, closeTo(0.0, 1e-9));
       expect(z.z, closeTo(0.0, 1e-9));
@@ -579,10 +683,26 @@ void main() {
     test('斜面法线：圆环跟着斜', () {
       final n = const ArPoint(0, 1, 1).normalized;
       final pose = DiscPose(position: const ArPoint(0, 0, -1), normal: n);
-      final z = rotatedZ(discTransform(pose));
+      final z = effectiveRotatedZ(discTransform(pose));
       expect(z.x, closeTo(n.x, 1e-9));
       expect(z.y, closeTo(n.y, 1e-9));
       expect(z.z, closeTo(n.z, 1e-9));
+    });
+
+    test('生效旋转的 X/Y 轴都垂直于法线（环面贴在平面上）', () {
+      final n = const ArPoint(0.3, 0.8, 0.5).normalized;
+      final pose = DiscPose(position: const ArPoint(0, 0, -1), normal: n);
+      final r = effectiveDiscRotation(discTransform(pose));
+      final x = r * vector.Vector3(1, 0, 0);
+      final y = r * vector.Vector3(0, 1, 0);
+      expect(
+        ArPoint(x.x, x.y, x.z).dot(n),
+        closeTo(0.0, 1e-9),
+      );
+      expect(
+        ArPoint(y.x, y.y, y.z).dot(n),
+        closeTo(0.0, 1e-9),
+      );
     });
 
     test('discPoseForSnap：落点沿法线抬高 2 毫米', () {
@@ -595,6 +715,79 @@ void main() {
       expect(pose.position.x, closeTo(0.0, 1e-9));
       expect(pose.position.y, closeTo(0.002, 1e-9));
       expect(pose.position.z, closeTo(-1.0, 1e-9));
+    });
+  });
+
+  group('discScreenRatio：圆盘在屏幕上的形状', () {
+    test('表面正对手机（法线与视线平行）：正圆，比值 1', () {
+      expect(
+        discScreenRatio(const ArPoint(0, 0, 1), const ArPoint(0, 0, 1)),
+        closeTo(1.0, 1e-9),
+      );
+    });
+
+    test('手机屏幕与桌面平行（俯视桌面）：正圆，比值 1', () {
+      expect(
+        discScreenRatio(const ArPoint(0, 1, 0), const ArPoint(0, 1, 0)),
+        closeTo(1.0, 1e-9),
+      );
+    });
+
+    test('45° 斜着看：椭圆，比值约 0.71', () {
+      expect(
+        discScreenRatio(
+          const ArPoint(0, 1, 0),
+          const ArPoint(0, 0.7071, 0.7071),
+        ),
+        closeTo(0.7071, 1e-3),
+      );
+    });
+
+    test('表面与视线平行（法线与视线垂直）：细线，比值 0', () {
+      expect(
+        discScreenRatio(const ArPoint(1, 0, 0), const ArPoint(0, 0, 1)),
+        closeTo(0.0, 1e-9),
+      );
+    });
+
+    test('视线方向正负不影响比值', () {
+      expect(
+        discScreenRatio(const ArPoint(0, 0, 1), const ArPoint(0, 0, -1)),
+        closeTo(1.0, 1e-9),
+      );
+    });
+  });
+
+  group('discPoseChangedEnough：水平盘 transform 节流', () {
+    const last = DiscPose(
+      position: ArPoint(0, 0, -1),
+      normal: ArPoint(0, 1, 0),
+    );
+
+    test('没有上一次姿态：推', () {
+      expect(discPoseChangedEnough(null, last), isTrue);
+    });
+
+    test('只动 3 毫米、法线不动：不推', () {
+      const next = DiscPose(
+        position: ArPoint(0.003, 0, -1),
+        normal: ArPoint(0, 1, 0),
+      );
+      expect(discPoseChangedEnough(last, next), isFalse);
+    });
+
+    test('动 6 毫米：推', () {
+      const next = DiscPose(
+        position: ArPoint(0.006, 0, -1),
+        normal: ArPoint(0, 1, 0),
+      );
+      expect(discPoseChangedEnough(last, next), isTrue);
+    });
+
+    test('法线转 3°：推', () {
+      final n = const ArPoint(0.0523, 0.9986, 0).normalized;
+      final next = DiscPose(position: const ArPoint(0, 0, -1), normal: n);
+      expect(discPoseChangedEnough(last, next), isTrue);
     });
   });
 

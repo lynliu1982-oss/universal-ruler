@@ -121,7 +121,9 @@ class HitCandidate {
 }
 
 /// 吸附半径：只在 8 厘米内小幅挪点，超过就当没吸住，避免落点乱跳。
+/// 迟滞：吸住之后要到 10 厘米才脱开，边界上来回跳不起来。
 const double kSnapRadiusMeters = 0.08;
+const double kSnapExitRadiusMeters = 0.10;
 
 /// 中心命中 + 吸附的结果；null 表示射线什么都没打到。
 class SnapResult {
@@ -156,21 +158,30 @@ const Set<String> _kPlaceableHitTypes = {
   'estimatedVerticalPlane',
 };
 
-/// 对屏幕中心命中测试的结果做吸附：
-/// 先在可落点的平面类命中里挑最稳的落点（已检测平面优先于估算平面，
-/// 范围内优先于无限延伸）；没有平面命中就返回 null——半空的特征点不算落点。
-/// 再看特征点里有没有落在该点 8 厘米内的，有就把落点挪到最近的那个
-/// 特征点上——特征点聚在墙边、桌角、物体边缘，正好是人想量的角点。
-SnapResult? snapCenterHit(List<HitCandidate> hits) {
+/// 从命中结果里挑最稳的平面类落点（半空的特征点不算落点，量出来
+/// 的距离是错的）；没有平面命中返回 null。
+HitCandidate? bestPlaneHit(List<HitCandidate> hits) {
   final placeable =
       hits.where((h) => _kPlaceableHitTypes.contains(h.type)).toList();
   final best = selectBestHitIndex(placeable.map((h) => h.type).toList());
   if (best < 0) return null;
-  final base = placeable[best].position;
-  final normal = placeable[best].normal ?? const ArPoint(0, 1, 0);
-  final planeId = placeable[best].planeId;
+  return placeable[best];
+}
+
+/// 把平面落点向附近的特征点吸附（角点吸附）：特征点聚在墙边、桌角、
+/// 物体边缘，正好是人想量的角点。
+/// 迟滞：没吸住时进 8 厘米才吸，吸住后要到 10 厘米才脱开。
+SnapResult snapToFeaturePoint(
+  ArPoint base,
+  ArPoint normal,
+  String? planeId,
+  List<HitCandidate> hits, {
+  bool wasCornerSnapped = false,
+}) {
+  final radius =
+      wasCornerSnapped ? kSnapExitRadiusMeters : kSnapRadiusMeters;
   HitCandidate? nearest;
-  var nearestDist = kSnapRadiusMeters;
+  var nearestDist = radius;
   for (var i = 0; i < hits.length; i++) {
     if (hits[i].type != 'featurePoint') continue;
     final d = hits[i].position.distanceTo(base);
@@ -195,19 +206,45 @@ SnapResult? snapCenterHit(List<HitCandidate> hits) {
   );
 }
 
-/// 端点靠拢半径：新点离已有端点 5 厘米内就靠过去，共用端点。
-const double kEndpointSnapRadiusMeters = 0.05;
+/// 对屏幕中心命中测试的结果做吸附：
+/// 先在可落点的平面类命中里挑最稳的落点（已检测平面优先于估算平面，
+/// 范围内优先于无限延伸）；没有平面命中就返回 null——半空的特征点不算落点。
+/// 再看特征点里有没有落在该点附近的，有就把落点挪到最近的那个
+/// 特征点上——特征点聚在墙边、桌角、物体边缘，正好是人想量的角点。
+SnapResult? snapCenterHit(
+  List<HitCandidate> hits, {
+  bool wasCornerSnapped = false,
+}) {
+  final best = bestPlaneHit(hits);
+  if (best == null) return null;
+  return snapToFeaturePoint(
+    best.position,
+    best.normal ?? const ArPoint(0, 1, 0),
+    best.planeId,
+    hits,
+    wasCornerSnapped: wasCornerSnapped,
+  );
+}
 
-/// 橡皮擦选中半径：十字对准的点离某条线段 10 厘米内就选中它擦掉。
-const double kErasePickRadiusMeters = 0.10;
+/// 端点靠拢半径：新点离已有端点 5 厘米内就靠过去，共用端点。
+/// 迟滞：靠上之后要到 7 厘米才脱开，边界上来回跳不起来。
+const double kEndpointSnapRadiusMeters = 0.05;
+const double kEndpointExitRadiusMeters = 0.07;
 
 /// 新点非常趋近已有端点时返回那个端点（靠过去共用端点，方便量闭合
 /// 形状、量相邻的边），否则返回 null。
 /// 候选只取已完成线段的端点，不含正在量的第一个点——否则第二点靠回
 /// 起点会量出一条长度为 0 的线段。
-ArPoint? findEndpointSnapTarget(ArPoint point, List<ArPoint> existing) {
+ArPoint? findEndpointSnapTarget(
+  ArPoint point,
+  List<ArPoint> existing, {
+  bool wasEndpointSnapped = false,
+}) {
+  final radius = wasEndpointSnapped
+      ? kEndpointExitRadiusMeters
+      : kEndpointSnapRadiusMeters;
   ArPoint? nearest;
-  var nearestDist = kEndpointSnapRadiusMeters;
+  var nearestDist = radius;
   for (final p in existing) {
     final d = p.distanceTo(point);
     if (d < nearestDist) {
@@ -217,6 +254,43 @@ ArPoint? findEndpointSnapTarget(ArPoint point, List<ArPoint> existing) {
   }
   return nearest;
 }
+
+/// 准星落点平滑：指数滑动平均系数；原始落点一次跳动超过
+/// [kReticleSmoothingJumpMeters] 算用户真的挪了手机，直接跟过去，
+/// 不拖尾巴。
+const double kReticleSmoothingAlpha = 0.4;
+const double kReticleSmoothingJumpMeters = 0.02;
+
+/// 准星落点平滑器：对每 300ms 轮询的命中点做指数滑动平均，杀掉
+/// 屏幕上抖、跳点；手机真的挪动时（一次跳 2 厘米以上）直接跟过去，
+/// 不拖尾巴。射线打空时调用 [reset]，避免用旧位置重现时跳一下。
+class ReticleSmoother {
+  ArPoint? _last;
+
+  ArPoint smooth(ArPoint point) {
+    final last = _last;
+    if (last == null) {
+      _last = point;
+      return point;
+    }
+    if (point.distanceTo(last) > kReticleSmoothingJumpMeters) {
+      _last = point;
+      return point;
+    }
+    final smoothed = ArPoint(
+      last.x + kReticleSmoothingAlpha * (point.x - last.x),
+      last.y + kReticleSmoothingAlpha * (point.y - last.y),
+      last.z + kReticleSmoothingAlpha * (point.z - last.z),
+    );
+    _last = smoothed;
+    return smoothed;
+  }
+
+  void reset() => _last = null;
+}
+
+/// 橡皮擦选中半径：十字对准的点离某条线段 10 厘米内就选中它擦掉。
+const double kErasePickRadiusMeters = 0.10;
 
 /// ---------- 同平面约束：一条线段的两个点必须在同一个平面上 ----------
 
@@ -292,6 +366,15 @@ DiscPose discPoseForSnap(SnapResult snap) {
 
 /// 把水平盘姿态换成 ARKit 节点用的变换矩阵：圆环局部 Z 轴对齐平面法线。
 /// 返回的矩阵可直接赋给 ARKitNode.transform。
+///
+/// 注意 arkit_plugin 的坑：Dart 传给原生的 Matrix4，插件在 iOS 侧用
+/// SCNMatrix4(m11:, m12:, ...) 按行主序读 Dart 的列主序 storage，
+/// 等于把旋转部分转置了一遍（平移正好落在 m41~m43，不受影响）。
+/// 所以这里把旋转预转置，到了原生再被转置回来，才是想要的朝向。
+/// 构建 7 没补这一层，圆环实际是立在被测平面上（环面含法线）：
+/// 表面正对手机时圆盘被看成一条线、表面斜到 90° 时反而是正圆，
+/// 和用户要的正好反了。法线本身没错——原生到 Dart 的方向
+/// （serializeMatrix 按列发）是对的，错的只是传回去的旋转。
 vector.Matrix4 discTransform(DiscPose pose) {
   final n = pose.normal.normalized;
   final up = const ArPoint(0, 1, 0);
@@ -299,22 +382,54 @@ vector.Matrix4 discTransform(DiscPose pose) {
   if (x.length < 1e-6) x = const ArPoint(1, 0, 0);
   final xn = x.normalized;
   final y = n.cross(xn);
-  final rotation = vector.Matrix3(
-    xn.x,
-    xn.y,
-    xn.z,
-    y.x,
-    y.y,
-    y.z,
-    n.x,
-    n.y,
-    n.z,
+  // 目标旋转：列是 [xn, y, n]（局部 Z 轴对到法线）。
+  final intended = vector.Matrix3.columns(
+    vector.Vector3(xn.x, xn.y, xn.z),
+    vector.Vector3(y.x, y.y, y.z),
+    vector.Vector3(n.x, n.y, n.z),
   );
+  // 预转置，抵消插件在原生侧的转置。
+  final rotation = intended.transposed();
   return vector.Matrix4.compose(
     vector.Vector3(pose.position.x, pose.position.y, pose.position.z),
     vector.Quaternion.fromRotation(rotation),
     vector.Vector3.all(1.0),
   );
+}
+
+/// 插件在原生侧实际生效的旋转 = 返回矩阵旋转部分的转置。
+/// 单测用它断言：生效旋转把圆环局部 Z 轴对到平面法线。
+vector.Matrix3 effectiveDiscRotation(vector.Matrix4 m) =>
+    m.getRotation().transposed();
+
+/// 圆盘在屏幕上的形状：画在被测表面上的正圆、透过手机摄像头看到的样子。
+/// 短长轴比 = |法线 · 视线方向|，视线方向指从被测点指向相机（取绝对值，
+/// 正负都行）。法线只取决于被测平面的 ARKit 平面法线，跟手机自身的
+/// 陀螺仪倾角无关——圆代表的是被观测物体的表面状态，不是手机水平仪。
+/// 法线与视线平行（表面正对手机）→ 1，正圆；
+/// 夹角 45° → 约 0.71 的椭圆；
+/// 法线与视线垂直（表面与视线平行）→ 0，细线。
+double discScreenRatio(ArPoint normal, ArPoint viewDirection) {
+  final n = normal.normalized;
+  final v = viewDirection.normalized;
+  return n.dot(v).abs();
+}
+
+/// 水平盘 transform 更新节流：位置变化 < 5mm 且法线夹角变化 < 2°，
+/// 不向原生推 transform——每 300ms 轮询的微小抖动不再每轮都推一次，
+/// 卡顿就是这么来的。
+const double kDiscUpdateMinDistanceMeters = 0.005;
+const double kDiscUpdateMinAngleDegrees = 2.0;
+
+/// 水平盘姿态变化够不够大、值得向原生推一次 transform。
+bool discPoseChangedEnough(DiscPose? last, DiscPose next) {
+  if (last == null) return true;
+  if (next.position.distanceTo(last.position) >=
+      kDiscUpdateMinDistanceMeters) {
+    return true;
+  }
+  return angleBetween(next.normal, last.normal) >=
+      kDiscUpdateMinAngleDegrees;
 }
 
 /// ---------- 准星拖动 + 吸附震动 ----------

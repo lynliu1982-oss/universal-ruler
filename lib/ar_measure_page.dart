@@ -40,6 +40,19 @@ class _ArMeasurePageState extends State<ArMeasurePage>
   /// 准星当前状态，由每 300ms 的中心命中测试 + 吸附算出来。
   _ReticleState _reticle = _ReticleState.noHit;
 
+  /// 落点平滑器 + 吸附迟滞状态：预览和圆钮共用同一份，
+  /// 圆钮放的点和准星盘显示的位置一致。
+  final ReticleSmoother _smoother = ReticleSmoother();
+  bool _wasCornerSnapped = false;
+  bool _wasEndpointSnapped = false;
+
+  /// 上一次向原生推过的水平盘姿态（节流用：变化太小不推 transform）。
+  DiscPose? _lastDiscPose;
+
+  /// 拖动时的命中测试节流：上次拖动命中测试时的偏移和时间。
+  Offset _lastDragHitOffset = Offset.zero;
+  DateTime? _lastDragHitTime;
+
   /// 橡皮擦模式：开着时圆钮不再放点，而是擦掉十字对准的线段。
   bool _eraseMode = false;
 
@@ -80,6 +93,8 @@ class _ArMeasurePageState extends State<ArMeasurePage>
     )
       ..addListener(() {
         if (!_dragReturnActive) return;
+        // 回中央动画每帧只动偏移，不做命中测试——动画结束时
+        // （completed 回调）再测一次；每帧都测是卡顿来源之一。
         setState(
           () => _dragOffset = Offset.lerp(
             _dragReturnFrom,
@@ -87,7 +102,6 @@ class _ArMeasurePageState extends State<ArMeasurePage>
             _dragReturnController.value,
           )!,
         );
-        _updateReticle();
       })
       ..addStatusListener((status) {
         if (status == AnimationStatus.completed) {
@@ -162,6 +176,29 @@ class _ArMeasurePageState extends State<ArMeasurePage>
     );
   }
 
+  /// 一次命中测试 → 吸附后的落点：先挑最稳的平面落点，
+  /// 平滑（杀抖动）后再做角点吸附（带迟滞）。
+  /// 预览和圆钮放点共用这个入口，圆钮放的点和准星盘显示的位置一致。
+  /// 射线打空时返回 null 并复位平滑器。
+  SnapResult? _resolveSnap(List<HitCandidate> candidates) {
+    final best = bestPlaneHit(candidates);
+    if (best == null) {
+      _smoother.reset();
+      _wasCornerSnapped = false;
+      return null;
+    }
+    final smoothed = _smoother.smooth(best.position);
+    final snap = snapToFeaturePoint(
+      smoothed,
+      best.normal ?? const ArPoint(0, 1, 0),
+      best.planeId,
+      candidates,
+      wasCornerSnapped: _wasCornerSnapped,
+    );
+    _wasCornerSnapped = snap.snapped;
+    return snap;
+  }
+
   /// 准星命中测试 + 吸附，更新准星状态和水平盘；特征点只在后台算，不显示。
   /// 落点只认平面类命中——半空的特征点不算落点，避免量出空中距离。
   Future<void> _updateReticle() async {
@@ -171,12 +208,18 @@ class _ArMeasurePageState extends State<ArMeasurePage>
     try {
       final point = _reticleScreenPoint();
       final hits = await controller.performHitTest(x: point.x, y: point.y);
-      final snap = snapCenterHit(_toCandidates(hits));
+      final snap = _resolveSnap(_toCandidates(hits));
+      final endpoint = snap == null
+          ? null
+          : findEndpointSnapTarget(
+              snap.position,
+              _measurement.completedEndpoints,
+              wasEndpointSnapped: _wasEndpointSnapped,
+            );
+      _wasEndpointSnapped = endpoint != null;
       final state = snap == null
           ? _ReticleState.noHit
-          : findEndpointSnapTarget(
-                      snap.position, _measurement.completedEndpoints) !=
-                  null
+          : endpoint != null
               ? _ReticleState.endpointSnapped
               : snap.snapped
                   ? _ReticleState.cornerSnapped
@@ -337,10 +380,13 @@ class _ArMeasurePageState extends State<ArMeasurePage>
 
   /// 同步水平盘：圆环 + 中央小点，常驻节点，只改 transform 和颜色；
   /// 颜色变了才重建，没打到平面就藏起来。
+  /// transform 节流：姿态变化太小（位置 < 5mm 且法线夹角 < 2°）
+  /// 就不向原生推——轮询抖动不再每轮都推一次，卡顿就是这么来的。
   Future<void> _syncDisc(DiscPose? pose, Color color) async {
     final controller = _controller;
     if (controller == null) return;
     if (pose == null) {
+      _lastDiscPose = null;
       if (_discRing != null) {
         _discRing!.isHidden.value = true;
         _discDot!.isHidden.value = true;
@@ -383,9 +429,11 @@ class _ArMeasurePageState extends State<ArMeasurePage>
       );
       await controller.add(_discRing!);
       await controller.add(_discDot!);
-    } else {
+      _lastDiscPose = pose;
+    } else if (discPoseChangedEnough(_lastDiscPose, pose)) {
       _discRing!.transform = transform;
       _discDot!.transform = transform;
+      _lastDiscPose = pose;
     }
     if (_discRing!.isHidden.value) {
       _discRing!.isHidden.value = false;
@@ -401,7 +449,17 @@ class _ArMeasurePageState extends State<ArMeasurePage>
 
   void _onReticleDragUpdate(DragUpdateDetails details) {
     setState(() => _dragOffset += details.delta);
-    _updateReticle();
+    // 拖动节流：偏移挪够 8 像素或隔了 150ms 才测一次命中，
+    // 手指每动一像素就发一次原生 hitTest 是卡顿来源之一。
+    final now = DateTime.now();
+    final moved = (_dragOffset - _lastDragHitOffset).distance;
+    if (moved >= 8 ||
+        _lastDragHitTime == null ||
+        now.difference(_lastDragHitTime!).inMilliseconds >= 150) {
+      _lastDragHitOffset = _dragOffset;
+      _lastDragHitTime = now;
+      _updateReticle();
+    }
   }
 
   void _onReticleDragEnd(DragEndDetails _) {
@@ -425,13 +483,16 @@ class _ArMeasurePageState extends State<ArMeasurePage>
     try {
       final point = _reticleScreenPoint();
       final hits = await controller.performHitTest(x: point.x, y: point.y);
-      final snap = snapCenterHit(_toCandidates(hits));
+      // 和预览共用同一份平滑 + 迟滞状态：放的点就是准星盘显示的位置。
+      final snap = _resolveSnap(_toCandidates(hits));
       if (snap == null) return;
       // 先棱角吸附，再端点靠拢：离已有端点非常近就靠过去共用端点。
       final endpoint = findEndpointSnapTarget(
         snap.position,
         _measurement.completedEndpoints,
+        wasEndpointSnapped: _wasEndpointSnapped,
       );
+      _wasEndpointSnapped = endpoint != null;
       if (endpoint != null) {
         // 靠上已有端点：这个点就是老端点本身，它和待定点能不能成段，
         // 只看它到待定点所在平面的距离（共用的墙角同时在两个平面上，
