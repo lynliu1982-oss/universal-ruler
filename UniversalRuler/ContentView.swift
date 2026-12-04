@@ -1,0 +1,55 @@
+import SwiftUI
+
+/// 首页：两个入口，AR 尺和手机尺（屏幕尺）。
+struct ContentView: View {
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                NavigationLink {
+                    ARMeasureView()
+                } label: {
+                    EntryCard(
+                        systemImage: "view.in.ar",
+                        title: "AR 尺",
+                        subtitle: "打开摄像头，点一点量长度"
+                    )
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink {
+                    RulerView()
+                } label: {
+                    EntryCard(
+                        systemImage: "ruler",
+                        title: "手机尺",
+                        subtitle: "把实物贴到屏幕上，对着刻度读数"
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(16)
+            .navigationTitle("万能尺")
+        }
+    }
+}
+
+private struct EntryCard: View {
+    let systemImage: String
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 64))
+            Text(title)
+                .font(.system(size: 24, weight: .bold))
+            Text(subtitle)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
