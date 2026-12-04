@@ -1,5 +1,1216 @@
+import ARKit
+import CoreGraphics
+import CoreVideo
 import Foundation
+import simd
 
-/// AR 测距模型占位空壳：由另一位代理随后整个重写本文件（连同 ARMeasureView.swift）。
+// MARK: - AR 尺纯逻辑层
+//
+// 本文件放全部可脱离 ARKit 会话单独推理的逻辑（点/向量运算、吸附、
+// 同平面判定、图形识别、落点平滑与稳定、深度图采样与反投影）。
+// ARMeasureView.swift 只负责：ARView 会话、每帧 raycast / 深度采样、
+// RealityKit 实体同步、SwiftUI 覆盖层与手势。
+//
+// 内部距离统一用米；角度用度。
+// 数值全部从 Flutter 旧版原样移植（构建 8 / 构建 9 未完成版）：
+//   吸附（棱角/特征点）进 8cm / 出 10cm；端点靠拢进 5cm / 出 7cm；
+//   落点平滑 α=0.4、跳变 2cm 直接跟；放点稳定 4 帧、 spread 1cm；
+//   深度一致容差 8cm；同平面法线夹角 ≤10°、距离 ≤2cm；
+//   图形：最短边 5cm、直角 ±10°、平行 ±10°、邻边夹角 30°~150°、
+//   对边长度差 ≤2cm 或 10%、四点共面 ≤3cm、同一点判定 1mm；
+//   橡皮擦选中半径 10cm；平面范围校验容差 5cm；准星拖动上限 160pt，
+//   深度交叉验证只在拖动 ≤60pt 时做；圆盘抬离平面 2mm。
+
+// MARK: 点与向量（SIMD3<Float> 即 ArPoint）
+
+/// 世界坐标点（米）。直接用 SIMD3<Float>，与 ARKit / RealityKit 同构，
+/// 不再另包一层结构体，避免两套坐标来回换算出错。
+typealias ArPoint = SIMD3<Float>
+
+extension SIMD3 where Scalar == Float {
+    /// 到另一点的欧氏距离（米）。
+    func distance(to other: SIMD3<Float>) -> Float {
+        simd_distance(self, other)
+    }
+
+    /// 与另一点的中点。
+    func midpoint(_ other: SIMD3<Float>) -> SIMD3<Float> {
+        (self + other) * 0.5
+    }
+
+    /// 单位向量；零向量退回朝上，避免除零。
+    var normalized: SIMD3<Float> {
+        let l = simd_length(self)
+        guard l > 1e-9 else { return SIMD3<Float>(0, 1, 0) }
+        return self / l
+    }
+}
+
+/// 两个向量之间的夹角（度，0~180）。
+func angleBetween(_ a: ArPoint, _ b: ArPoint) -> Double {
+    let denom = simd_length(a) * simd_length(b)
+    guard denom > 1e-9 else { return 0 }
+    let cosValue = min(1, max(-1, simd_dot(a, b) / denom))
+    return Double(acos(cosValue)) * 180 / Double.pi
+}
+
+// MARK: 单位与格式化
+
+/// 按当前单位格式化距离（苹果测距仪的写法：厘米一位小数，英寸两位小数）。
+func formatArDistance(_ meters: Double, unit: RulerUnit) -> String {
+    switch unit {
+    case .cm:
+        return String(format: "%.1f 厘米", meters * 100)
+    case .inch:
+        return String(format: "%.2f 英寸", meters * 100 / 2.54)
+    }
+}
+
+/// 面积格式化（苹果测距仪的写法）：厘米一位小数，英寸两位小数。
+func formatArArea(_ sqMeters: Double, unit: RulerUnit) -> String {
+    switch unit {
+    case .cm:
+        return String(format: "%.1f 平方厘米", sqMeters * 10_000)
+    case .inch:
+        return String(format: "%.2f 平方英寸", sqMeters * 1550.0031)
+    }
+}
+
+// MARK: 线段与测量状态
+
+/// 两个点之间的一段距离。
+struct ArSegment: Identifiable {
+    /// 线段编号（量完一条加一），橡皮擦按它删。
+    let id: Int
+    let from: ArPoint
+    let to: ArPoint
+
+    var meters: Double { Double(from.distance(to: to)) }
+    var midpoint: ArPoint { from.midpoint(to) }
+}
+
+func pointToSegmentDistance(_ p: ArPoint, _ s: ArSegment) -> Float {
+    let v = s.to - s.from
+    let lenSq = simd_dot(v, v)
+    guard lenSq > 1e-12 else { return p.distance(to: s.from) }
+    var t = simd_dot(p - s.from, v) / lenSq
+    t = min(1, max(0, t))
+    return p.distance(to: s.from + t * v)
+}
+
+/// 两点成一段；旧线段全保留；撤销只撤未成段的待定点。
+final class ArMeasurement {
+    private(set) var completed: [ArSegment] = []
+    private(set) var current: [ArPoint] = []
+    private var nextSegmentId = 1
+
+    /// 已完成线段的全部端点，供端点靠拢用（不含正在量的第一个点，
+    /// 否则第二点靠回起点会量出一条长度为 0 的线段）。
+    var completedEndpoints: [ArPoint] {
+        completed.flatMap { [$0.from, $0.to] }
+    }
+
+    var hasPendingPoint: Bool { !current.isEmpty }
+    var isEmpty: Bool { completed.isEmpty && current.isEmpty }
+
+    var totalMeters: Double { completed.reduce(0) { $0 + $1.meters } }
+    var lastSegmentMeters: Double? { completed.last?.meters }
+
+    /// 放一个点：没有待定点时记为新线段的起点；已有待定点时与它成段。
+    /// 成段时返回那条线段，否则返回 nil。
+    @discardableResult
+    func addPoint(_ point: ArPoint) -> ArSegment? {
+        guard let first = current.first else {
+            current.append(point)
+            return nil
+        }
+        let segment = ArSegment(id: nextSegmentId, from: first, to: point)
+        nextSegmentId += 1
+        completed.append(segment)
+        current.removeAll()
+        return segment
+    }
+
+    /// 撤销上一个还没成段的点；没有待定点时什么都不做。
+    func undo() {
+        if !current.isEmpty { current.removeLast() }
+    }
+
+    /// 橡皮擦：删掉一条已完成的整条线段，其他线段不动。
+    func removeSegment(id: Int) {
+        completed.removeAll { $0.id == id }
+    }
+
+    /// 找到离 point 最近的线段，在 maxDistance 内返回它，否则返回 nil。
+    func findSegmentNear(_ point: ArPoint, maxDistance: Float = kErasePickRadiusMeters) -> ArSegment? {
+        var nearest: ArSegment?
+        var nearestDist = maxDistance
+        for s in completed {
+            let d = pointToSegmentDistance(point, s)
+            if d < nearestDist {
+                nearestDist = d
+                nearest = s
+            }
+        }
+        return nearest
+    }
+
+    func clear() {
+        completed.removeAll()
+        current.removeAll()
+    }
+}
+
+// MARK: 命中候选与落点选择
+
+/// raycast 命中的类型。只认已检测平面的实际几何/实际范围；
+/// 估算平面只做后备；特征点本身不当落点，只做吸附参考。
+enum HitType {
+    case existingPlaneGeometry
+    case existingPlaneInfinite
+    case estimatedPlane
+    case featurePoint
+}
+
+/// 一次 raycast 命中的一个候选落点（纯数据）。
+struct HitCandidate {
+    let type: HitType
+    let position: ArPoint
+    /// 命中平面的单位法线（平面类命中才有，取自命中变换的 Y 轴）。
+    let normal: ArPoint?
+    /// 已检测平面的锚点标识（只有 existingPlane 类命中才有）。
+    let planeId: UUID?
+    /// 相机到命中点的距离（米）。
+    let distance: Float
+    /// 已检测平面锚点的中心 / 范围 / 变换（范围校验用；平面在局部 XZ 面上）。
+    let planeCenter: ArPoint?
+    let planeExtent: ArPoint?
+    let planeTransform: simd_float4x4?
+}
+
+/// 命中类型优先级：已检测平面（范围内/几何）> 已检测平面（无限延伸）
+/// > 估算平面 > 特征点。
+private let kHitTypePriority: [HitType] = [
+    .existingPlaneGeometry,
+    .existingPlaneInfinite,
+    .estimatedPlane,
+    .featurePoint,
+]
+
+func selectBestHitIndex(_ types: [HitType]) -> Int {
+    var bestIndex = -1
+    var bestPriority = kHitTypePriority.count
+    for (i, t) in types.enumerated() {
+        if let p = kHitTypePriority.firstIndex(of: t), p < bestPriority {
+            bestPriority = p
+            bestIndex = i
+        }
+    }
+    return bestIndex
+}
+
+/// 平面范围校验容差：命中点落在实测矩形外 5 厘米内还算在范围内。
+let kPlaneExtentToleranceMeters: Float = 0.05
+
+/// 命中点是否落在已检测平面的实测矩形内：把命中点换到锚点局部坐标，
+/// 看 x/z 是否在 center ± extent/2（+ 容差）里。平面在局部 XZ 面上，y 不管。
+func isHitWithinPlaneExtent(
+    hit: ArPoint,
+    planeCenter: ArPoint,
+    planeExtent: ArPoint,
+    planeTransform: simd_float4x4,
+    tolerance: Float = kPlaneExtentToleranceMeters
+) -> Bool {
+    let local4 = planeTransform.inverse * SIMD4<Float>(hit.x, hit.y, hit.z, 1)
+    let dx = abs(local4.x - planeCenter.x)
+    let dz = abs(local4.z - planeCenter.z)
+    return dx <= planeExtent.x / 2 + tolerance
+        && dz <= planeExtent.z / 2 + tolerance
+}
+
+/// 这个命中不靠深度验证、直接就能当落点吗：
+/// - existingPlaneGeometry：ARKit 已保证命中在实测几何内，有锚点数据时
+///   再过一道矩形校验；
+/// - existingPlaneInfinite（无限延伸）：必须有锚点数据且命中在实测矩形内，
+///   超出范围的不算落点；没锚点数据就没法校验，也不认；
+/// - 估算平面：无限延伸、没有实测范围，预览里不认，只做放点时的后备。
+func isPlaceableWithoutDepth(_ h: HitCandidate) -> Bool {
+    switch h.type {
+    case .existingPlaneGeometry:
+        if let c = h.planeCenter, let e = h.planeExtent, let t = h.planeTransform {
+            return isHitWithinPlaneExtent(hit: h.position, planeCenter: c, planeExtent: e, planeTransform: t)
+        }
+        return true
+    case .existingPlaneInfinite:
+        guard let c = h.planeCenter, let e = h.planeExtent, let t = h.planeTransform else {
+            return false
+        }
+        return isHitWithinPlaneExtent(hit: h.position, planeCenter: c, planeExtent: e, planeTransform: t)
+    default:
+        return false
+    }
+}
+
+/// 从命中结果里挑真正能落点的那个（只认实测范围内的平面命中）；没有返回 nil。
+func selectPlaceableHit(_ hits: [HitCandidate]) -> HitCandidate? {
+    let placeable = hits.filter(isPlaceableWithoutDepth)
+    let best = selectBestHitIndex(placeable.map(\.type))
+    guard best >= 0 else { return nil }
+    return placeable[best]
+}
+
+/// 估算平面里的最稳命中（放点时的后备）；没有返回 nil。
+func bestEstimatedHit(_ hits: [HitCandidate]) -> HitCandidate? {
+    let estimated = hits.filter { $0.type == .estimatedPlane }
+    let best = selectBestHitIndex(estimated.map(\.type))
+    guard best >= 0 else { return nil }
+    return estimated[best]
+}
+
+// MARK: 激光雷达深度（sceneDepth）
+//
+// 深度图来自 ARFrame.sceneDepth（ARDepthData.depthMap，Float32，单位米）。
+// 中心像素不受深度图朝向旋转影响，用它做交叉验证与反投影最稳。
+// 深度值是沿光轴的 Z 距离；中心射线基本就是光轴，Z 距离与沿射线的
+// 欧氏距离可直接比（容差 8cm 内算对得上）。
+// 反投影用深度图自己的内参：ARDepthData.cameraCalibrationData.intrinsics
+// （已按深度图分辨率缩放）；拿不到时把相机内参按
+// 深度图尺寸 / 图像分辨率的比例缩放后用。
+// 深度法线用中心像素 ±2px 的邻点反投影后叉积求得，是真数据，
+// 不是猜的；退化时（邻点无效/共线）返回 nil，调用方再回退。
+
+/// 深度交叉验证容差：激光雷达深度与命中距离差 8 厘米内算对得上。
+let kDepthAgreementToleranceMeters: Float = 0.08
+
+/// 深度图某像素的深度（米）：拿不到 / 无效（≤0 / 非有限）返回 nil。
+func depthValue(atPixelX x: Int, y: Int, depthMap: CVPixelBuffer) -> Float? {
+    let width = CVPixelBufferGetWidth(depthMap)
+    let height = CVPixelBufferGetHeight(depthMap)
+    guard width > 0, height > 0, x >= 0, x < width, y >= 0, y < height else {
+        return nil
+    }
+    guard CVPixelBufferLockBaseAddress(depthMap, .readOnly) == kCVReturnSuccess else {
+        return nil
+    }
+    defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+    let bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+    let offset = y * bytesPerRow + x * MemoryLayout<Float>.size
+    let value = base.load(fromByteOffset: offset, as: Float.self)
+    guard value.isFinite, value > 0 else { return nil }
+    return value
+}
+
+/// 深度图中心像素的深度（米）。
+func depthValueAtCenter(_ depthMap: CVPixelBuffer) -> Float? {
+    let width = CVPixelBufferGetWidth(depthMap)
+    let height = CVPixelBufferGetHeight(depthMap)
+    return depthValue(atPixelX: width / 2, y: height / 2, depthMap: depthMap)
+}
+
+/// 激光雷达深度和平面命中距离对得上吗：depth 为 nil（没拿到深度）算没法确认，返回 false。
+func depthAgreesWithHit(hitDistance: Float, depth: Float?, tolerance: Float = kDepthAgreementToleranceMeters) -> Bool {
+    guard let depth else { return false }
+    return abs(hitDistance - depth) <= tolerance
+}
+
+/// 把深度图像素 (x, y, depth) 反投影成世界坐标点。
+/// depth 是沿光轴的 Z 距离；intrinsics 须是与深度图同分辨率的那组内参。
+func unprojectDepthPoint(
+    pixelX: Int,
+    pixelY: Int,
+    depth: Float,
+    intrinsics: simd_float3x3,
+    cameraTransform: simd_float4x4
+) -> ArPoint {
+    let pixel = SIMD3<Float>(Float(pixelX), Float(pixelY), 1)
+    let cameraPoint = intrinsics.inverse * pixel * depth
+    let world4 = cameraTransform * SIMD4<Float>(cameraPoint, 1)
+    return SIMD3<Float>(world4.x, world4.y, world4.z)
+}
+
+/// 从深度图局部梯度估计表面法线（中心 ±2px 三点反投影后叉积）。
+/// 法线朝向相机（与视线方向点积为正）。退化时返回 nil。
+func depthSurfaceNormal(
+    depthMap: CVPixelBuffer,
+    intrinsics: simd_float3x3,
+    cameraTransform: simd_float4x4,
+    cameraPosition: ArPoint
+) -> ArPoint? {
+    let width = CVPixelBufferGetWidth(depthMap)
+    let height = CVPixelBufferGetHeight(depthMap)
+    let cx = width / 2
+    let cy = height / 2
+    let step = 2
+    guard
+        let dc = depthValue(atPixelX: cx, y: cy, depthMap: depthMap),
+        let dx = depthValue(atPixelX: cx + step, y: cy, depthMap: depthMap),
+        let dy = depthValue(atPixelX: cx, y: cy + step, depthMap: depthMap)
+    else {
+        return nil
+    }
+    let pc = unprojectDepthPoint(pixelX: cx, pixelY: cy, depth: dc, intrinsics: intrinsics, cameraTransform: cameraTransform)
+    let px = unprojectDepthPoint(pixelX: cx + step, pixelY: cy, depth: dx, intrinsics: intrinsics, cameraTransform: cameraTransform)
+    let py = unprojectDepthPoint(pixelX: cx, pixelY: cy + step, depth: dy, intrinsics: intrinsics, cameraTransform: cameraTransform)
+    let n = simd_cross(px - pc, py - pc)
+    guard simd_length(n) > 1e-9 else { return nil }
+    var normal = n.normalized
+    // 法线朝向相机。
+    let toCamera = (cameraPosition - pc).normalized
+    if simd_dot(normal, toCamera) < 0 {
+        normal = -normal
+    }
+    return normal
+}
+
+// MARK: 吸附
+
+/// 棱角吸附半径：只在 8 厘米内小幅挪点，超过就当没吸住，避免落点乱跳。
+/// 迟滞：吸住之后要到 10 厘米才脱开，边界上来回跳不起来。
+let kSnapRadiusMeters: Float = 0.08
+let kSnapExitRadiusMeters: Float = 0.10
+
+/// 端点靠拢半径：新点离已有端点 5 厘米内就靠过去，共用端点。
+/// 迟滞：靠上之后要到 7 厘米才脱开，边界上来回跳不起来。
+let kEndpointSnapRadiusMeters: Float = 0.05
+let kEndpointExitRadiusMeters: Float = 0.07
+
+/// 吸附种类（准星颜色用：棱角黄、端点绿、无吸附白）。
+enum SnapKind: Equatable {
+    case none
+    case corner
+    case endpoint
+}
+
+/// 中心命中 + 吸附的结果；nil 表示射线什么都没打到。
+struct SnapResult {
+    let position: ArPoint
+    /// true 表示落点已贴在特征点（角点）上。
+    let snapped: Bool
+    /// 落点所在平面的单位法线（没有平面命中时默认朝上 +Y）。
+    let normal: ArPoint
+    /// 落点所在已检测平面的锚点标识（估算平面没有）。
+    let planeId: UUID?
+}
+
+/// 把平面落点向附近的特征点吸附（角点吸附）：特征点聚在墙边、桌角、
+/// 物体边缘，正好是人想量的角点。特征点本身不当落点，只做吸附参考。
+/// 迟滞：没吸住时进 8 厘米才吸，吸住后要到 10 厘米才脱开。
+func snapToFeaturePoint(
+    base: ArPoint,
+    normal: ArPoint,
+    planeId: UUID?,
+    featurePoints: [ArPoint],
+    wasCornerSnapped: Bool = false
+) -> SnapResult {
+    let radius = wasCornerSnapped ? kSnapExitRadiusMeters : kSnapRadiusMeters
+    var nearest: ArPoint?
+    var nearestDist = radius
+    for p in featurePoints {
+        let d = p.distance(to: base)
+        if d < nearestDist {
+            nearestDist = d
+            nearest = p
+        }
+    }
+    if let nearest {
+        return SnapResult(position: nearest, snapped: true, normal: normal, planeId: planeId)
+    }
+    return SnapResult(position: base, snapped: false, normal: normal, planeId: planeId)
+}
+
+/// 新点非常趋近已有端点时返回那个端点（靠过去共用端点，方便量闭合
+/// 形状、量相邻的边），否则返回 nil。
+func findEndpointSnapTarget(
+    point: ArPoint,
+    existing: [ArPoint],
+    wasEndpointSnapped: Bool = false
+) -> ArPoint? {
+    let radius = wasEndpointSnapped ? kEndpointExitRadiusMeters : kEndpointSnapRadiusMeters
+    var nearest: ArPoint?
+    var nearestDist = radius
+    for p in existing {
+        let d = p.distance(to: point)
+        if d < nearestDist {
+            nearestDist = d
+            nearest = p
+        }
+    }
+    return nearest
+}
+
+// MARK: 落点平滑与放点稳定
+
+/// 准星落点平滑：指数滑动平均系数；原始落点一次跳动超过
+/// kReticleSmoothingJumpMeters 算用户真的挪了手机，直接跟过去，不拖尾巴。
+let kReticleSmoothingAlpha: Float = 0.4
+let kReticleSmoothingJumpMeters: Float = 0.02
+
+/// 准星落点平滑器：对每帧的命中点做指数滑动平均，杀掉屏幕抖、跳点；
+/// 手机真的挪动时（一次跳 2 厘米以上）直接跟过去，不拖尾巴。
+/// 射线打空时调用 reset，避免用旧位置重现时跳一下。
+final class ReticleSmoother {
+    private var last: ArPoint?
+
+    func smooth(_ point: ArPoint) -> ArPoint {
+        guard let last else {
+            self.last = point
+            return point
+        }
+        if point.distance(to: last) > kReticleSmoothingJumpMeters {
+            self.last = point
+            return point
+        }
+        let smoothed = last + kReticleSmoothingAlpha * (point - last)
+        self.last = smoothed
+        return smoothed
+    }
+
+    func reset() { last = nil }
+}
+
+/// 放点多帧稳定门：同一个落点连续几帧位置稳定了才确认，
+/// 别一帧的跳变就放点。配合 ReticleSmoother 用。
+let kPlacementStabilitySamples = 4
+let kPlacementStabilitySpreadMeters: Float = 0.01
+
+final class PlacementStability {
+    private var recent: [ArPoint] = []
+
+    func add(_ point: ArPoint) {
+        recent.append(point)
+        if recent.count > kPlacementStabilitySamples {
+            recent.removeFirst()
+        }
+    }
+
+    /// 最近 4 次落点都有、且彼此距离都在 1 厘米内，才算稳住了。
+    var isStable: Bool {
+        guard recent.count >= kPlacementStabilitySamples else { return false }
+        for i in recent.indices {
+            for j in (i + 1)..<recent.count {
+                if recent[i].distance(to: recent[j]) > kPlacementStabilitySpreadMeters {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    func reset() { recent.removeAll() }
+}
+
+// MARK: 同平面约束
+
+/// 同平面判定容差：法线夹角 ≤10°，第二点到第一个点所在平面的距离 ≤2cm。
+let kSamePlaneNormalAngleDegrees = 10.0
+let kSamePlaneDistanceMeters: Float = 0.02
+
+/// 一次放点的平面信息：落点 + 平面标识 + 平面法线。
+struct PlacedPoint {
+    let position: ArPoint
+    let planeId: UUID?
+    let normal: ArPoint?
+}
+
+/// 同平面判定结果。
+enum PlaneCheck {
+    case samePlane
+    case differentPlane
+    case noPlane
+}
+
+/// 判定两个放点是否在同一个平面上：
+/// - 两个点都有平面 id 且相同：直接算同一平面；
+/// - 否则走几何判定：法线夹角 ≤10°（法线无朝向，取夹角与补角的较小值），
+///   且第二点到第一个点所在平面的距离 ≤2cm 才算同一平面
+///   （平面锚点会分裂/合并，不能只认 id，同一桌面两次命中可能拿到
+///   不同的锚点 id）；
+/// - 任一点连法线都没有（没打到平面）：算没打到平面。
+func checkSamePlane(_ first: PlacedPoint, _ second: PlacedPoint) -> PlaneCheck {
+    if let id1 = first.planeId, let id2 = second.planeId, id1 == id2 {
+        return .samePlane
+    }
+    guard let n1 = first.normal, let n2 = second.normal else {
+        return .noPlane
+    }
+    let angle = angleBetween(n1, n2)
+    let effectiveAngle = min(angle, 180 - angle)
+    if effectiveAngle > kSamePlaneNormalAngleDegrees {
+        return .differentPlane
+    }
+    let dist = abs(simd_dot(second.position - first.position, n1.normalized))
+    if dist > kSamePlaneDistanceMeters {
+        return .differentPlane
+    }
+    return .samePlane
+}
+
+// MARK: 圆盘准星（2D 屏幕椭圆）
+//
+// 选 2D 覆盖层椭圆，不用 RealityKit 3D 圆环实体，原因见构建 9 根因分析：
+// Flutter 版 3D 圆环方向连反两次——第一次以为插件把矩阵转置了而预转置，
+// 实证矩阵原样到达（平移一直是对的，转置会把平移挪走）；真正的错在法线
+// 来源：中心射线对着光面显示器时 ARKit 检不出垂直平面，命中的是无限延伸
+// 的估算水平面（法线恒 +Y）或特征点，圆环于是恒水平躺着。3D 朝向依赖
+// 未经验证的矩阵约定与不可靠的法线来源，2D 椭圆只依赖一个可验证的标量。
+// 圆代表的是被观测物体的表面状态，不是手机水平仪：形状只取
+// |法线 · 视线方向|，法线只取 ARKit 平面法线 / 激光雷达深度法线，
+// 绝不用手机陀螺仪。
+// 短长轴比 = |法线 · 视线方向|，视线方向指从被测点指向相机。
+// 法线与视线平行（表面正对手机）→ 1，正圆；夹角 45° → 约 0.71 的椭圆；
+// 法线与视线垂直（表面与视线平行）→ 0，细线。
+// 已知局限：长轴固定画成水平的；侧向掠过墙面时真实长轴该是竖直的，
+// 这里先按水平处理（构建 9 已验证过的形态）。
+
+/// 圆盘在屏幕上的形状：短长轴比。
+func discScreenRatio(normal: ArPoint, viewDirection: ArPoint) -> Double {
+    Double(abs(simd_dot(normal.normalized, viewDirection.normalized)))
+}
+
+// MARK: 准星拖动 + 吸附震动
+
+/// 准星拖动上限：手指最多把准星从屏幕中央挪开 160 逻辑像素。
+let kReticleMaxDragPixels: Double = 160.0
+
+/// 深度验证只在准星离屏幕中央不太远时做：拖得太远，中心深度像素
+/// 对不上这条射线。单位：逻辑像素。
+let kDepthCheckMaxDragPixels: Double = 60.0
+
+/// 准星在屏幕上的位置：中央 + 手指拖动的偏移（圆形限幅，松手后回到中央）。
+/// 返回的点钳在视图内。
+func reticleScreenPoint(viewSize: CGSize, dragOffset: CGSize) -> CGPoint {
+    var dx = dragOffset.width
+    var dy = dragOffset.height
+    let len = hypot(dx, dy)
+    if len > kReticleMaxDragPixels {
+        let scale = kReticleMaxDragPixels / len
+        dx *= scale
+        dy *= scale
+    }
+    let x = min(max(viewSize.width / 2 + dx, 0), viewSize.width)
+    let y = min(max(viewSize.height / 2 + dy, 0), viewSize.height)
+    return CGPoint(x: x, y: y)
+}
+
+/// 吸附震动触发：只有从“没吸住”变“吸住”的瞬间震一次；
+/// 一直吸住、一直没吸住、两种吸住之间切换，都不震。
+func shouldVibrateOnSnapChange(wasSnapped: Bool, isSnapped: Bool) -> Bool {
+    !wasSnapped && isSnapped
+}
+
+/// 橡皮擦选中半径：十字对准的点离某条线段 10 厘米内就选中它擦掉。
+let kErasePickRadiusMeters: Float = 0.10
+
+// MARK: 图形识别：矩形 / 平行四边形自动补齐
+
+/// 识别容差（按真机实测手感定，别太松以免把普通几条线硬凑成图形）：
+/// 最短边 5 厘米；直角容差 ±10°；平行容差 10°；邻边夹角 30°~150°；
+/// 对边长度差不超过 2 厘米或 10%；四点共面容差 3 厘米；同一点判定 1 毫米。
+let kShapeMinEdgeMeters: Float = 0.05
+let kShapeRightAngleToleranceDegrees = 10.0
+let kShapeParallelToleranceDegrees = 10.0
+let kShapeMinAdjacentAngleDegrees = 30.0
+let kShapeMaxAdjacentAngleDegrees = 150.0
+let kShapeLengthToleranceMeters: Float = 0.02
+let kShapeLengthToleranceRatio: Float = 0.10
+let kShapeCoplanarToleranceMeters: Float = 0.03
+let kShapePointMatchMeters: Float = 0.001
+
+enum ShapeKind {
+    case rectangle
+    case parallelogram
+
+    var label: String {
+        switch self {
+        case .rectangle: return "矩形"
+        case .parallelogram: return "平行四边形"
+        }
+    }
+}
+
+/// 识别出的一个图形：矩形或平行四边形。
+struct ArShape: Identifiable {
+    var id: String {
+        corners.map { String(format: "%.3f,%.3f,%.3f", $0.x, $0.y, $0.z) }
+            .sorted().joined(separator: "|")
+    }
+
+    let kind: ShapeKind
+    /// 按顺序的四个角点。
+    let corners: [ArPoint]
+    /// 面积（平方米）= 相邻边向量叉积的模。
+    let areaSquareMeters: Double
+    /// 构成这个图形的用户线段 id。
+    let sourceSegmentIds: [Int]
+    /// 需要系统补的边（每条都是 from→to）；id 为 -1，表示不是用户量的。
+    let missingEdges: [ArSegment]
+
+    var center: ArPoint {
+        corners.reduce(SIMD3<Float>(0, 0, 0), +) / Float(corners.count)
+    }
+}
+
+private func samePoint(_ a: ArPoint, _ b: ArPoint) -> Bool {
+    a.distance(to: b) <= kShapePointMatchMeters
+}
+
+private func hasSegment(_ segments: [ArSegment], _ a: ArPoint, _ b: ArPoint) -> Bool {
+    segments.contains {
+        (samePoint($0.from, a) && samePoint($0.to, b))
+            || (samePoint($0.from, b) && samePoint($0.to, a))
+    }
+}
+
+private func lengthsClose(_ a: Float, _ b: Float) -> Bool {
+    abs(a - b) <= max(kShapeLengthToleranceMeters, kShapeLengthToleranceRatio * max(a, b))
+}
+
+private func isRightAngle(_ degrees: Double) -> Bool {
+    abs(degrees - 90) <= kShapeRightAngleToleranceDegrees
+}
+
+private func isPlausibleAdjacentAngle(_ degrees: Double) -> Bool {
+    degrees >= kShapeMinAdjacentAngleDegrees && degrees <= kShapeMaxAdjacentAngleDegrees
+}
+
+private func areParallel(_ a: ArPoint, _ b: ArPoint) -> Bool {
+    let angle = angleBetween(a, b)
+    return angle <= kShapeParallelToleranceDegrees || angle >= 180 - kShapeParallelToleranceDegrees
+}
+
+/// 两条线段共有的端点（0 个、1 个或 2 个；2 个表示两条线段重合）。
+private func sharedEndpoints(_ a: ArSegment, _ b: ArSegment) -> [ArPoint] {
+    var shared: [ArPoint] = []
+    for p in [a.from, a.to] {
+        if samePoint(p, b.from) || samePoint(p, b.to) {
+            shared.append(p)
+        }
+    }
+    return shared
+}
+
+/// U 形链 P0-P1-P2-P3：对边平行等长、四点共面、闭合边还没量过，
+/// 就认作平行四边形（四个角都是直角时认作矩形），补最后一条边。
+private func tryUChain(ids: [Int], pts: [ArPoint], segments: [ArSegment]) -> ArShape? {
+    let p0 = pts[0], p1 = pts[1], p2 = pts[2], p3 = pts[3]
+    let e1 = p1 - p0, e2 = p2 - p1, e3 = p3 - p2
+    guard simd_length(e1) >= kShapeMinEdgeMeters,
+          simd_length(e2) >= kShapeMinEdgeMeters,
+          simd_length(e3) >= kShapeMinEdgeMeters else {
+        return nil
+    }
+    let angle1 = angleBetween(e1, e2)
+    let angle2 = angleBetween(e2, e3)
+    guard isPlausibleAdjacentAngle(angle1), isPlausibleAdjacentAngle(angle2) else {
+        return nil
+    }
+    guard areParallel(e1, e3), lengthsClose(simd_length(e1), simd_length(e3)) else {
+        return nil
+    }
+    // 共面：P3 到平面 P0P1P2 的距离。
+    let normal = simd_cross(e1, e2)
+    guard simd_length(normal) > 1e-9 else { return nil }
+    let dist = abs(simd_dot(p3 - p0, normal) / simd_length(normal))
+    guard dist <= kShapeCoplanarToleranceMeters else { return nil }
+    // 闭合边已经量过，说明图形量满了，没什么可补。
+    guard !hasSegment(segments, p3, p0) else { return nil }
+    let closing = p0 - p3
+    guard simd_length(closing) >= kShapeMinEdgeMeters else { return nil }
+    guard isPlausibleAdjacentAngle(angleBetween(e3, closing)),
+          isPlausibleAdjacentAngle(angleBetween(closing, e1)) else {
+        return nil
+    }
+    let isRectangle = isRightAngle(angle1) && isRightAngle(angle2)
+    return ArShape(
+        kind: isRectangle ? .rectangle : .parallelogram,
+        corners: [p0, p1, p2, p3],
+        areaSquareMeters: Double(simd_length(simd_cross(e1, e2))),
+        sourceSegmentIds: ids,
+        missingEdges: [ArSegment(id: -1, from: p3, to: p0)]
+    )
+}
+
+/// 从已量的线段里识别矩形 / 平行四边形。
+/// 只认两种够格的情况：两条共端点的邻边（L 形），或三条边连成的链（U 形）。
+/// 两条互不相接的平行线不认——容易把不同物体的边硬凑成图形。
+/// 已经量满四条边的闭合图形不认，没什么可补的。
+/// 单线、夹角过小（<30° 或 >150°）、边 <5cm 的都不认。
+func recognizeShapes(_ segments: [ArSegment]) -> [ArShape] {
+    guard segments.count >= 2 else { return [] }
+    var shapes: [ArShape] = []
+    var usedInU = Set<Int>()
+
+    // 先认 U 形：以每条线段为中间边，找两边各接一条的链。
+    for s2 in segments {
+        for s1 in segments where s1.id != s2.id {
+            let shared12 = sharedEndpoints(s1, s2)
+            guard shared12.count == 1 else { continue }
+            let p1 = shared12[0]
+            let p0 = samePoint(s1.from, p1) ? s1.to : s1.from
+            let p2 = samePoint(s2.from, p1) ? s2.to : s2.from
+            for s3 in segments where s3.id != s2.id && s3.id != s1.id {
+                let shared23 = sharedEndpoints(s2, s3)
+                guard shared23.count == 1, samePoint(shared23[0], p2) else { continue }
+                let p3 = samePoint(s3.from, p2) ? s3.to : s3.from
+                if let shape = tryUChain(ids: [s1.id, s2.id, s3.id], pts: [p0, p1, p2, p3], segments: segments) {
+                    shapes.append(shape)
+                    usedInU.formUnion([s1.id, s2.id, s3.id])
+                }
+            }
+        }
+    }
+
+    // 再认 L 形：两条共端点的邻边，补出平行四边形的另外两条边。
+    // 第四角点 D = B + C − A。
+    for i in segments.indices {
+        for j in (i + 1)..<segments.count {
+            let s1 = segments[i], s2 = segments[j]
+            guard !usedInU.contains(s1.id), !usedInU.contains(s2.id) else { continue }
+            let shared = sharedEndpoints(s1, s2)
+            guard shared.count == 1 else { continue }
+            let a = shared[0]
+            let b = samePoint(s1.from, a) ? s1.to : s1.from
+            let c = samePoint(s2.from, a) ? s2.to : s2.from
+            let ab = b - a, ac = c - a
+            guard simd_length(ab) >= kShapeMinEdgeMeters,
+                  simd_length(ac) >= kShapeMinEdgeMeters else {
+                continue
+            }
+            let angle = angleBetween(ab, ac)
+            guard isPlausibleAdjacentAngle(angle) else { continue }
+            let d = b + c - a
+            var missing: [ArSegment] = []
+            if !hasSegment(segments, b, d) {
+                missing.append(ArSegment(id: -1, from: b, to: d))
+            }
+            if !hasSegment(segments, c, d) {
+                missing.append(ArSegment(id: -1, from: c, to: d))
+            }
+            guard !missing.isEmpty else { continue }
+            shapes.append(ArShape(
+                kind: isRightAngle(angle) ? .rectangle : .parallelogram,
+                corners: [a, b, d, c],
+                areaSquareMeters: Double(simd_length(simd_cross(ab, ac))),
+                sourceSegmentIds: [s1.id, s2.id],
+                missingEdges: missing
+            ))
+        }
+    }
+
+    // 去重：同一组角点只留一个图形（U 形正反两个方向会各认一次）。
+    var seen = Set<String>()
+    return shapes.filter { seen.insert($0.id).inserted }
+}
+
+// MARK: - ARMeasureModel：会话状态机（ObservableObject）
+//
+// 落点解析优先级（每帧，见 resolveReticle）：
+//   1. 激光雷达深度点（sceneDepth 中心像素反投影，真表面点）。
+//      有平面命中且距离对得上（8cm 内）时，取该平面的法线与平面 id；
+//      对不上时仍以深度点为准（真表面优先于检出的平面），
+//      法线用深度图局部梯度，梯度退化时退回“正对相机”假设。
+//   2. 没深度点时：已检测平面实际几何内的命中（existingPlaneGeometry，
+//      再过一道实测矩形范围校验；超出范围不认）。
+//   3. 没激光雷达的设备（depthSupported == false）：估算平面做后备。
+//      有激光雷达但本帧没拿到深度时，估算平面不认——宁可本帧无落点，
+//      也不要把无限延伸的估算平面当真表面。
+//   特征点永远不当落点，只做棱角吸附参考。
+//   落点再过指数平滑（α=0.4）与多帧稳定门（4 帧 / 1cm）。
+//
+// 深度接没接上，由 coordinator 每帧如实填：depthSupported 是
+// ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) 的
+// 静态查询结果；本帧有没有深度点，看 frame.sceneDepth 的中心像素
+// 是否有效。拿不到深度时走回退，不硬编数据。
+
+/// 准星落点的数据来源（顶部小字如实显示，供核验）。
+enum ReticleSource: Equatable {
+    /// 激光雷达深度点（平面法线对得上 / 仅深度法线两种子情况不区分显示）。
+    case depth
+    /// 已检测平面实际几何内的命中。
+    case plane
+    /// 估算平面（仅无激光雷达设备上的后备）。
+    case estimatedPlane
+
+    var label: String {
+        switch self {
+        case .depth: return "激光雷达深度"
+        case .plane: return "平面"
+        case .estimatedPlane: return "估算平面"
+        }
+    }
+}
+
+/// 准星当前状态（每帧由 coordinator 的 resolveReticle 更新）。
+struct ReticleState: Equatable {
+    let position: ArPoint
+    let normal: ArPoint
+    let planeId: UUID?
+    let snapKind: SnapKind
+    let screenPoint: CGPoint
+    /// 圆盘短长轴比 = |法线 · 视线方向|：1 正圆，0 细线。
+    let discRatio: Double
+    let source: ReticleSource
+
+    static func == (lhs: ReticleState, rhs: ReticleState) -> Bool {
+        lhs.position == rhs.position
+            && lhs.normal == rhs.normal
+            && lhs.planeId == rhs.planeId
+            && lhs.snapKind == rhs.snapKind
+            && lhs.screenPoint == rhs.screenPoint
+            && lhs.discRatio == rhs.discRatio
+            && lhs.source == rhs.source
+    }
+}
+
+/// 3D 场景覆盖层的标识（线段 / 补边 / 待定点）。
+struct LabelOverlay: Identifiable, Equatable {
+    let id: String
+    let text: String
+    let point: CGPoint
+    let amber: Bool
+}
+
 final class ARMeasureModel: ObservableObject {
+    // MARK: 发布给 View 的状态
+
+    @Published var unit: RulerUnit = .cm
+    @Published private(set) var reticle: ReticleState?
+    @Published private(set) var segments: [ArSegment] = []
+    @Published private(set) var pendingPoint: ArPoint?
+    /// 正在量的本段实时长度（有待定点时 = 待定点到准星的距离；否则为最后一段）。
+    @Published private(set) var liveCurrentMeters: Double?
+    @Published private(set) var activeShapes: [ArShape] = []
+    @Published private(set) var labelOverlays: [LabelOverlay] = []
+    @Published private(set) var message: String?
+    @Published private(set) var isEraseMode = false
+    @Published var dragOffset: CGSize = .zero
+    @Published var viewSize: CGSize = .zero
+    /// 场景实体版本号：线段 / 补边 / 待定点变化时 +1，coordinator 据此重建实体。
+    @Published private(set) var sceneVersion = 0
+    /// 本设备是否支持逐像素深度（静态能力查询结果，非本帧状态）。
+    @Published private(set) var depthSupported = false
+
+    /// 全部已量长度（米）。
+    var totalMeters: Double { segments.reduce(0) { $0 + $1.meters } }
+
+    // MARK: 内部状态
+
+    private let measurement = ArMeasurement()
+    private let smoother = ReticleSmoother()
+    private let stability = PlacementStability()
+    private var pendingPlaced: PlacedPoint?
+    private var wasCornerSnapped = false
+    private var wasEndpointSnapped = false
+    private var lastNearSegmentId: Int?
+    private var lastShapeSegmentVersion = -1
+    private var segmentsVersion = 0
+    private var messageToken = 0
+
+    init() {}
+
+    // MARK: 会话配置
+
+    func setDepthSupported(_ supported: Bool) {
+        depthSupported = supported
+    }
+
+    // MARK: 准星解析（每帧由 coordinator 调用）
+
+    /// 准星在屏幕上的位置：中央 + 手指拖动偏移（圆形限幅 160pt）。
+    func currentReticleScreenPoint() -> CGPoint {
+        reticleScreenPoint(viewSize: viewSize, dragOffset: dragOffset)
+    }
+
+    /// 拖动幅度（逻辑像素），供深度交叉验证门限（≤60pt 才用中心深度像素）用。
+    var dragMagnitude: Double { hypot(dragOffset.width, dragOffset.height) }
+
+    /// 解析本帧准星落点。返回 nil 表示本帧射线什么都没打到（无落点）。
+    ///
+    /// - Parameters:
+    ///   - depthPoint: 激光雷达深度中心像素反投影的世界坐标点（nil = 本帧没拿到有效深度）。
+    ///   - depthNormal: 深度图局部梯度估计的表面法线（nil = 梯度退化）。
+    ///   - geometryHits: existingPlaneGeometry 的 raycast 命中。
+    ///   - estimatedHits: estimatedPlane 的 raycast 命中。
+    ///   - featurePoints: 本帧原始特征点（只做吸附参考）。
+    ///   - cameraPosition: 相机世界坐标。
+    func resolveReticle(
+        depthPoint: ArPoint?,
+        depthNormal: ArPoint?,
+        geometryHits: [HitCandidate],
+        estimatedHits: [HitCandidate],
+        featurePoints: [ArPoint],
+        cameraPosition: ArPoint
+    ) {
+        let screenPoint = currentReticleScreenPoint()
+        let placeable = selectPlaceableHit(geometryHits)
+
+        var basePosition: ArPoint?
+        var baseNormal: ArPoint?
+        var basePlaneId: UUID?
+        var source: ReticleSource
+
+        if let depthPoint {
+            // 路径 1：激光雷达深度点优先（真表面）。
+            basePosition = depthPoint
+            source = .depth
+            if let plane = placeable,
+               depthAgreesWithHit(
+                   hitDistance: cameraPosition.distance(to: plane.position),
+                   depth: cameraPosition.distance(to: depthPoint)
+               ) {
+                // 深度与平面命中对得上（8cm 内）：取平面的法线与平面 id。
+                baseNormal = plane.normal
+                basePlaneId = plane.planeId
+            } else {
+                // 对不上或根本没平面命中：仍以深度点为准，法线用深度梯度。
+                baseNormal = depthNormal
+                basePlaneId = nil
+            }
+        } else if let plane = placeable {
+            // 路径 2：没深度点，回退到已检测平面实际几何内的命中。
+            basePosition = plane.position
+            baseNormal = plane.normal
+            basePlaneId = plane.planeId
+            source = .plane
+        } else if !depthSupported, let estimated = bestEstimatedHit(estimatedHits) {
+            // 路径 3：没激光雷达的设备，估算平面做后备。
+            basePosition = estimated.position
+            baseNormal = estimated.normal
+            basePlaneId = nil
+            source = .estimatedPlane
+        } else {
+            // 本帧无落点：复位平滑与稳定门，避免旧位置重现时跳一下。
+            smoother.reset()
+            stability.reset()
+            wasCornerSnapped = false
+            wasEndpointSnapped = false
+            if reticle != nil {
+                reticle = nil
+                liveCurrentMeters = pendingPoint == nil ? measurement.lastSegmentMeters : nil
+            }
+            return
+        }
+
+        guard let rawPosition = basePosition else {
+            reticle = nil
+            return
+        }
+
+        // 法线兜底：深度梯度与平面法线都拿不到时，假设表面正对相机
+        // （圆盘显示正圆）。这只是显示兜底，不参与同平面判定以外的量测。
+        let viewDirGuess = (cameraPosition - rawPosition).normalized
+        let normal = (baseNormal ?? -viewDirGuess).normalized
+
+        // 吸附：先棱角（特征点，8/10cm 迟滞），再端点（5/7cm 迟滞，优先）。
+        let cornerSnap = snapToFeaturePoint(
+            base: rawPosition,
+            normal: normal,
+            planeId: basePlaneId,
+            featurePoints: featurePoints,
+            wasCornerSnapped: wasCornerSnapped
+        )
+        var position = cornerSnap.position
+        var snapKind: SnapKind = cornerSnap.snapped ? .corner : .none
+        wasCornerSnapped = cornerSnap.snapped
+        if let endpoint = findEndpointSnapTarget(
+            point: position,
+            existing: measurement.completedEndpoints,
+            wasEndpointSnapped: wasEndpointSnapped
+        ) {
+            position = endpoint
+            snapKind = .endpoint
+            wasEndpointSnapped = true
+        } else {
+            wasEndpointSnapped = false
+        }
+
+        // 指数平滑 + 多帧稳定门。
+        let smoothed = smoother.smooth(position)
+        stability.add(smoothed)
+
+        let viewDirection = (cameraPosition - smoothed).normalized
+        let ratio = discScreenRatio(normal: normal, viewDirection: viewDirection)
+
+        reticle = ReticleState(
+            position: smoothed,
+            normal: normal,
+            planeId: basePlaneId,
+            snapKind: snapKind,
+            screenPoint: screenPoint,
+            discRatio: ratio,
+            source: source
+        )
+
+        // 本段实时长度：有待定点时显示待定点到准星的距离。
+        if let pending = pendingPoint {
+            liveCurrentMeters = Double(pending.distance(to: smoothed))
+        } else {
+            liveCurrentMeters = measurement.lastSegmentMeters
+        }
+    }
+
+    // MARK: 放点 / 撤销 / 擦除 / 清除
+
+    /// 圆钮点按：放点；橡皮擦模式下改为删准星对准的线段。
+    func handleRoundButtonTap() {
+        if isEraseMode {
+            eraseSegmentAtReticle()
+        } else {
+            placePoint()
+        }
+    }
+
+    /// 拖动结束：轻点（位移 <12pt）算点按；否则只是松手回中央。
+    func handleReticleDragEnded(wasTap: Bool) {
+        dragOffset = .zero
+        if wasTap {
+            handleRoundButtonTap()
+        }
+    }
+
+    /// 放一个点。须先稳住（多帧稳定门）；同平面约束不过时不放点并提示。
+    func placePoint() {
+        guard let current = reticle else {
+            setMessage("先对准平面或物体表面")
+            return
+        }
+        guard stability.isStable else {
+            setMessage("稳住手机，等落点稳定再放点")
+            return
+        }
+        let placed = PlacedPoint(position: current.position, planeId: current.planeId, normal: current.normal)
+        if let pending = pendingPlaced {
+            let check: PlaneCheck
+            if current.snapKind == .endpoint {
+                // 靠上已有端点时，只看端点到待定点所在平面的距离（≤2cm）。
+                let dist = abs(simd_dot(current.position - pending.position, pending.normal?.normalized ?? SIMD3<Float>(0, 1, 0)))
+                check = dist <= kSamePlaneDistanceMeters ? .samePlane : .differentPlane
+            } else {
+                check = checkSamePlane(pending, placed)
+            }
+            if check == .differentPlane {
+                setMessage("两点不在同一平面，挪一下再试")
+                return
+            }
+            // noPlane：无法判定，不拦（激光雷达深度点在曲面物体上也可能没平面 id）。
+        }
+        if measurement.hasPendingPoint {
+            if let segment = measurement.addPoint(current.position) {
+                pendingPlaced = nil
+                segments = measurement.completed
+                segmentsVersion += 1
+                sceneVersion += 1
+                liveCurrentMeters = segment.meters
+                recomputeActiveShapes(force: true)
+            }
+        } else {
+            measurement.addPoint(current.position)
+            pendingPlaced = placed
+            pendingPoint = current.position
+            sceneVersion += 1
+        }
+    }
+
+    /// 撤销：只撤未成段的待定点。
+    func undo() {
+        guard measurement.hasPendingPoint else { return }
+        measurement.undo()
+        pendingPlaced = nil
+        pendingPoint = nil
+        sceneVersion += 1
+    }
+
+    /// 橡皮擦：对准线段按圆钮，删整条用户线段（补边不是用户线段，不参与）。
+    func eraseSegmentAtReticle() {
+        guard let current = reticle else {
+            setMessage("先对准一条线")
+            return
+        }
+        guard let target = measurement.findSegmentNear(current.position) else {
+            setMessage("对准一条线再按")
+            return
+        }
+        measurement.removeSegment(id: target.id)
+        segments = measurement.completed
+        segmentsVersion += 1
+        sceneVersion += 1
+        recomputeActiveShapes(force: true)
+    }
+
+    /// 清除：全清，并退出擦除模式。
+    func clearAll() {
+        measurement.clear()
+        pendingPlaced = nil
+        pendingPoint = nil
+        segments = []
+        activeShapes = []
+        segmentsVersion += 1
+        sceneVersion += 1
+        isEraseMode = false
+        liveCurrentMeters = nil
+        lastNearSegmentId = nil
+    }
+
+    func toggleEraseMode() {
+        isEraseMode.toggle()
+    }
+
+    func toggleUnit() {
+        unit = unit == .cm ? .inch : .cm
+    }
+
+    // MARK: 图形识别门控
+
+    /// 图形识别只在准星停留在某条线段上时展示：只认包含该线段的图形
+    /// （L 形两条共端点邻边 / U 形三条边链，见 recognizeShapes）。
+    /// 准星离开线段时图形隐藏；线段变化时强制重算。
+    func updateActiveShapes(nearSegment: ArSegment?) {
+        let nearId = nearSegment?.id
+        if nearId == lastNearSegmentId, lastShapeSegmentVersion == segmentsVersion {
+            return
+        }
+        lastNearSegmentId = nearId
+        lastShapeSegmentVersion = segmentsVersion
+        recomputeActiveShapes(force: false)
+    }
+
+    private func recomputeActiveShapes(force: Bool) {
+        let all = recognizeShapes(measurement.completed)
+        let filtered: [ArShape]
+        if let nearId = lastNearSegmentId {
+            filtered = all.filter { $0.sourceSegmentIds.contains(nearId) }
+        } else {
+            filtered = []
+        }
+        if force || filtered.map(\.id) != activeShapes.map(\.id) {
+            activeShapes = filtered
+            sceneVersion += 1
+        }
+    }
+
+    // MARK: 标签覆盖层（coordinator 每帧投影后填入）
+
+    func setLabelOverlays(_ overlays: [LabelOverlay]) {
+        if overlays != labelOverlays {
+            labelOverlays = overlays
+        }
+    }
+
+    // MARK: 提示
+
+    func setMessage(_ text: String) {
+        message = text
+        messageToken += 1
+        let token = messageToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.messageToken == token else { return }
+            self.message = nil
+        }
+    }
+
+    func clearMessage() {
+        messageToken += 1
+        message = nil
+    }
 }
