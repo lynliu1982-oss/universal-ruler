@@ -25,6 +25,22 @@ class ArPoint {
         (y + other.y) / 2,
         (z + other.z) / 2,
       );
+
+  ArPoint operator +(ArPoint other) =>
+      ArPoint(x + other.x, y + other.y, z + other.z);
+
+  ArPoint operator -(ArPoint other) =>
+      ArPoint(x - other.x, y - other.y, z - other.z);
+
+  double dot(ArPoint other) => x * other.x + y * other.y + z * other.z;
+
+  ArPoint cross(ArPoint other) => ArPoint(
+        y * other.z - z * other.y,
+        z * other.x - x * other.z,
+        x * other.y - y * other.x,
+      );
+
+  double get length => math.sqrt(x * x + y * y + z * z);
 }
 
 /// 两个点之间的一段距离。
@@ -240,4 +256,249 @@ class ArMeasurement {
     _completed.clear();
     _current.clear();
   }
+}
+
+/// ---------- 图形识别：矩形 / 平行四边形自动补齐 ----------
+
+/// 识别容差（按真机实测手感定，别太松以免把普通几条线硬凑成图形）：
+/// 最短边 5 厘米；直角容差 ±10°；平行容差 10°；邻边夹角 30°~150°；
+/// 对边长度差不超过 2 厘米或 10%；四点共面容差 3 厘米；同一点判定 1 毫米。
+const double kShapeMinEdgeMeters = 0.05;
+const double kShapeRightAngleToleranceDegrees = 10.0;
+const double kShapeParallelToleranceDegrees = 10.0;
+const double kShapeMinAdjacentAngleDegrees = 30.0;
+const double kShapeMaxAdjacentAngleDegrees = 150.0;
+const double kShapeLengthToleranceMeters = 0.02;
+const double kShapeLengthToleranceRatio = 0.10;
+const double kShapeCoplanarToleranceMeters = 0.03;
+const double kShapePointMatchMeters = 0.001;
+
+/// 识别出的一个图形：矩形或平行四边形。
+class ArShape {
+  const ArShape({
+    required this.kind,
+    required this.corners,
+    required this.areaSquareMeters,
+    required this.sourceSegmentIds,
+    required this.missingEdges,
+  });
+
+  /// 'rectangle' 或 'parallelogram'。
+  final String kind;
+
+  /// 按顺序的四个角点。
+  final List<ArPoint> corners;
+
+  /// 面积（平方米）。
+  final double areaSquareMeters;
+
+  /// 构成这个图形的用户线段 id。
+  final List<int> sourceSegmentIds;
+
+  /// 需要系统补的边（每条都是 from→to）；id 为 -1，表示不是用户量的。
+  final List<ArSegment> missingEdges;
+}
+
+/// 两个向量之间的夹角（度，0~180）。
+double angleBetween(ArPoint a, ArPoint b) {
+  final denom = a.length * b.length;
+  if (denom == 0) return 0;
+  final cosValue = (a.dot(b) / denom).clamp(-1.0, 1.0);
+  return math.acos(cosValue) * 180 / math.pi;
+}
+
+/// 面积格式化（苹果测距仪的写法）：厘米一位小数，英寸两位小数。
+String formatArArea(double sqMeters, RulerUnit unit) {
+  switch (unit) {
+    case RulerUnit.cm:
+      return '${(sqMeters * 10000).toStringAsFixed(1)} 平方厘米';
+    case RulerUnit.inch:
+      return '${(sqMeters * 1550.0031).toStringAsFixed(2)} 平方英寸';
+  }
+}
+
+/// 图形种类的中文名。
+String shapeKindLabel(String kind) =>
+    kind == 'rectangle' ? '矩形' : '平行四边形';
+
+bool _samePoint(ArPoint a, ArPoint b) =>
+    a.distanceTo(b) <= kShapePointMatchMeters;
+
+bool _hasSegment(List<ArSegment> segments, ArPoint a, ArPoint b) =>
+    segments.any(
+      (s) =>
+          (_samePoint(s.from, a) && _samePoint(s.to, b)) ||
+          (_samePoint(s.from, b) && _samePoint(s.to, a)),
+    );
+
+bool _lengthsClose(double a, double b) =>
+    (a - b).abs() <=
+    math.max(
+      kShapeLengthToleranceMeters,
+      kShapeLengthToleranceRatio * math.max(a, b),
+    );
+
+bool _isRightAngle(double degrees) =>
+    (degrees - 90).abs() <= kShapeRightAngleToleranceDegrees;
+
+bool _isPlausibleAdjacentAngle(double degrees) =>
+    degrees >= kShapeMinAdjacentAngleDegrees &&
+    degrees <= kShapeMaxAdjacentAngleDegrees;
+
+bool _areParallel(ArPoint a, ArPoint b) {
+  final angle = angleBetween(a, b);
+  return angle <= kShapeParallelToleranceDegrees ||
+      angle >= 180 - kShapeParallelToleranceDegrees;
+}
+
+/// 两条线段共有的端点（0 个、1 个或 2 个；2 个表示两条线段重合）。
+List<ArPoint> _sharedEndpoints(ArSegment a, ArSegment b) {
+  final shared = <ArPoint>[];
+  for (final p in [a.from, a.to]) {
+    if (_samePoint(p, b.from) || _samePoint(p, b.to)) shared.add(p);
+  }
+  return shared;
+}
+
+/// U 形链 P0-P1-P2-P3：对边平行等长、四点共面、闭合边还没量过，
+/// 就认作平行四边形（四个角都是直角时认作矩形），补最后一条边。
+ArShape? _tryUChain(
+  List<int> ids,
+  List<ArPoint> pts,
+  List<ArSegment> segments,
+) {
+  final p0 = pts[0];
+  final p1 = pts[1];
+  final p2 = pts[2];
+  final p3 = pts[3];
+  final e1 = p1 - p0;
+  final e2 = p2 - p1;
+  final e3 = p3 - p2;
+  if (e1.length < kShapeMinEdgeMeters ||
+      e2.length < kShapeMinEdgeMeters ||
+      e3.length < kShapeMinEdgeMeters) {
+    return null;
+  }
+  final angle1 = angleBetween(e1, e2);
+  final angle2 = angleBetween(e2, e3);
+  if (!_isPlausibleAdjacentAngle(angle1) ||
+      !_isPlausibleAdjacentAngle(angle2)) {
+    return null;
+  }
+  if (!_areParallel(e1, e3)) return null;
+  if (!_lengthsClose(e1.length, e3.length)) return null;
+  // 共面：P3 到平面 P0P1P2 的距离。
+  final normal = e1.cross(e2);
+  if (normal.length < 1e-9) return null;
+  final dist = ((p3 - p0).dot(normal) / normal.length).abs();
+  if (dist > kShapeCoplanarToleranceMeters) return null;
+  // 闭合边已经量过，说明图形量满了，没什么可补。
+  if (_hasSegment(segments, p3, p0)) return null;
+  final closing = p0 - p3;
+  if (closing.length < kShapeMinEdgeMeters) return null;
+  if (!_isPlausibleAdjacentAngle(angleBetween(e3, closing)) ||
+      !_isPlausibleAdjacentAngle(angleBetween(closing, e1))) {
+    return null;
+  }
+  final isRectangle = _isRightAngle(angle1) && _isRightAngle(angle2);
+  return ArShape(
+    kind: isRectangle ? 'rectangle' : 'parallelogram',
+    corners: [p0, p1, p2, p3],
+    areaSquareMeters: e1.cross(e2).length,
+    sourceSegmentIds: ids,
+    missingEdges: [ArSegment(from: p3, to: p0, id: -1)],
+  );
+}
+
+/// 从已量的线段里识别矩形 / 平行四边形。
+/// 只认两种够格的情况：两条共端点的邻边（L 形），或三条边连成的链（U 形）。
+/// 两条互不相接的平行线不认——容易把不同物体的边硬凑成图形。
+/// 已经量满四条边的闭合图形不认，没什么可补的。
+List<ArShape> recognizeShapes(List<ArSegment> segments) {
+  if (segments.length < 2) return [];
+  final shapes = <ArShape>[];
+  final usedInU = <int>{};
+
+  // 先认 U 形：以每条线段为中间边，找两边各接一条的链。
+  for (final s2 in segments) {
+    for (final s1 in segments) {
+      if (s1.id == s2.id) continue;
+      final shared12 = _sharedEndpoints(s1, s2);
+      if (shared12.length != 1) continue;
+      final p1 = shared12.first;
+      final p0 = _samePoint(s1.from, p1) ? s1.to : s1.from;
+      final p2 = _samePoint(s2.from, p1) ? s2.to : s2.from;
+      for (final s3 in segments) {
+        if (s3.id == s2.id || s3.id == s1.id) continue;
+        final shared23 = _sharedEndpoints(s2, s3);
+        if (shared23.length != 1) continue;
+        if (!_samePoint(shared23.first, p2)) continue;
+        final p3 = _samePoint(s3.from, p2) ? s3.to : s3.from;
+        final shape = _tryUChain(
+          [s1.id, s2.id, s3.id],
+          [p0, p1, p2, p3],
+          segments,
+        );
+        if (shape != null) {
+          shapes.add(shape);
+          usedInU.addAll([s1.id, s2.id, s3.id]);
+        }
+      }
+    }
+  }
+
+  // 再认 L 形：两条共端点的邻边，补出平行四边形的另外两条边。
+  for (var i = 0; i < segments.length; i++) {
+    for (var j = i + 1; j < segments.length; j++) {
+      final s1 = segments[i];
+      final s2 = segments[j];
+      if (usedInU.contains(s1.id) || usedInU.contains(s2.id)) continue;
+      final shared = _sharedEndpoints(s1, s2);
+      if (shared.length != 1) continue;
+      final a = shared.first;
+      final b = _samePoint(s1.from, a) ? s1.to : s1.from;
+      final c = _samePoint(s2.from, a) ? s2.to : s2.from;
+      final ab = b - a;
+      final ac = c - a;
+      if (ab.length < kShapeMinEdgeMeters ||
+          ac.length < kShapeMinEdgeMeters) {
+        continue;
+      }
+      final angle = angleBetween(ab, ac);
+      if (!_isPlausibleAdjacentAngle(angle)) continue;
+      final d = b + c - a;
+      final missing = <ArSegment>[];
+      if (!_hasSegment(segments, b, d)) {
+        missing.add(ArSegment(from: b, to: d, id: -1));
+      }
+      if (!_hasSegment(segments, c, d)) {
+        missing.add(ArSegment(from: c, to: d, id: -1));
+      }
+      if (missing.isEmpty) continue;
+      shapes.add(
+        ArShape(
+          kind: _isRightAngle(angle) ? 'rectangle' : 'parallelogram',
+          corners: [a, b, d, c],
+          areaSquareMeters: ab.cross(ac).length,
+          sourceSegmentIds: [s1.id, s2.id],
+          missingEdges: missing,
+        ),
+      );
+    }
+  }
+
+  // 去重：同一组角点只留一个图形（U 形正反两个方向会各认一次）。
+  final seen = <String>{};
+  final unique = <ArShape>[];
+  for (final shape in shapes) {
+    final keyParts = shape.corners
+        .map(
+          (p) =>
+              '${p.x.toStringAsFixed(3)},${p.y.toStringAsFixed(3)},${p.z.toStringAsFixed(3)}',
+        )
+        .toList()
+      ..sort();
+    if (seen.add(keyParts.join('|'))) unique.add(shape);
+  }
+  return unique;
 }

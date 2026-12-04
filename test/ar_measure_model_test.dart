@@ -247,6 +247,139 @@ void main() {
     });
   });
 
+  group('recognizeShapes：矩形 / 平行四边形自动补齐', () {
+    ArSegment seg(double x1, double y1, double x2, double y2, int id) =>
+        ArSegment(
+          from: ArPoint(x1, y1, 0),
+          to: ArPoint(x2, y2, 0),
+          id: id,
+        );
+
+    test('L 形直角：补成矩形，补两条边', () {
+      final shapes = recognizeShapes([
+        seg(0, 0, 2, 0, 1),
+        seg(0, 0, 0, 1, 2),
+      ]);
+      expect(shapes.length, 1);
+      final shape = shapes.first;
+      expect(shape.kind, 'rectangle');
+      expect(shape.areaSquareMeters, closeTo(2.0, 1e-9));
+      expect(shape.missingEdges.length, 2);
+      expect(shape.sourceSegmentIds, [1, 2]);
+      // 第四个角点 (2, 1) 在角点里。
+      expect(
+        shape.corners.any((p) =>
+            (p.x - 2).abs() < 1e-9 && (p.y - 1).abs() < 1e-9),
+        isTrue,
+      );
+    });
+
+    test('L 形斜角：补成平行四边形', () {
+      final shapes = recognizeShapes([
+        seg(0, 0, 2, 0, 1),
+        seg(0, 0, 1, 1, 2),
+      ]);
+      expect(shapes.length, 1);
+      final shape = shapes.first;
+      expect(shape.kind, 'parallelogram');
+      expect(shape.areaSquareMeters, closeTo(2.0, 1e-9));
+      expect(
+        shape.corners.any((p) =>
+            (p.x - 3).abs() < 1e-9 && (p.y - 1).abs() < 1e-9),
+        isTrue,
+      );
+    });
+
+    test('U 形三条边：只补最后一条边', () {
+      final shapes = recognizeShapes([
+        seg(0, 0, 2, 0, 1),
+        seg(2, 0, 2, 1, 2),
+        seg(2, 1, 0, 1, 3),
+      ]);
+      expect(shapes.length, 1);
+      final shape = shapes.first;
+      expect(shape.kind, 'rectangle');
+      expect(shape.areaSquareMeters, closeTo(2.0, 1e-9));
+      expect(shape.missingEdges.length, 1);
+      final edge = shape.missingEdges.first;
+      expect(
+        (edge.from.x - 0).abs() < 1e-9 && (edge.from.y - 1).abs() < 1e-9,
+        isTrue,
+      );
+      expect(
+        (edge.to.x - 0).abs() < 1e-9 && (edge.to.y - 0).abs() < 1e-9,
+        isTrue,
+      );
+    });
+
+    test('散线不认：两条互不相接的平行线', () {
+      expect(
+        recognizeShapes([
+          seg(0, 0, 2, 0, 1),
+          seg(0, 2, 2, 2, 2),
+        ]),
+        isEmpty,
+      );
+    });
+
+    test('夹角太小不认', () {
+      expect(
+        recognizeShapes([
+          seg(0, 0, 2, 0, 1),
+          seg(0, 0, 2, 0.5, 2),
+        ]),
+        isEmpty,
+      );
+    });
+
+    test('一条线不认', () {
+      expect(recognizeShapes([seg(0, 0, 2, 0, 1)]), isEmpty);
+    });
+
+    test('四条边量满了不认，没什么可补', () {
+      expect(
+        recognizeShapes([
+          seg(0, 0, 2, 0, 1),
+          seg(2, 0, 2, 1, 2),
+          seg(2, 1, 0, 1, 3),
+          seg(0, 1, 0, 0, 4),
+        ]),
+        isEmpty,
+      );
+    });
+
+    test('接近共线的折线不认', () {
+      expect(
+        recognizeShapes([
+          seg(0, 0, 2, 0, 1),
+          seg(2, 0, 2.2, 0.05, 2),
+          seg(2.2, 0.05, 2.4, 0.08, 3),
+        ]),
+        isEmpty,
+      );
+    });
+
+    test('边太短不认', () {
+      expect(
+        recognizeShapes([
+          seg(0, 0, 0.03, 0, 1),
+          seg(0, 0, 0, 1, 2),
+        ]),
+        isEmpty,
+      );
+    });
+  });
+
+  group('formatArArea', () {
+    test('1 平方米 = 10000.0 平方厘米', () {
+      expect(formatArArea(1.0, RulerUnit.cm), '10000.0 平方厘米');
+    });
+
+    test('0.5 平方米 = 775.00 平方英寸', () {
+      expect(formatArArea(0.5, RulerUnit.inch), '775.00 平方英寸');
+    });
+  });
+
   group('findSegmentNear：橡皮擦选段', () {
     ArMeasurement twoSegments() {
       final m = ArMeasurement();

@@ -38,6 +38,13 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
 
   /// 橡皮擦模式：开着时圆钮不再放点，而是擦掉十字对准的线段。
   bool _eraseMode = false;
+
+  /// 当前显示的补齐图形（由准星对准的线段触发识别，纯派生状态；
+  /// 擦掉用户线段后图形不成立，补边自动消失）。
+  List<ArShape> _displayedShapes = [];
+  String _displayedShapeKey = '';
+  List<String> _shapeNodeNames = [];
+  bool _shapeSyncInFlight = false;
   bool _placing = false;
   bool _previewInFlight = false;
   Timer? _previewTimer;
@@ -113,10 +120,113 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
       if (state != _reticle) {
         setState(() => _reticle = state);
       }
+      // 准星停在线段上时识别图形：以准星命中的点为锚，找最近的用户线段，
+      // 只补齐包含这条线的图形；准星挪开，补边就消失。
+      final aimed = snap == null
+          ? null
+          : _measurement.findSegmentNear(snap.position);
+      final shapes = aimed == null
+          ? <ArShape>[]
+          : recognizeShapes(_measurement.completedSegments)
+              .where((s) => s.sourceSegmentIds.contains(aimed.id))
+              .toList();
+      _syncShapeNodes(shapes);
     } catch (_) {
       // 偶发失败不管，下一次轮询再试。
     } finally {
       _previewInFlight = false;
+    }
+  }
+
+  /// 同步补齐图形的显示：补边画成琥珀色线（和用户量的白线区分），
+  /// 面积标签放在图形中心；图形集合没变就不动，避免每 300ms 重画闪烁。
+  /// 补边是派生状态，不进 ArMeasurement：用户线段被擦掉后图形不成立，
+  /// 补边跟着消失；橡皮擦只删用户线段，从不直接删补边。
+  Future<void> _syncShapeNodes(
+    List<ArShape> shapes, {
+    bool force = false,
+  }) async {
+    final key = shapes
+        .map(
+          (s) =>
+              '${s.kind}:${s.corners.map((c) => '${c.x.toStringAsFixed(3)},${c.y.toStringAsFixed(3)},${c.z.toStringAsFixed(3)}').join('|')}',
+        )
+        .join(';');
+    if (!force && key == _displayedShapeKey) return;
+    if (_shapeSyncInFlight) return;
+    _shapeSyncInFlight = true;
+    try {
+      final controller = _controller;
+      if (controller != null) {
+        for (final name in _shapeNodeNames) {
+          await controller.remove(name);
+        }
+      }
+      _shapeNodeNames = [];
+      _displayedShapes = shapes;
+      _displayedShapeKey = key;
+      if (controller != null) {
+        for (var i = 0; i < shapes.length; i++) {
+          final shape = shapes[i];
+          for (var j = 0; j < shape.missingEdges.length; j++) {
+            final edge = shape.missingEdges[j];
+            final name = 'shape_${i}_edge_$j';
+            await controller.add(
+              ARKitNode(
+                geometry: ARKitLine(
+                  fromVector: vector.Vector3(
+                    edge.from.x,
+                    edge.from.y,
+                    edge.from.z,
+                  ),
+                  toVector: vector.Vector3(
+                    edge.to.x,
+                    edge.to.y,
+                    edge.to.z,
+                  ),
+                  materials: [
+                    ARKitMaterial(
+                      lightingModelName: ARKitLightingModel.constant,
+                      diffuse: ARKitMaterialProperty.color(Colors.amber),
+                    ),
+                  ],
+                ),
+                name: name,
+              ),
+            );
+            _shapeNodeNames.add(name);
+          }
+          final cx =
+              shape.corners.fold(0.0, (sum, p) => sum + p.x) / 4;
+          final cy =
+              shape.corners.fold(0.0, (sum, p) => sum + p.y) / 4;
+          final cz =
+              shape.corners.fold(0.0, (sum, p) => sum + p.z) / 4;
+          final areaName = 'shape_${i}_area';
+          await controller.add(
+            ARKitNode(
+              geometry: ARKitText(
+                text:
+                    '${shapeKindLabel(shape.kind)} ${formatArArea(shape.areaSquareMeters, _unit)}',
+                extrusionDepth: 1,
+                materials: [
+                  ARKitMaterial(
+                    lightingModelName: ARKitLightingModel.constant,
+                    diffuse: ARKitMaterialProperty.color(Colors.amber),
+                  ),
+                ],
+              ),
+              position: vector.Vector3(cx, cy + 0.01, cz),
+              scale: vector.Vector3.all(0.0015),
+              name: areaName,
+            ),
+          );
+          _shapeNodeNames.add(areaName);
+        }
+      }
+      if (mounted) setState(() {});
+    } finally {
+      _shapeSyncInFlight = false;
     }
   }
 
@@ -292,6 +402,7 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
       _unit = _unit == RulerUnit.cm ? RulerUnit.inch : RulerUnit.cm;
     });
     _refreshLabels();
+    _syncShapeNodes(_displayedShapes, force: true);
   }
 
   void _toggleEraseMode() {
@@ -420,6 +531,23 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                             fontWeight: FontWeight.bold,
                           ),
                         ),
+                        if (_displayedShapes.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text(
+                              _displayedShapes
+                                  .map(
+                                    (s) =>
+                                        '${shapeKindLabel(s.kind)}面积 ${formatArArea(s.areaSquareMeters, _unit)}',
+                                  )
+                                  .join('　'),
+                              style: const TextStyle(
+                                color: Colors.amber,
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
                         const SizedBox(height: 12),
                         Row(
                           mainAxisAlignment: MainAxisAlignment.center,
