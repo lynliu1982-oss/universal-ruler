@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:arkit_plugin/arkit_plugin.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:vector_math/vector_math_64.dart' as vector;
 
 import 'ar_measure_model.dart';
@@ -11,11 +12,13 @@ import 'ruler_painter.dart';
 enum _ReticleState { noHit, hit, cornerSnapped, endpointSnapped }
 
 /// AR 尺：照着苹果官方“测距仪”抄。
-/// 屏幕中央一个十字准星，底部圆钮按一下就在准星位置放一个点；
+/// 屏幕中央一个水平盘准星（贴在被测平面上的圆盘，平行时正圆、斜着看
+/// 是透视椭圆），底部圆钮按一下就在准星位置放一个点；
 /// 两点完成一条线段，第三个点开始量下一条，量好的线段都留在画面上；
 /// 准星对着角点（墙边、桌角、物体边缘）时会自动小幅吸附过去并变色，
 /// 新点非常趋近已有端点时会自动靠过去共用端点；
 /// 橡皮擦模式下把十字对准一条线段、按圆钮就能擦掉它。
+/// 手指按住屏幕拖动可以平移准星，松手后准星回到屏幕中央。
 /// 只在真机上能跑（ARKit 需要真机摄像头和传感器，模拟器测不了）。
 class ArMeasurePage extends StatefulWidget {
   const ArMeasurePage({super.key});
@@ -24,7 +27,8 @@ class ArMeasurePage extends StatefulWidget {
   State<ArMeasurePage> createState() => _ArMeasurePageState();
 }
 
-class _ArMeasurePageState extends State<ArMeasurePage> {
+class _ArMeasurePageState extends State<ArMeasurePage>
+    with SingleTickerProviderStateMixin {
   ARKitController? _controller;
   final ArMeasurement _measurement = ArMeasurement();
   RulerUnit _unit = RulerUnit.cm;
@@ -39,6 +43,24 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
   /// 橡皮擦模式：开着时圆钮不再放点，而是擦掉十字对准的线段。
   bool _eraseMode = false;
 
+  /// 手指拖动准星的偏移（逻辑像素，松手后动画回零）。
+  Offset _dragOffset = Offset.zero;
+
+  /// 松手回中央的动画：从松手时的偏移插值回零。
+  late final AnimationController _dragReturnController;
+  Offset _dragReturnFrom = Offset.zero;
+  bool _dragReturnActive = false;
+
+  /// 水平盘节点（圆环 + 中央小点，常驻，只改 transform 和颜色）：
+  /// 颜色跟准星状态走（白 / 吸住角点黄 / 靠上端点绿）。
+  ARKitNode? _discRing;
+  ARKitNode? _discDot;
+  Color _discColor = Colors.white;
+
+  /// 正在量的线段第一个点的平面信息：第二个点必须和它在同一平面上
+  /// 才算量成；成段、撤销、清除时清空。
+  PlacedPoint? _pendingPlaced;
+
   /// 当前显示的补齐图形（由准星对准的线段触发识别，纯派生状态；
   /// 擦掉用户线段后图形不成立，补边自动消失）。
   List<ArShape> _displayedShapes = [];
@@ -50,8 +72,38 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
   Timer? _previewTimer;
 
   @override
+  void initState() {
+    super.initState();
+    _dragReturnController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 200),
+    )
+      ..addListener(() {
+        if (!_dragReturnActive) return;
+        setState(
+          () => _dragOffset = Offset.lerp(
+            _dragReturnFrom,
+            Offset.zero,
+            _dragReturnController.value,
+          )!,
+        );
+        _updateReticle();
+      })
+      ..addStatusListener((status) {
+        if (status == AnimationStatus.completed) {
+          _dragReturnActive = false;
+          if (mounted) {
+            setState(() => _dragOffset = Offset.zero);
+            _updateReticle();
+          }
+        }
+      });
+  }
+
+  @override
   void dispose() {
     _previewTimer?.cancel();
+    _dragReturnController.dispose();
     _controller?.dispose();
     super.dispose();
   }
@@ -99,13 +151,26 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     _updateReticle();
   }
 
-  /// 屏幕中心命中测试 + 吸附，更新准星状态；特征点只在后台算，不显示。
+  /// 准星在屏幕上的归一化位置：中央 + 手指拖动的偏移。
+  ScreenPoint _reticleScreenPoint() {
+    final size = MediaQuery.sizeOf(context);
+    return reticleScreenPoint(
+      viewWidth: size.width,
+      viewHeight: size.height,
+      dragDx: _dragOffset.dx,
+      dragDy: _dragOffset.dy,
+    );
+  }
+
+  /// 准星命中测试 + 吸附，更新准星状态和水平盘；特征点只在后台算，不显示。
+  /// 落点只认平面类命中——半空的特征点不算落点，避免量出空中距离。
   Future<void> _updateReticle() async {
     final controller = _controller;
     if (controller == null || !_ready || _previewInFlight) return;
     _previewInFlight = true;
     try {
-      final hits = await controller.performHitTest(x: 0.5, y: 0.5);
+      final point = _reticleScreenPoint();
+      final hits = await controller.performHitTest(x: point.x, y: point.y);
       final snap = snapCenterHit(_toCandidates(hits));
       final state = snap == null
           ? _ReticleState.noHit
@@ -117,9 +182,28 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                   ? _ReticleState.cornerSnapped
                   : _ReticleState.hit;
       if (!mounted) return;
+      // 吸附瞬间轻震一次：只有从“没吸住”变“吸住”的那一下震，
+      // 一直吸住、一直没吸住、两种吸住之间切换，都不震。
+      final wasSnapped = _reticle == _ReticleState.cornerSnapped ||
+          _reticle == _ReticleState.endpointSnapped;
+      final isSnapped = state == _ReticleState.cornerSnapped ||
+          state == _ReticleState.endpointSnapped;
+      if (shouldVibrateOnSnapChange(
+          wasSnapped: wasSnapped, isSnapped: isSnapped)) {
+        HapticFeedback.lightImpact();
+      }
       if (state != _reticle) {
         setState(() => _reticle = state);
       }
+      // 水平盘：贴在落点所在平面上；没打到平面就藏起来。
+      final pose = snap == null ? null : discPoseForSnap(snap);
+      final color = switch (state) {
+        _ReticleState.noHit => Colors.white,
+        _ReticleState.hit => Colors.white,
+        _ReticleState.cornerSnapped => Colors.amber,
+        _ReticleState.endpointSnapped => Colors.greenAccent,
+      };
+      await _syncDisc(pose, color);
       // 准星停在线段上时识别图形：以准星命中的点为锚，找最近的用户线段，
       // 只补齐包含这条线的图形；准星挪开，补边就消失。
       final aimed = snap == null
@@ -232,15 +316,104 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
 
   List<HitCandidate> _toCandidates(List<ARKitTestResult> hits) {
     return hits.map((h) {
-      final column = h.worldTransform.getColumn(3);
+      final t = h.worldTransform;
+      final column = t.getColumn(3);
+      // 平面类命中的变换 Y 轴就是平面法线；特征点没有法线。
+      // 锚点标识只有已检测平面才有，估算平面、特征点都没有。
+      final isPlane = h.type.name != 'featurePoint';
+      ArPoint? normal;
+      if (isPlane) {
+        final n = t.getColumn(1);
+        normal = ArPoint(n.x, n.y, n.z);
+      }
       return HitCandidate(
         type: h.type.name,
         position: ArPoint(column.x, column.y, column.z),
+        normal: normal,
+        planeId: h.anchor?.identifier,
       );
     }).toList();
   }
 
+  /// 同步水平盘：圆环 + 中央小点，常驻节点，只改 transform 和颜色；
+  /// 颜色变了才重建，没打到平面就藏起来。
+  Future<void> _syncDisc(DiscPose? pose, Color color) async {
+    final controller = _controller;
+    if (controller == null) return;
+    if (pose == null) {
+      if (_discRing != null) {
+        _discRing!.isHidden.value = true;
+        _discDot!.isHidden.value = true;
+      }
+      return;
+    }
+    final transform = discTransform(pose);
+    if (_discRing == null || _discColor != color) {
+      if (_discRing != null) {
+        await controller.remove('reticle_disc');
+        await controller.remove('reticle_disc_dot');
+      }
+      _discColor = color;
+      _discRing = ARKitNode(
+        geometry: ARKitTorus(
+          ringRadius: 0.035,
+          pipeRadius: 0.0025,
+          materials: [
+            ARKitMaterial(
+              lightingModelName: ARKitLightingModel.constant,
+              diffuse: ARKitMaterialProperty.color(color),
+            ),
+          ],
+        ),
+        transformation: transform,
+        name: 'reticle_disc',
+      );
+      _discDot = ARKitNode(
+        geometry: ARKitSphere(
+          radius: 0.005,
+          materials: [
+            ARKitMaterial(
+              lightingModelName: ARKitLightingModel.constant,
+              diffuse: ARKitMaterialProperty.color(Colors.white),
+            ),
+          ],
+        ),
+        transformation: transform,
+        name: 'reticle_disc_dot',
+      );
+      await controller.add(_discRing!);
+      await controller.add(_discDot!);
+    } else {
+      _discRing!.transform = transform;
+      _discDot!.transform = transform;
+    }
+    if (_discRing!.isHidden.value) {
+      _discRing!.isHidden.value = false;
+      _discDot!.isHidden.value = false;
+    }
+  }
+
+  /// 手指拖动准星：准星跟着手指走，吸附实时生效；松手后动画回中央。
+  void _onReticleDragStart(DragStartDetails _) {
+    _dragReturnActive = false;
+    _dragReturnController.stop();
+  }
+
+  void _onReticleDragUpdate(DragUpdateDetails details) {
+    setState(() => _dragOffset += details.delta);
+    _updateReticle();
+  }
+
+  void _onReticleDragEnd(DragEndDetails _) {
+    if (_dragOffset == Offset.zero) return;
+    _dragReturnFrom = _dragOffset;
+    _dragReturnActive = true;
+    _dragReturnController.forward(from: 0.0);
+  }
+
   /// 底部圆钮：量测模式放点，橡皮擦模式擦线段。
+  /// 放点只认平面类命中；第二个点必须和第一个点在同一平面上，
+  /// 否则不放点、提示用户挪一下，第一个点保持不动。
   Future<void> _onCapturePressed() async {
     if (_eraseMode) {
       await _onErasePressed();
@@ -250,7 +423,8 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     if (controller == null || !_ready || _placing) return;
     setState(() => _placing = true);
     try {
-      final hits = await controller.performHitTest(x: 0.5, y: 0.5);
+      final point = _reticleScreenPoint();
+      final hits = await controller.performHitTest(x: point.x, y: point.y);
       final snap = snapCenterHit(_toCandidates(hits));
       if (snap == null) return;
       // 先棱角吸附，再端点靠拢：离已有端点非常近就靠过去共用端点。
@@ -258,7 +432,51 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
         snap.position,
         _measurement.completedEndpoints,
       );
-      await _addPoint(endpoint ?? snap.position);
+      if (endpoint != null) {
+        // 靠上已有端点：这个点就是老端点本身，它和待定点能不能成段，
+        // 只看它到待定点所在平面的距离（共用的墙角同时在两个平面上，
+        // 不能拿当前命中面的锚点 id 去卡）。
+        final pending = _pendingPlaced;
+        if (pending != null && pending.normal != null) {
+          final dist =
+              ((endpoint - pending.position).dot(pending.normal!.normalized))
+                  .abs();
+          if (dist > kSamePlaneDistanceMeters) {
+            if (mounted) {
+              setState(() => _hint = '两点不在同一平面，挪一下再试');
+            }
+            return;
+          }
+        }
+        await _addPoint(
+          PlacedPoint(
+            position: endpoint,
+            // 有待定点时，这个共用端点按待定点所在的平面算；
+            // 没有待定点时（它是新线段的第一个点），按当前命中面算。
+            planeId: pending?.planeId ?? snap.planeId,
+            normal: pending?.normal ?? snap.normal,
+          ),
+        );
+        return;
+      }
+      final placed = PlacedPoint(
+        position: snap.position,
+        planeId: snap.planeId,
+        normal: snap.normal,
+      );
+      final pending = _pendingPlaced;
+      if (pending != null) {
+        final verdict = checkSamePlane(pending, placed);
+        if (verdict == PlaneCheck.differentPlane) {
+          if (mounted) setState(() => _hint = '两点不在同一平面，挪一下再试');
+          return;
+        }
+        if (verdict == PlaneCheck.noPlane) {
+          if (mounted) setState(() => _hint = '没打到平面，挪一下再试');
+          return;
+        }
+      }
+      await _addPoint(placed);
     } finally {
       if (mounted) setState(() => _placing = false);
     }
@@ -270,7 +488,8 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     if (controller == null || !_ready || _placing) return;
     setState(() => _placing = true);
     try {
-      final hits = await controller.performHitTest(x: 0.5, y: 0.5);
+      final point = _reticleScreenPoint();
+      final hits = await controller.performHitTest(x: point.x, y: point.y);
       final best = selectBestHitIndex(hits.map((h) => h.type.name).toList());
       if (best < 0) return;
       final column = hits[best].worldTransform.getColumn(3);
@@ -321,11 +540,17 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     );
   }
 
-  /// 放一个点：第一个点是待定点（只画白球）；第二个点与它成段，
-  /// 画出整条线段 + 距离标签，第三个点重新开始量下一条。
-  Future<void> _addPoint(ArPoint position) async {
+  /// 放一个点：第一个点是待定点（只画白球，记下它的平面信息）；
+  /// 第二个点与它成段，画出整条线段 + 距离标签，第三个点重新开始量下一条。
+  Future<void> _addPoint(PlacedPoint placed) async {
     final controller = _controller;
+    final position = placed.position;
     final segment = _measurement.addPoint(position);
+    if (segment == null) {
+      _pendingPlaced = placed;
+    } else {
+      _pendingPlaced = null;
+    }
     if (controller != null) {
       if (segment == null) {
         await controller.add(_ballNode(position, 'pending_point'));
@@ -416,6 +641,7 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
   Future<void> _undo() async {
     if (!_measurement.hasPendingPoint) return;
     _measurement.undo();
+    _pendingPlaced = null;
     await _controller?.remove('pending_point');
     if (!mounted) return;
     setState(() => _hint = _idleHint());
@@ -426,6 +652,7 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     final segments = _measurement.completedSegments;
     final hadPending = _measurement.hasPendingPoint;
     _measurement.clear();
+    _pendingPlaced = null;
     if (controller != null) {
       if (hadPending) await controller.remove('pending_point');
       for (final segment in segments) {
@@ -445,17 +672,6 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     final total = _measurement.totalMeters;
     final canCapture =
         _ready && _reticle != _ReticleState.noHit && !_placing;
-    final reticleColor = switch (_reticle) {
-      _ReticleState.noHit => Colors.white54,
-      _ReticleState.hit => Colors.white,
-      _ReticleState.cornerSnapped => Colors.amber,
-      _ReticleState.endpointSnapped => Colors.greenAccent,
-    };
-    final reticleSize =
-        (_reticle == _ReticleState.cornerSnapped ||
-                _reticle == _ReticleState.endpointSnapped)
-            ? 32.0
-            : 26.0;
     return Scaffold(
       appBar: AppBar(
         title: const Text('AR 尺'),
@@ -481,26 +697,21 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
             )
           : Stack(
               children: [
-                ARKitSceneView(
-                  enableTapRecognizer: false,
-                  planeDetection: ARPlaneDetection.horizontalAndVertical,
-                  showFeaturePoints: false,
-                  onARKitViewCreated: _onARKitViewCreated,
-                ),
-                // 中央十字准星：没打到东西是灰的，打到了是白的，
-                // 吸住角点变黄色，靠上已有端点变绿色。
-                Center(
-                  child: IgnorePointer(
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 150),
-                      child: Icon(
-                        Icons.add,
-                        color: reticleColor,
-                        size: reticleSize,
-                      ),
-                    ),
+                // 手指按住拖动可以平移准星（准星跟着手指走，不用挪手机），
+                // 拖动中吸附实时生效；松手后准星动画回屏幕中央。
+                GestureDetector(
+                  onPanStart: _onReticleDragStart,
+                  onPanUpdate: _onReticleDragUpdate,
+                  onPanEnd: _onReticleDragEnd,
+                  child: ARKitSceneView(
+                    enableTapRecognizer: false,
+                    planeDetection: ARPlaneDetection.horizontalAndVertical,
+                    showFeaturePoints: false,
+                    onARKitViewCreated: _onARKitViewCreated,
                   ),
                 ),
+                // 中央准星已改成 3D 水平盘（贴在被测平面上的圆盘，
+                // 平行时正圆、斜着看是透视椭圆），2D 十字不再画了。
                 // 底部信息条 + 圆钮
                 Positioned(
                   left: 0,

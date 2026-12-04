@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:vector_math/vector_math_64.dart' as vector;
+
 import 'ruler_painter.dart';
 
 /// AR 测距的纯 Dart 逻辑（不依赖 ARKit，方便单元测试）。
@@ -41,6 +43,13 @@ class ArPoint {
       );
 
   double get length => math.sqrt(x * x + y * y + z * z);
+
+  /// 单位向量；零向量退回朝上的方向，避免除零。
+  ArPoint get normalized {
+    final l = length;
+    if (l == 0) return const ArPoint(0, 1, 0);
+    return ArPoint(x / l, y / l, z / l);
+  }
 }
 
 /// 两个点之间的一段距离。
@@ -93,40 +102,77 @@ int selectBestHitIndex(List<String> types) {
 
 /// 一次中心命中测试里的一个候选落点（纯数据，不依赖 ARKit 类型）。
 class HitCandidate {
-  const HitCandidate({required this.type, required this.position});
+  const HitCandidate({
+    required this.type,
+    required this.position,
+    this.normal,
+    this.planeId,
+  });
 
   /// arkit_plugin 的 ARKitHitTestResultType.name，如 featurePoint、existingPlane。
   final String type;
   final ArPoint position;
+
+  /// 命中平面的单位法线（平面类命中才有，从命中变换的 Y 轴取；特征点没有）。
+  final ArPoint? normal;
+
+  /// 已检测平面的锚点标识（只有 existingPlane 类命中才有；估算平面、特征点没有）。
+  final String? planeId;
 }
 
-/// 吸附半径：只在 5 厘米内小幅挪点，超过就当没吸住，避免落点乱跳。
-const double kSnapRadiusMeters = 0.05;
+/// 吸附半径：只在 8 厘米内小幅挪点，超过就当没吸住，避免落点乱跳。
+const double kSnapRadiusMeters = 0.08;
 
 /// 中心命中 + 吸附的结果；null 表示射线什么都没打到。
 class SnapResult {
-  const SnapResult({required this.position, required this.snapped});
+  const SnapResult({
+    required this.position,
+    required this.snapped,
+    required this.normal,
+    this.planeId,
+  });
 
   final ArPoint position;
 
-  /// true 表示落点已贴在特征点（角点）上——要么命中本身就是特征点，
-  /// 要么是被吸附过去的。UI 用它给准星变色反馈。
+  /// true 表示落点已贴在特征点（角点）上——被吸附过去的。
+  /// UI 用它给准星变色反馈。
   final bool snapped;
+
+  /// 落点所在平面的单位法线（没有平面命中时默认朝上 +Y）。
+  final ArPoint normal;
+
+  /// 落点所在已检测平面的锚点标识（估算平面没有）。
+  final String? planeId;
 }
 
+/// 可落点的命中类型：只有平面类命中能当落点；单独的特征点在半空，
+/// 落点不在任何平面上，量出来的距离是错的，所以不再当落点。
+/// 特征点只用来做角点吸附的参考。
+const Set<String> _kPlaceableHitTypes = {
+  'existingPlaneUsingExtent',
+  'existingPlaneUsingGeometry',
+  'existingPlane',
+  'estimatedHorizontalPlane',
+  'estimatedVerticalPlane',
+};
+
 /// 对屏幕中心命中测试的结果做吸附：
-/// 先按 selectBestHitIndex 挑最稳的落点（平面优先）；
-/// 再看特征点里有没有落在该点 5 厘米内的，有就把落点挪到最近的那个
+/// 先在可落点的平面类命中里挑最稳的落点（已检测平面优先于估算平面，
+/// 范围内优先于无限延伸）；没有平面命中就返回 null——半空的特征点不算落点。
+/// 再看特征点里有没有落在该点 8 厘米内的，有就把落点挪到最近的那个
 /// 特征点上——特征点聚在墙边、桌角、物体边缘，正好是人想量的角点。
 SnapResult? snapCenterHit(List<HitCandidate> hits) {
-  final best = selectBestHitIndex(hits.map((h) => h.type).toList());
+  final placeable =
+      hits.where((h) => _kPlaceableHitTypes.contains(h.type)).toList();
+  final best = selectBestHitIndex(placeable.map((h) => h.type).toList());
   if (best < 0) return null;
-  final base = hits[best].position;
-  final baseIsFeaturePoint = hits[best].type == 'featurePoint';
+  final base = placeable[best].position;
+  final normal = placeable[best].normal ?? const ArPoint(0, 1, 0);
+  final planeId = placeable[best].planeId;
   HitCandidate? nearest;
   var nearestDist = kSnapRadiusMeters;
   for (var i = 0; i < hits.length; i++) {
-    if (hits[i].type != 'featurePoint' || i == best) continue;
+    if (hits[i].type != 'featurePoint') continue;
     final d = hits[i].position.distanceTo(base);
     if (d < nearestDist) {
       nearestDist = d;
@@ -134,13 +180,23 @@ SnapResult? snapCenterHit(List<HitCandidate> hits) {
     }
   }
   if (nearest != null) {
-    return SnapResult(position: nearest.position, snapped: true);
+    return SnapResult(
+      position: nearest.position,
+      snapped: true,
+      normal: normal,
+      planeId: planeId,
+    );
   }
-  return SnapResult(position: base, snapped: baseIsFeaturePoint);
+  return SnapResult(
+    position: base,
+    snapped: false,
+    normal: normal,
+    planeId: planeId,
+  );
 }
 
-/// 端点靠拢半径：新点离已有端点 3 厘米内就靠过去，共用端点。
-const double kEndpointSnapRadiusMeters = 0.03;
+/// 端点靠拢半径：新点离已有端点 5 厘米内就靠过去，共用端点。
+const double kEndpointSnapRadiusMeters = 0.05;
 
 /// 橡皮擦选中半径：十字对准的点离某条线段 10 厘米内就选中它擦掉。
 const double kErasePickRadiusMeters = 0.10;
@@ -161,6 +217,147 @@ ArPoint? findEndpointSnapTarget(ArPoint point, List<ArPoint> existing) {
   }
   return nearest;
 }
+
+/// ---------- 同平面约束：一条线段的两个点必须在同一个平面上 ----------
+
+/// 同平面判定容差：法线夹角 ≤10°，第二点到第一个点所在平面的距离 ≤2cm。
+const double kSamePlaneNormalAngleDegrees = 10.0;
+const double kSamePlaneDistanceMeters = 0.02;
+
+/// 一次放点的平面信息：落点 + 平面标识（已检测平面的锚点 id，
+/// 估算平面没有）+ 平面法线（没打到平面时没有）。
+class PlacedPoint {
+  const PlacedPoint({required this.position, this.planeId, this.normal});
+
+  final ArPoint position;
+  final String? planeId;
+  final ArPoint? normal;
+}
+
+/// 同平面判定结果：同一平面 / 不同平面 / 没打到平面。
+enum PlaneCheck { samePlane, differentPlane, noPlane }
+
+/// 判定两个放点是否在同一个平面上：
+/// - 两个点都有平面 id 且相同：直接算同一平面；
+/// - 否则走几何判定：法线夹角 ≤10°，且第二点到第一个点所在平面的
+///   距离 ≤2cm 才算同一平面（平面锚点会分裂/合并，不能只认 id，
+///   同一桌面两次命中可能拿到不同的锚点 id）；
+/// - 任一点连法线都没有（没打到平面）：算没打到平面。
+PlaneCheck checkSamePlane(PlacedPoint first, PlacedPoint second) {
+  if (first.planeId != null &&
+      second.planeId != null &&
+      first.planeId == second.planeId) {
+    return PlaneCheck.samePlane;
+  }
+  final n1 = first.normal;
+  final n2 = second.normal;
+  if (n1 == null || n2 == null) return PlaneCheck.noPlane;
+  if (angleBetween(n1, n2) > kSamePlaneNormalAngleDegrees) {
+    return PlaneCheck.differentPlane;
+  }
+  final dist =
+      ((second.position - first.position).dot(n1.normalized)).abs();
+  if (dist > kSamePlaneDistanceMeters) return PlaneCheck.differentPlane;
+  return PlaneCheck.samePlane;
+}
+
+/// ---------- 水平盘：贴在被测平面上的圆盘准星 ----------
+
+/// 水平盘姿态：圆盘中心位置 + 平面法线。
+/// 圆环局部 Z 轴对齐法线，透视自然把它压成椭圆：
+/// 平面与手机平行时是正圆，有夹角时是透视椭圆，接近 90° 时压成细线。
+class DiscPose {
+  const DiscPose({required this.position, required this.normal});
+
+  final ArPoint position;
+  final ArPoint normal;
+}
+
+/// 圆盘抬离平面一点点，避免和平面 z-fighting。
+const double kDiscLiftMeters = 0.002;
+
+/// 从一次吸附后的落点算水平盘姿态：位置沿法线抬高一点点，法线就是落点
+/// 所在平面的法线。
+DiscPose discPoseForSnap(SnapResult snap) {
+  final n = snap.normal.normalized;
+  return DiscPose(
+    position: ArPoint(
+      snap.position.x + n.x * kDiscLiftMeters,
+      snap.position.y + n.y * kDiscLiftMeters,
+      snap.position.z + n.z * kDiscLiftMeters,
+    ),
+    normal: n,
+  );
+}
+
+/// 把水平盘姿态换成 ARKit 节点用的变换矩阵：圆环局部 Z 轴对齐平面法线。
+/// 返回的矩阵可直接赋给 ARKitNode.transform。
+vector.Matrix4 discTransform(DiscPose pose) {
+  final n = pose.normal.normalized;
+  final up = const ArPoint(0, 1, 0);
+  var x = up.cross(n);
+  if (x.length < 1e-6) x = const ArPoint(1, 0, 0);
+  final xn = x.normalized;
+  final y = n.cross(xn);
+  final rotation = vector.Matrix3(
+    xn.x,
+    xn.y,
+    xn.z,
+    y.x,
+    y.y,
+    y.z,
+    n.x,
+    n.y,
+    n.z,
+  );
+  return vector.Matrix4.compose(
+    vector.Vector3(pose.position.x, pose.position.y, pose.position.z),
+    vector.Quaternion.fromRotation(rotation),
+    vector.Vector3.all(1.0),
+  );
+}
+
+/// ---------- 准星拖动 + 吸附震动 ----------
+
+/// 准星拖动上限：手指最多把准星从屏幕中央挪开 160 逻辑像素。
+const double kReticleMaxDragPixels = 160.0;
+
+/// 归一化屏幕点（0~1），供 performHitTest 用。
+class ScreenPoint {
+  const ScreenPoint(this.x, this.y);
+
+  final double x;
+  final double y;
+}
+
+/// 准星在屏幕上的归一化位置：中央 + 手指拖动的偏移（圆形限幅，
+/// 松手后回到中央）。返回的 x/y 钳在 [0, 1] 内。
+ScreenPoint reticleScreenPoint({
+  required double viewWidth,
+  required double viewHeight,
+  required double dragDx,
+  required double dragDy,
+}) {
+  var dx = dragDx;
+  var dy = dragDy;
+  final len = math.sqrt(dx * dx + dy * dy);
+  if (len > kReticleMaxDragPixels) {
+    final scale = kReticleMaxDragPixels / len;
+    dx *= scale;
+    dy *= scale;
+  }
+  final x = ((viewWidth / 2 + dx) / viewWidth).clamp(0.0, 1.0);
+  final y = ((viewHeight / 2 + dy) / viewHeight).clamp(0.0, 1.0);
+  return ScreenPoint(x, y);
+}
+
+/// 吸附震动触发：只有从“没吸住”变“吸住”的瞬间震一次；
+/// 一直吸住、一直没吸住、两种吸住之间切换，都不震。
+bool shouldVibrateOnSnapChange({
+  required bool wasSnapped,
+  required bool isSnapped,
+}) =>
+    !wasSnapped && isSnapped;
 
 double _pointToSegmentDistance(ArPoint p, ArSegment s) {
   final vx = s.to.x - s.from.x;

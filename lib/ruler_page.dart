@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'ruler_painter.dart';
 import 'ruler_service.dart';
 
 /// 屏幕尺 v1：横向直尺 + 型号自动识别 + 银行卡校准兜底。简单版，不做美化。
+/// 进页面时自动转横屏，标尺铺满手机长边；退出时回到竖屏。
 class RulerPage extends StatefulWidget {
   const RulerPage({super.key});
 
@@ -20,6 +22,23 @@ class _RulerPageState extends State<RulerPage> {
   bool _didLoad = false;
 
   double get _pxPerMm => _previewPxPerMm ?? _cal?.pxPerMm ?? kDefaultPxPerMm;
+
+  @override
+  void initState() {
+    super.initState();
+    // 只放开横屏两个方向：进页面就自动转横屏；AR 页和首页不受影响，
+    // 它们只在竖屏方向下打开（退出本页时下面 dispose 会恢复竖屏）。
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+  }
+
+  @override
+  void dispose() {
+    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    super.dispose();
+  }
 
   @override
   void didChangeDependencies() {

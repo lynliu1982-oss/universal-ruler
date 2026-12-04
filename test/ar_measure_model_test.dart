@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:universal_ruler/ar_measure_model.dart';
 import 'package:universal_ruler/ruler_painter.dart';
+import 'package:vector_math/vector_math_64.dart' as vector;
 
 void main() {
   group('ArPoint', () {
@@ -54,7 +55,7 @@ void main() {
       position: ArPoint(0, 0, -1),
     );
 
-    test('特征点在 5 厘米内：吸附到最近的特征点', () {
+    test('特征点在 8 厘米内：吸附到最近的特征点', () {
       final result = snapCenterHit([
         plane,
         const HitCandidate(
@@ -72,7 +73,33 @@ void main() {
           (0.01, 0.0, -1.0));
     });
 
-    test('特征点超出 5 厘米：不吸附，落点不变', () {
+    test('特征点在 7 厘米：还在吸附半径内，吸过去', () {
+      final result = snapCenterHit([
+        plane,
+        const HitCandidate(
+          type: 'featurePoint',
+          position: ArPoint(0.07, 0, -1),
+        ),
+      ]);
+      expect(result, isNotNull);
+      expect(result!.snapped, isTrue);
+      expect(result.position.x, closeTo(0.07, 1e-9));
+    });
+
+    test('特征点在 9 厘米：超出 8 厘米，不吸附', () {
+      final result = snapCenterHit([
+        plane,
+        const HitCandidate(
+          type: 'featurePoint',
+          position: ArPoint(0.09, 0, -1),
+        ),
+      ]);
+      expect(result, isNotNull);
+      expect(result!.snapped, isFalse);
+      expect(result.position.x, closeTo(0.0, 1e-9));
+    });
+
+    test('特征点超出 8 厘米：不吸附，落点不变', () {
       final result = snapCenterHit([
         plane,
         const HitCandidate(
@@ -98,17 +125,16 @@ void main() {
       expect(snapCenterHit([const HitCandidate(type: 'unknown', position: ArPoint(0, 0, 0))]), isNull);
     });
 
-    test('没有平面命中：退而用射线最近的特征点，算已贴在角点上', () {
-      final result = snapCenterHit([
-        const HitCandidate(
-          type: 'featurePoint',
-          position: ArPoint(0.1, 0.2, -0.8),
-        ),
-      ]);
-      expect(result, isNotNull);
-      expect(result!.snapped, isTrue);
-      expect((result.position.x, result.position.y, result.position.z),
-          (0.1, 0.2, -0.8));
+    test('只有特征点、没有平面命中：不算落点，返回 null', () {
+      expect(
+        snapCenterHit([
+          const HitCandidate(
+            type: 'featurePoint',
+            position: ArPoint(0.1, 0.2, -0.8),
+          ),
+        ]),
+        isNull,
+      );
     });
 
     test('基准是平面命中点，吸附按与平面点的距离算', () {
@@ -223,15 +249,20 @@ void main() {
       ArPoint(1, 0, 0),
     ];
 
-    test('3 厘米内靠到最近的端点', () {
+    test('5 厘米内靠到最近的端点', () {
       final target =
           findEndpointSnapTarget(const ArPoint(0.02, 0, 0), existing);
       expect(target, isNotNull);
       expect((target!.x, target.y, target.z), (0.0, 0.0, 0.0));
     });
 
-    test('超出 3 厘米不靠', () {
-      expect(findEndpointSnapTarget(const ArPoint(0.05, 0, 0), existing),
+    test('4 厘米：还在 5 厘米半径内，靠过去', () {
+      expect(findEndpointSnapTarget(const ArPoint(0.04, 0, 0), existing),
+          isNotNull);
+    });
+
+    test('超出 5 厘米不靠', () {
+      expect(findEndpointSnapTarget(const ArPoint(0.06, 0, 0), existing),
           isNull);
     });
 
@@ -418,6 +449,228 @@ void main() {
     test('没有线段返回 null', () {
       final m = ArMeasurement();
       expect(m.findSegmentNear(const ArPoint(0, 0, 0)), isNull);
+    });
+  });
+
+  group('checkSamePlane：同平面约束', () {
+    const up = ArPoint(0, 1, 0);
+    const tablePlane = PlacedPoint(
+      position: ArPoint(0, 0, 0),
+      planeId: 'plane-A',
+      normal: up,
+    );
+
+    test('同平面成段：同一个平面锚点 id', () {
+      expect(
+        checkSamePlane(
+          tablePlane,
+          const PlacedPoint(
+            position: ArPoint(0.5, 0, 0),
+            planeId: 'plane-A',
+            normal: up,
+          ),
+        ),
+        PlaneCheck.samePlane,
+      );
+    });
+
+    test('同平面成段：锚点 id 不同，但是同一几何平面', () {
+      // 平面锚点会分裂/合并，同一桌面两次命中可能拿到不同的 id，
+      // 几何判定（法线平行 + 点到平面距离小）兜底。
+      expect(
+        checkSamePlane(
+          tablePlane,
+          const PlacedPoint(
+            position: ArPoint(0.5, 0.005, 0),
+            planeId: 'plane-B',
+            normal: up,
+          ),
+        ),
+        PlaneCheck.samePlane,
+      );
+    });
+
+    test('不同平面不成段：平行但不同高度的平面', () {
+      expect(
+        checkSamePlane(
+          tablePlane,
+          const PlacedPoint(
+            position: ArPoint(0.5, 0.5, 0),
+            planeId: 'plane-B',
+            normal: up,
+          ),
+        ),
+        PlaneCheck.differentPlane,
+      );
+    });
+
+    test('不同平面不成段：法线夹角大的垂直平面', () {
+      expect(
+        checkSamePlane(
+          tablePlane,
+          const PlacedPoint(
+            position: ArPoint(0, 0, 0.5),
+            planeId: 'plane-B',
+            normal: ArPoint(1, 0, 0),
+          ),
+        ),
+        PlaneCheck.differentPlane,
+      );
+    });
+
+    test('不同平面不成段：锚点 id 不同且离平面 5 厘米', () {
+      expect(
+        checkSamePlane(
+          tablePlane,
+          const PlacedPoint(
+            position: ArPoint(0.5, 0.05, 0.5),
+            planeId: 'plane-B',
+            normal: up,
+          ),
+        ),
+        PlaneCheck.differentPlane,
+      );
+    });
+
+    test('没打到平面不成段：第二个点没有法线', () {
+      expect(
+        checkSamePlane(
+          tablePlane,
+          const PlacedPoint(position: ArPoint(0.5, 0, 0)),
+        ),
+        PlaneCheck.noPlane,
+      );
+    });
+  });
+
+  group('discTransform：水平盘', () {
+    // 旋转部分作用在圆环局部 Z 轴上，应该等于平面法线。
+    ArPoint rotatedZ(vector.Matrix4 m) {
+      final r = m.getRotation();
+      final v = r * vector.Vector3(0, 0, 1);
+      return ArPoint(v.x, v.y, v.z);
+    }
+
+    test('桌面法线朝上：圆环水平，位置不变', () {
+      const pose = DiscPose(
+        position: ArPoint(0.2, 0.0, -0.5),
+        normal: ArPoint(0, 1, 0),
+      );
+      final m = discTransform(pose);
+      final z = rotatedZ(m);
+      expect(z.x, closeTo(0.0, 1e-9));
+      expect(z.y, closeTo(1.0, 1e-9));
+      expect(z.z, closeTo(0.0, 1e-9));
+      final t = m.getTranslation();
+      expect((t.x, t.y, t.z), (0.2, 0.0, -0.5));
+    });
+
+    test('墙面法线朝侧面：圆环立起来贴墙', () {
+      const pose = DiscPose(
+        position: ArPoint(0, 1.0, -0.5),
+        normal: ArPoint(1, 0, 0),
+      );
+      final z = rotatedZ(discTransform(pose));
+      expect(z.x, closeTo(1.0, 1e-9));
+      expect(z.y, closeTo(0.0, 1e-9));
+      expect(z.z, closeTo(0.0, 1e-9));
+    });
+
+    test('斜面法线：圆环跟着斜', () {
+      final n = const ArPoint(0, 1, 1).normalized;
+      final pose = DiscPose(position: const ArPoint(0, 0, -1), normal: n);
+      final z = rotatedZ(discTransform(pose));
+      expect(z.x, closeTo(n.x, 1e-9));
+      expect(z.y, closeTo(n.y, 1e-9));
+      expect(z.z, closeTo(n.z, 1e-9));
+    });
+
+    test('discPoseForSnap：落点沿法线抬高 2 毫米', () {
+      const snap = SnapResult(
+        position: ArPoint(0, 0, -1),
+        snapped: false,
+        normal: ArPoint(0, 1, 0),
+      );
+      final pose = discPoseForSnap(snap);
+      expect(pose.position.x, closeTo(0.0, 1e-9));
+      expect(pose.position.y, closeTo(0.002, 1e-9));
+      expect(pose.position.z, closeTo(-1.0, 1e-9));
+    });
+  });
+
+  group('reticleScreenPoint：准星拖动', () {
+    test('不拖：屏幕中央', () {
+      final p = reticleScreenPoint(
+        viewWidth: 400,
+        viewHeight: 800,
+        dragDx: 0,
+        dragDy: 0,
+      );
+      expect((p.x, p.y), (0.5, 0.5));
+    });
+
+    test('拖 40/-20 像素：跟着手指走', () {
+      final p = reticleScreenPoint(
+        viewWidth: 400,
+        viewHeight: 800,
+        dragDx: 40,
+        dragDy: -20,
+      );
+      expect(p.x, closeTo(0.6, 1e-9));
+      expect(p.y, closeTo(0.475, 1e-9));
+    });
+
+    test('拖超 160 像素：限幅在 160', () {
+      final p = reticleScreenPoint(
+        viewWidth: 400,
+        viewHeight: 800,
+        dragDx: 500,
+        dragDy: 0,
+      );
+      expect(p.x, closeTo(0.9, 1e-9));
+      expect(p.y, closeTo(0.5, 1e-9));
+    });
+
+    test('斜着拖超限：按圆形限幅', () {
+      final p = reticleScreenPoint(
+        viewWidth: 400,
+        viewHeight: 800,
+        dragDx: 300,
+        dragDy: 400,
+      );
+      // 300/400 方向、长度 500，限幅到 160：偏移 (96, 128)。
+      expect(p.x, closeTo(0.74, 1e-9));
+      expect(p.y, closeTo(0.66, 1e-9));
+    });
+  });
+
+  group('shouldVibrateOnSnapChange：吸附震动', () {
+    test('没吸住变吸住：震一次', () {
+      expect(
+        shouldVibrateOnSnapChange(wasSnapped: false, isSnapped: true),
+        isTrue,
+      );
+    });
+
+    test('一直吸住：不震', () {
+      expect(
+        shouldVibrateOnSnapChange(wasSnapped: true, isSnapped: true),
+        isFalse,
+      );
+    });
+
+    test('吸住变没吸住：不震', () {
+      expect(
+        shouldVibrateOnSnapChange(wasSnapped: true, isSnapped: false),
+        isFalse,
+      );
+    });
+
+    test('一直没吸住：不震', () {
+      expect(
+        shouldVibrateOnSnapChange(wasSnapped: false, isSnapped: false),
+        isFalse,
+      );
     });
   });
 }
