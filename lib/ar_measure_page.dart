@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:arkit_plugin/arkit_plugin.dart';
 import 'package:flutter/material.dart';
 import 'package:vector_math/vector_math_64.dart' as vector;
@@ -6,7 +8,8 @@ import 'ar_measure_model.dart';
 import 'ruler_painter.dart';
 
 /// AR 尺：照着苹果官方“测距仪”抄。
-/// 点一下放一个点，相邻两点之间拉线并显示距离；可连续加点、撤销、清除。
+/// 屏幕中央一个十字准星，底部圆钮按一下就在准星位置放一个点；
+/// 准星对着角点（墙边、桌角、物体边缘）时会自动小幅吸附过去并变色。
 /// 只在真机上能跑（ARKit 需要真机摄像头和传感器，模拟器测不了）。
 class ArMeasurePage extends StatefulWidget {
   const ArMeasurePage({super.key});
@@ -24,15 +27,22 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
   String? _error;
   bool _ready = false;
 
+  /// 准星当前状态：射线有没有打到东西、落点有没有吸住角点。
+  bool _hasHit = false;
+  bool _snapped = false;
+  bool _placing = false;
+  bool _previewInFlight = false;
+  Timer? _previewTimer;
+
   @override
   void dispose() {
+    _previewTimer?.cancel();
     _controller?.dispose();
     super.dispose();
   }
 
   void _onARKitViewCreated(ARKitController controller) {
     _controller = controller;
-    controller.onARTap = _onARTap;
     controller.onCameraDidChangeTrackingState = (state, reason) {
       if (!mounted) return;
       setState(() {
@@ -43,8 +53,8 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
             _hint = '移动手机，寻找有纹理的平面';
           case ARTrackingState.normal:
             _hint = _measurement.points.isEmpty
-                ? '点一下屏幕，放第一个点'
-                : '再点一下，放下一个点';
+                ? '把十字对准要量的点，按下面圆钮'
+                : '再对准下一个点，按圆钮';
         }
       });
     };
@@ -58,47 +68,78 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     };
     controller.onSessionInterruptionEnded = () {
       if (!mounted) return;
-      setState(() => _hint = '点一下屏幕，放一个点');
+      setState(() => _hint = '把十字对准要量的点，按下面圆钮');
     };
     setState(() => _ready = true);
+    // 准星状态轮询：每 300ms 对屏幕中心做一次命中测试，
+    // 有没有打到东西、落点吸没吸住角点，都反映在准星颜色上。
+    _previewTimer =
+        Timer.periodic(const Duration(milliseconds: 300), (_) {
+      _updateReticle();
+    });
+    _updateReticle();
   }
 
-  Future<void> _onARTap(List<ARKitTestResult> hits) async {
+  /// 屏幕中心命中测试 + 吸附，更新准星状态；特征点只在后台算，不显示。
+  Future<void> _updateReticle() async {
     final controller = _controller;
-    if (controller == null || hits.isEmpty) return;
-    final best = selectBestHitIndex(
-      hits.map((h) => h.type.name).toList(),
-    );
-    if (best < 0) return;
-    final column = hits[best].worldTransform.getColumn(3);
-    final position = ArPoint(column.x, column.y, column.z);
+    if (controller == null || !_ready || _previewInFlight) return;
+    _previewInFlight = true;
+    try {
+      final hits = await controller.performHitTest(x: 0.5, y: 0.5);
+      final snap = snapCenterHit(_toCandidates(hits));
+      final hasHit = snap != null;
+      final snapped = snap?.snapped ?? false;
+      if (!mounted) return;
+      if (hasHit != _hasHit || snapped != _snapped) {
+        setState(() {
+          _hasHit = hasHit;
+          _snapped = snapped;
+        });
+      }
+    } catch (_) {
+      // 偶发失败不管，下一次轮询再试。
+    } finally {
+      _previewInFlight = false;
+    }
+  }
+
+  List<HitCandidate> _toCandidates(List<ARKitTestResult> hits) {
+    return hits.map((h) {
+      final column = h.worldTransform.getColumn(3);
+      return HitCandidate(
+        type: h.type.name,
+        position: ArPoint(column.x, column.y, column.z),
+      );
+    }).toList();
+  }
+
+  /// 底部圆钮：在准星位置放一个点（带吸附）。
+  Future<void> _onCapturePressed() async {
+    final controller = _controller;
+    if (controller == null || !_ready || _placing) return;
+    setState(() => _placing = true);
+    try {
+      final hits = await controller.performHitTest(x: 0.5, y: 0.5);
+      final snap = snapCenterHit(_toCandidates(hits));
+      if (snap == null) return;
+      await _addPoint(snap.position);
+    } finally {
+      if (mounted) setState(() => _placing = false);
+    }
+  }
+
+  Future<void> _addPoint(ArPoint position) async {
+    final controller = _controller;
     final index = _measurement.points.length;
     _measurement.addPoint(position);
 
     // 点：白色小球
-    await controller.add(
-      ARKitNode(
-        geometry: ARKitSphere(
-          radius: 0.008,
-          materials: [
-            ARKitMaterial(
-              lightingModelName: ARKitLightingModel.constant,
-              diffuse: ARKitMaterialProperty.color(Colors.white),
-            ),
-          ],
-        ),
-        position: vector.Vector3(position.x, position.y, position.z),
-        name: 'point_$index',
-      ),
-    );
-    // 线 + 距离标签：连上一个点
-    if (index > 0) {
-      final prev = _measurement.points[index - 1];
+    if (controller != null) {
       await controller.add(
         ARKitNode(
-          geometry: ARKitLine(
-            fromVector: vector.Vector3(prev.x, prev.y, prev.z),
-            toVector: vector.Vector3(position.x, position.y, position.z),
+          geometry: ARKitSphere(
+            radius: 0.008,
             materials: [
               ARKitMaterial(
                 lightingModelName: ARKitLightingModel.constant,
@@ -106,14 +147,34 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
               ),
             ],
           ),
-          name: 'line_$index',
+          position: vector.Vector3(position.x, position.y, position.z),
+          name: 'point_$index',
         ),
       );
-      await _addLabel(index);
+      // 线 + 距离标签：连上一个点
+      if (index > 0) {
+        final prev = _measurement.points[index - 1];
+        await controller.add(
+          ARKitNode(
+            geometry: ARKitLine(
+              fromVector: vector.Vector3(prev.x, prev.y, prev.z),
+              toVector: vector.Vector3(position.x, position.y, position.z),
+              materials: [
+                ARKitMaterial(
+                  lightingModelName: ARKitLightingModel.constant,
+                  diffuse: ARKitMaterialProperty.color(Colors.white),
+                ),
+              ],
+            ),
+            name: 'line_$index',
+          ),
+        );
+        await _addLabel(index);
+      }
     }
     if (!mounted) return;
     setState(() {
-      _hint = '再点一下，继续量';
+      _hint = '再对准下一个点，按圆钮';
     });
   }
 
@@ -150,6 +211,13 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     }
   }
 
+  void _toggleUnit() {
+    setState(() {
+      _unit = _unit == RulerUnit.cm ? RulerUnit.inch : RulerUnit.cm;
+    });
+    _refreshLabels();
+  }
+
   Future<void> _undo() async {
     final controller = _controller;
     if (_measurement.points.isEmpty) return;
@@ -165,8 +233,8 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
     if (!mounted) return;
     setState(() {
       _hint = _measurement.points.isEmpty
-          ? '点一下屏幕，放第一个点'
-          : '再点一下，继续量';
+          ? '把十字对准要量的点，按下面圆钮'
+          : '再对准下一个点，按圆钮';
     });
   }
 
@@ -184,15 +252,27 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
       }
     }
     if (!mounted) return;
-    setState(() => _hint = '点一下屏幕，放第一个点');
+    setState(() => _hint = '把十字对准要量的点，按下面圆钮');
   }
 
   @override
   Widget build(BuildContext context) {
     final last = _measurement.lastSegmentMeters;
     final total = _measurement.totalMeters;
+    final canCapture = _ready && _hasHit && !_placing;
     return Scaffold(
-      appBar: AppBar(title: const Text('AR 尺')),
+      appBar: AppBar(
+        title: const Text('AR 尺'),
+        actions: [
+          TextButton(
+            onPressed: _ready ? _toggleUnit : null,
+            child: Text(
+              _unit == RulerUnit.cm ? '厘米' : '英寸',
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        ],
+      ),
       body: _error != null
           ? Center(
               child: Padding(
@@ -206,22 +286,28 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
           : Stack(
               children: [
                 ARKitSceneView(
-                  enableTapRecognizer: true,
+                  enableTapRecognizer: false,
                   planeDetection: ARPlaneDetection.horizontalAndVertical,
-                  showFeaturePoints: true,
+                  showFeaturePoints: false,
                   onARKitViewCreated: _onARKitViewCreated,
                 ),
-                // 中心准星
-                const Center(
+                // 中央十字准星：没打到东西是灰的，打到了是白的，
+                // 吸住角点变黄色放大，告诉用户这一按会落在角点上。
+                Center(
                   child: IgnorePointer(
-                    child: Icon(
-                      Icons.add,
-                      color: Colors.white,
-                      size: 24,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      child: Icon(
+                        Icons.add,
+                        color: _snapped
+                            ? Colors.amber
+                            : (_hasHit ? Colors.white : Colors.white54),
+                        size: _snapped ? 32 : 26,
+                      ),
                     ),
                   ),
                 ),
-                // 底部信息条
+                // 底部信息条 + 圆钮
                 Positioned(
                   left: 0,
                   right: 0,
@@ -230,7 +316,6 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                     color: Colors.black54,
                     padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
@@ -252,55 +337,55 @@ class _ArMeasurePageState extends State<ArMeasurePage> {
                             fontWeight: FontWeight.bold,
                           ),
                         ),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 12),
                         Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Expanded(
-                              child: OutlinedButton(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  side: const BorderSide(color: Colors.white),
+                            IconButton(
+                              onPressed: _measurement.points.isEmpty
+                                  ? null
+                                  : _undo,
+                              icon: const Icon(Icons.undo),
+                              color: Colors.white,
+                              tooltip: '撤销',
+                            ),
+                            const SizedBox(width: 28),
+                            // 选点圆钮：照苹果测距仪的大圆钮，白圈白芯。
+                            GestureDetector(
+                              onTap: canCapture ? _onCapturePressed : null,
+                              child: Opacity(
+                                opacity: canCapture ? 1.0 : 0.4,
+                                child: Container(
+                                  width: 72,
+                                  height: 72,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: Colors.white,
+                                      width: 3,
+                                    ),
+                                  ),
+                                  child: Center(
+                                    child: Container(
+                                      width: 56,
+                                      height: 56,
+                                      decoration: const BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
                                 ),
-                                onPressed: _measurement.points.isEmpty
-                                    ? null
-                                    : _undo,
-                                child: const Text('撤销'),
                               ),
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: OutlinedButton(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  side: const BorderSide(color: Colors.white),
-                                ),
-                                onPressed: _measurement.points.isEmpty
-                                    ? null
-                                    : _clear,
-                                child: const Text('清除'),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: OutlinedButton(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  side: const BorderSide(color: Colors.white),
-                                ),
-                                onPressed: !_ready
-                                    ? null
-                                    : () {
-                                        setState(() {
-                                          _unit = _unit == RulerUnit.cm
-                                              ? RulerUnit.inch
-                                              : RulerUnit.cm;
-                                        });
-                                        _refreshLabels();
-                                      },
-                                child: Text(
-                                  _unit == RulerUnit.cm ? '厘米' : '英寸',
-                                ),
-                              ),
+                            const SizedBox(width: 28),
+                            IconButton(
+                              onPressed: _measurement.points.isEmpty
+                                  ? null
+                                  : _clear,
+                              icon: const Icon(Icons.delete_outline),
+                              color: Colors.white,
+                              tooltip: '清除',
                             ),
                           ],
                         ),

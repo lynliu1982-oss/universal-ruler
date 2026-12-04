@@ -72,6 +72,54 @@ int selectBestHitIndex(List<String> types) {
   return bestIndex;
 }
 
+/// 一次中心命中测试里的一个候选落点（纯数据，不依赖 ARKit 类型）。
+class HitCandidate {
+  const HitCandidate({required this.type, required this.position});
+
+  /// arkit_plugin 的 ARKitHitTestResultType.name，如 featurePoint、existingPlane。
+  final String type;
+  final ArPoint position;
+}
+
+/// 吸附半径：只在 5 厘米内小幅挪点，超过就当没吸住，避免落点乱跳。
+const double kSnapRadiusMeters = 0.05;
+
+/// 中心命中 + 吸附的结果；null 表示射线什么都没打到。
+class SnapResult {
+  const SnapResult({required this.position, required this.snapped});
+
+  final ArPoint position;
+
+  /// true 表示落点已贴在特征点（角点）上——要么命中本身就是特征点，
+  /// 要么是被吸附过去的。UI 用它给准星变色反馈。
+  final bool snapped;
+}
+
+/// 对屏幕中心命中测试的结果做吸附：
+/// 先按 selectBestHitIndex 挑最稳的落点（平面优先）；
+/// 再看特征点里有没有落在该点 5 厘米内的，有就把落点挪到最近的那个
+/// 特征点上——特征点聚在墙边、桌角、物体边缘，正好是人想量的角点。
+SnapResult? snapCenterHit(List<HitCandidate> hits) {
+  final best = selectBestHitIndex(hits.map((h) => h.type).toList());
+  if (best < 0) return null;
+  final base = hits[best].position;
+  final baseIsFeaturePoint = hits[best].type == 'featurePoint';
+  HitCandidate? nearest;
+  var nearestDist = kSnapRadiusMeters;
+  for (var i = 0; i < hits.length; i++) {
+    if (hits[i].type != 'featurePoint' || i == best) continue;
+    final d = hits[i].position.distanceTo(base);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearest = hits[i];
+    }
+  }
+  if (nearest != null) {
+    return SnapResult(position: nearest.position, snapped: true);
+  }
+  return SnapResult(position: base, snapped: baseIsFeaturePoint);
+}
+
 /// 一次测量的全部点和段：点一点加一个点，相邻两点连成一段。
 class ArMeasurement {
   final List<ArPoint> _points = [];
