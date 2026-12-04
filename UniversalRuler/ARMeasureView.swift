@@ -153,7 +153,7 @@ struct ARMeasureView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: model.reticle?.snapKind) { old, new in
             // 吸附震动：只在“没吸住变吸住”的瞬间轻震一次。
-            if shouldVibrateOnSnapChange(wasSnapped: old != nil && old != .none, isSnapped: new != nil && new != .none) {
+            if shouldVibrateOnSnapChange(wasSnapped: old != nil && old != SnapKind.none, isSnapped: new != nil && new != SnapKind.none) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         }
@@ -253,27 +253,23 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         var depthNormal: ArPoint?
         var depthIntrinsics = camera.intrinsics
         if let depthData = frame.sceneDepth {
-            // 深度图自己的内参（已按深度图分辨率缩放）；拿不到时把相机内参
-            // 按深度图尺寸 / 图像分辨率的比例缩放。
-            if let calib = depthData.cameraCalibrationData {
-                depthIntrinsics = calib.intrinsics
-            } else {
-                let depthSize = CGSize(
-                    width: CVPixelBufferGetWidth(depthData.depthMap),
-                    height: CVPixelBufferGetHeight(depthData.depthMap)
-                )
-                let imageSize = camera.imageResolution
-                if imageSize.width > 0, imageSize.height > 0, depthSize.width > 0 {
-                    let sx = Float(depthSize.width / imageSize.width)
-                    let sy = Float(depthSize.height / imageSize.height)
-                    var scaled = camera.intrinsics
-                    // K_depth = diag(sx, sy, 1) * K：列 0、列 1 按 sx/sy 缩，
-                    // 列 2 的主点 (cx, cy, 1) 也要按 (sx, sy) 缩。
-                    scaled.columns.0 *= SIMD3<Float>(sx, sx, sx)
-                    scaled.columns.1 *= SIMD3<Float>(sy, sy, sy)
-                    scaled.columns.2 = SIMD3<Float>(scaled.columns.2.x * sx, scaled.columns.2.y * sy, 1)
-                    depthIntrinsics = scaled
-                }
+            // ARDepthData 没有自己的内参 API：把相机内参按深度图尺寸 /
+            // 图像分辨率的比例缩放后反投影。
+            let depthSize = CGSize(
+                width: CVPixelBufferGetWidth(depthData.depthMap),
+                height: CVPixelBufferGetHeight(depthData.depthMap)
+            )
+            let imageSize = camera.imageResolution
+            if imageSize.width > 0, imageSize.height > 0, depthSize.width > 0 {
+                let sx = Float(depthSize.width / imageSize.width)
+                let sy = Float(depthSize.height / imageSize.height)
+                var scaled = camera.intrinsics
+                // K_depth = diag(sx, sy, 1) * K：列 0、列 1 按 sx/sy 缩，
+                // 列 2 的主点 (cx, cy, 1) 也要按 (sx, sy) 缩。
+                scaled.columns.0 *= SIMD3<Float>(sx, sx, sx)
+                scaled.columns.1 *= SIMD3<Float>(sy, sy, sy)
+                scaled.columns.2 = SIMD3<Float>(scaled.columns.2.x * sx, scaled.columns.2.y * sy, 1)
+                depthIntrinsics = scaled
             }
             if model.dragMagnitude <= kDepthCheckMaxDragPixels {
                 let width = CVPixelBufferGetWidth(depthData.depthMap)
@@ -295,9 +291,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         // --- 平面命中：只取已检测平面的实际几何；估算平面另取做后备 ---
         let geometryHits = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .any)
-            .map(hitCandidate(type: .existingPlaneGeometry))
+            .map(hitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPosition))
         let estimatedHits = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .any)
-            .map(hitCandidate(type: .estimatedPlane))
+            .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
         let featurePoints = frame.rawFeaturePoints?.points ?? []
 
         // --- 解析准星（深度优先 → 平面 → 估算平面后备；见 Model 说明）---
@@ -345,7 +341,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     // MARK: 命中转换
 
-    private func hitCandidate(type: HitType) -> (ARRaycastResult) -> HitCandidate {
+    private func hitCandidate(type: HitType, cameraPosition: SIMD3<Float>) -> (ARRaycastResult) -> HitCandidate {
         { result in
             let transform = result.worldTransform
             let position = SIMD3<Float>(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
@@ -356,7 +352,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 position: position,
                 normal: normal,
                 planeId: planeAnchor?.identifier,
-                distance: result.distance,
+                distance: simd_length(position - cameraPosition),
                 planeCenter: planeAnchor.map { SIMD3<Float>($0.center.x, $0.center.y, $0.center.z) },
                 planeExtent: planeAnchor.map { SIMD3<Float>($0.extent.x, $0.extent.y, $0.extent.z) },
                 planeTransform: planeAnchor?.transform
