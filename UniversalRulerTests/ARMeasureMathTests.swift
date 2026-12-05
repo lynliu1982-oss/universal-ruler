@@ -120,9 +120,12 @@ final class ARMeasureMathTests: XCTestCase {
         let sx: Float = 256.0 / 1920.0
         let sy: Float = 192.0 / 1440.0
         let expected = makeK(fx: 1500 * sx, fy: 1500 * sy, cx: 960 * sx, cy: 720 * sy)
+        // simd_float3x3.columns 是三元组，不能用下标取列，先拆成数组。
+        let scaledCols = [scaled.columns.0, scaled.columns.1, scaled.columns.2]
+        let expectedCols = [expected.columns.0, expected.columns.1, expected.columns.2]
         for c in 0..<3 {
             for r in 0..<3 {
-                XCTAssertEqual(scaled.columns[c][r], expected.columns[c][r], accuracy: 1e-5,
+                XCTAssertEqual(scaledCols[c][r], expectedCols[c][r], accuracy: 1e-5,
                                "scaled K mismatch at column \(c) row \(r)")
             }
         }
