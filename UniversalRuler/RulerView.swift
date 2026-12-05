@@ -56,12 +56,7 @@ struct RulerView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("校准：银行卡长边 85.6mm")
                                 .fontWeight(.bold)
-                            Text("拖滑块，让下面蓝线的长度等于一张银行卡的长边。校准后点保存，下次直接用。")
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                Rectangle()
-                                    .fill(Color.blue)
-                                    .frame(width: CGFloat(pxPerMm * kBankCardMm), height: 10)
-                            }
+                            Text("拖滑块，让左边蓝线的长度等于银行卡的长边，再点保存。")
                             Slider(
                                 value: Binding(
                                     get: { pxPerMm },
@@ -118,6 +113,13 @@ private struct RulerCanvas: View {
 
             let zeroY: CGFloat = 10
             let span = max(0, size.height - 2 * zeroY)
+            let calibrationLineX = size.width - 16
+            let calibrationLength = CGFloat(pxPerMm * kBankCardMm)
+            var calibrationLine = Path()
+            calibrationLine.move(to: CGPoint(x: calibrationLineX, y: zeroY))
+            calibrationLine.addLine(to: CGPoint(x: calibrationLineX, y: zeroY + calibrationLength))
+            context.stroke(calibrationLine, with: .color(.blue), lineWidth: 3)
+
             if unit == .cm {
                 let totalMm = Int(span / pxPerMm)
                 for mm in 0...totalMm {
