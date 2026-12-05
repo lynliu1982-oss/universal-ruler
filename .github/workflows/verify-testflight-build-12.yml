@@ -1,0 +1,85 @@
+name: Verify TestFlight build 12
+
+on:
+  push:
+    branches:
+      - codex/testflight-build-12
+    paths:
+      - .github/workflows/verify-testflight-build-12.yml
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Apple processing and internal testing state
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { sign } from 'node:crypto';
+          import { setTimeout } from 'node:timers/promises';
+
+          const { ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY } = process.env;
+          const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+          const issuedAt = Math.floor(Date.now() / 1000);
+          const header = encode({ alg: 'ES256', kid: ASC_KEY_ID, typ: 'JWT' });
+          const claims = encode({
+            iss: ASC_ISSUER_ID, iat: issuedAt, exp: issuedAt + 600,
+            aud: 'appstoreconnect-v1'
+          });
+          const signingInput = header + '.' + claims;
+          const signature = sign('sha256', Buffer.from(signingInput), {
+            key: ASC_PRIVATE_KEY, dsaEncoding: 'ieee-p1363'
+          }).toString('base64url');
+          const jwt = signingInput + '.' + signature;
+
+          async function get(path, query) {
+            const url = new URL(path, 'https://api.appstoreconnect.apple.com');
+            url.search = new URLSearchParams(query);
+            const response = await fetch(url, {
+              headers: { Authorization: 'Bearer ' + jwt },
+              signal: AbortSignal.timeout(15000)
+            });
+            if (!response.ok) throw new Error(path + ': HTTP ' + response.status);
+            return response.json();
+          }
+
+          const { data: apps } = await get('/v1/apps', {
+            'filter[bundleId]': 'com.lennywang1331.universalruler',
+            'fields[apps]': 'bundleId'
+          });
+          if (apps.length !== 1) throw new Error('Could not identify Universal Ruler');
+          const app = apps[0];
+          console.log('App Store Connect app ID:', app.id);
+          for (let attempt = 0; attempt < 16; attempt++) {
+            const result = await get('/v1/builds', {
+              'filter[app]': app.id, 'filter[version]': '12',
+              include: 'preReleaseVersion,buildBetaDetail,betaGroups',
+              'fields[builds]': 'version,processingState,preReleaseVersion,buildBetaDetail,betaGroups',
+              'fields[preReleaseVersions]': 'version,platform',
+              'fields[buildBetaDetails]': 'internalBuildState,externalBuildState',
+              'fields[betaGroups]': 'isInternalGroup,hasAccessToAllBuilds'
+            });
+            const related = (build, relationship, type) => result.included?.find(
+              (item) => item.type === type && item.id === build.relationships?.[relationship]?.data?.id
+            );
+            const build = result.data.find((item) =>
+              related(item, 'preReleaseVersion', 'preReleaseVersions')?.attributes.version === '1.0.0'
+            );
+            const state = build?.attributes.processingState;
+            const betaState = build && related(build, 'buildBetaDetail', 'buildBetaDetails')?.attributes.internalBuildState;
+            const internalGroups = result.included?.filter(
+              (item) => item.type === 'betaGroups' && item.attributes.isInternalGroup
+            ).length ?? 0;
+            console.log('Build 1.0.0 (12):', state ?? 'not listed', '| internal:', betaState ?? 'pending', '| internal groups:', internalGroups);
+            if (state === 'INVALID' || state === 'FAILED') throw new Error('Apple rejected the build');
+            if (state === 'VALID' && betaState && betaState !== 'PROCESSING') process.exit(0);
+            if (attempt < 15) await setTimeout(30000);
+          }
+          throw new Error('Apple processing was still pending when the check ended');
+          NODE
