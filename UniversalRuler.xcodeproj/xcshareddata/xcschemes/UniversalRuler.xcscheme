@@ -30,6 +30,16 @@
       shouldUseLaunchSchemeArgsEnv = "YES"
       shouldAutocreateTestPlan = "YES">
       <Testables>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "7FA8C4F876A6BA0C08D7A82F"
+               BuildableName = "UniversalRulerTests.xctest"
+               BlueprintName = "UniversalRulerTests"
+               ReferencedContainer = "container:UniversalRuler.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

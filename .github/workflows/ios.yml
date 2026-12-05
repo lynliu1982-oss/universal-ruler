@@ -19,7 +19,7 @@ name: iOS build
 #   Project/scheme/target: UniversalRuler / UniversalRuler.xcodeproj
 #   Bundle ID: com.lennywang1331.universalruler
 #   Team ID: Z7Q6D9UZ85, iPhone only, marketing version 1.0.0
-#   Build number comes from the project (CURRENT_PROJECT_VERSION = 10);
+#   Build number comes from the project (CURRENT_PROJECT_VERSION = 11);
 #   this workflow never overrides it.
 #   Manual signing, profile name: Universal Ruler Distribution
 
@@ -109,6 +109,23 @@ jobs:
           mkdir -p ~/private_keys
           printf '%s' "$ASC_PRIVATE_KEY" > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
           ls -l ~/.appstoreconnect/private_keys/ ~/private_keys/
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          # Logic tests (UniversalRulerTests) run on any available iPhone simulator.
+          SIMULATOR_ID=$(xcrun simctl list devices available | grep -m1 "iPhone" | grep -oE "[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}" || true)
+          if [ -z "$SIMULATOR_ID" ]; then
+            echo "::error::no available iPhone simulator found"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Using simulator $SIMULATOR_ID"
+          xcodebuild test \
+            -project UniversalRuler.xcodeproj \
+            -scheme UniversalRuler \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -only-testing:UniversalRulerTests
 
       - name: Archive
         run: |

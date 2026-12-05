@@ -250,31 +250,27 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         // --- 激光雷达深度：中心像素（拖动 ≤60pt 时才与本射线对应）---
         var depthPoint: ArPoint?
+        var depthZ: Float?
         var depthNormal: ArPoint?
         var depthIntrinsics = camera.intrinsics
         if let depthData = frame.sceneDepth {
-            // ARDepthData 没有自己的内参 API：把相机内参按深度图尺寸 /
-            // 图像分辨率的比例缩放后反投影。
+            // 内参按深度图尺寸 / 图像分辨率的比例缩放（见 Model 的
+            // scaledDepthIntrinsics；缩放本身数学已验证无系统误差，
+            // 但反投影须翻 Y、Z 轴，见 unprojectDepthPoint）。
             let depthSize = CGSize(
                 width: CVPixelBufferGetWidth(depthData.depthMap),
                 height: CVPixelBufferGetHeight(depthData.depthMap)
             )
-            let imageSize = camera.imageResolution
-            if imageSize.width > 0, imageSize.height > 0, depthSize.width > 0 {
-                let sx = Float(depthSize.width / imageSize.width)
-                let sy = Float(depthSize.height / imageSize.height)
-                var scaled = camera.intrinsics
-                // K_depth = diag(sx, sy, 1) * K：列 0、列 1 按 sx/sy 缩，
-                // 列 2 的主点 (cx, cy, 1) 也要按 (sx, sy) 缩。
-                scaled.columns.0 *= SIMD3<Float>(sx, sx, sx)
-                scaled.columns.1 *= SIMD3<Float>(sy, sy, sy)
-                scaled.columns.2 = SIMD3<Float>(scaled.columns.2.x * sx, scaled.columns.2.y * sy, 1)
-                depthIntrinsics = scaled
-            }
+            depthIntrinsics = scaledDepthIntrinsics(
+                cameraIntrinsics: camera.intrinsics,
+                imageSize: camera.imageResolution,
+                depthSize: depthSize
+            )
             if model.dragMagnitude <= kDepthCheckMaxDragPixels {
                 let width = CVPixelBufferGetWidth(depthData.depthMap)
                 let height = CVPixelBufferGetHeight(depthData.depthMap)
                 if let depth = depthValueAtCenter(depthData.depthMap) {
+                    depthZ = depth
                     depthPoint = unprojectDepthPoint(
                         pixelX: width / 2, pixelY: height / 2, depth: depth,
                         intrinsics: depthIntrinsics, cameraTransform: cameraTransform
@@ -299,11 +295,13 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         // --- 解析准星（深度优先 → 平面 → 估算平面后备；见 Model 说明）---
         model.resolveReticle(
             depthPoint: depthPoint,
+            depthZ: depthZ,
             depthNormal: depthNormal,
             geometryHits: geometryHits,
             estimatedHits: estimatedHits,
             featurePoints: featurePoints,
-            cameraPosition: cameraPosition
+            cameraPosition: cameraPosition,
+            cameraTransform: cameraTransform
         )
 
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---

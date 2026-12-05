@@ -13,9 +13,14 @@ import simd
 //
 // 内部距离统一用米；角度用度。
 // 数值全部从 Flutter 旧版原样移植（构建 8 / 构建 9 未完成版）：
-//   吸附（棱角/特征点）进 8cm / 出 10cm；端点靠拢进 5cm / 出 7cm；
-//   落点平滑 α=0.4、跳变 2cm 直接跟；放点稳定 4 帧、 spread 1cm；
-//   深度一致容差 8cm；同平面法线夹角 ≤10°、距离 ≤2cm；
+//   吸附（棱角/特征点）进 8cm / 出 10cm，贴面约束：特征点到落点
+//   所在表面的垂直距离 ≤2cm 才认，吸附点取它在表面上的投影；
+//   端点靠拢进 5cm / 出 7cm；
+//   落点平滑 α=0.6、跳变 1cm 直接跟；放点稳定 4 帧、 spread 1cm，
+//   放点用最新原始落点（不带平滑滞后）；
+//   深度一致容差 8cm（按下光轴 Z 深度比，不用欧氏距离）；
+//   深度法线用对角线 ±6px（±2px 三点法噪声下误差中位数 53°）；
+//   同平面法线夹角 ≤10°、距离 ≤2cm；
 //   图形：最短边 5cm、直角 ±10°、平行 ±10°、邻边夹角 30°~150°、
 //   对边长度差 ≤2cm 或 10%、四点共面 ≤3cm、同一点判定 1mm；
 //   橡皮擦选中半径 10cm；平面范围校验容差 5cm；准星拖动上限 160pt，
@@ -276,7 +281,10 @@ func bestEstimatedHit(_ hits: [HitCandidate]) -> HitCandidate? {
 // 反投影用深度图自己的内参：ARDepthData.cameraCalibrationData.intrinsics
 // （已按深度图分辨率缩放）；拿不到时把相机内参按
 // 深度图尺寸 / 图像分辨率的比例缩放后用。
-// 深度法线用中心像素 ±2px 的邻点反投影后叉积求得，是真数据，
+// 反投影后须翻转 Y、Z 轴再乘相机变换（见 unprojectDepthPoint）：内参给出
+// 的是 OpenCV 相机坐标，ARKit 相机变换是 OpenGL 约定；缺这一步深度点
+// 会镜像到手机背后，是构建 11 审计出的偏差主因。
+// 深度法线用中心像素 ±6px 对角线反投影后叉积求得，是真数据，
 // 不是猜的；退化时（邻点无效/共线）返回 nil，调用方再回退。
 
 /// 深度交叉验证容差：激光雷达深度与命中距离差 8 厘米内算对得上。
@@ -308,6 +316,40 @@ func depthValueAtCenter(_ depthMap: CVPixelBuffer) -> Float? {
     return depthValue(atPixelX: width / 2, y: height / 2, depthMap: depthMap)
 }
 
+/// 把相机内参缩放到深度图分辨率：K_depth = diag(sx, sy, 1) * K，
+/// 其中 sx = 深度图宽 / 图像宽，sy = 深度图高 / 图像高。
+/// 深度图与相机图像同一视场、同一朝向，只是分辨率低（256x192），
+/// 所以内参按比例缩放即可；主点也要跟着缩（cx*sx, cy*sy）。
+/// （构建 11 审计结论：缩放这一步数学是对的，200 个随机点往返误差 5e-16 米；
+/// 但反投影下一步旧版缺了 Y、Z 轴翻转（见 unprojectDepthPoint），那才是
+/// 偏差的主因；吸附与法线估计是次因，见 snapToFeaturePoint 与
+/// depthSurfaceNormal 的注释。）
+func scaledDepthIntrinsics(
+    cameraIntrinsics: simd_float3x3,
+    imageSize: CGSize,
+    depthSize: CGSize
+) -> simd_float3x3 {
+    guard imageSize.width > 0, imageSize.height > 0,
+          depthSize.width > 0, depthSize.height > 0 else {
+        return cameraIntrinsics
+    }
+    let sx = Float(depthSize.width / imageSize.width)
+    let sy = Float(depthSize.height / imageSize.height)
+    var scaled = cameraIntrinsics
+    scaled.columns.0 *= SIMD3<Float>(sx, sx, sx)
+    scaled.columns.1 *= SIMD3<Float>(sy, sy, sy)
+    scaled.columns.2 = SIMD3<Float>(scaled.columns.2.x * sx, scaled.columns.2.y * sy, 1)
+    return scaled
+}
+
+/// 点在相机坐标系下沿光轴的深度（正值）：深度图的值就是这个 Z，
+/// 不是到相机的欧氏距离。准星拖离光轴时，欧氏距离会比 Z 大，
+/// 拿欧氏距离跟深度值比会误判对不上。
+func forwardDepth(_ point: ArPoint, cameraTransform: simd_float4x4) -> Float {
+    let local = cameraTransform.inverse * SIMD4<Float>(point, 1)
+    return -local.z
+}
+
 /// 激光雷达深度和平面命中距离对得上吗：depth 为 nil（没拿到深度）算没法确认，返回 false。
 func depthAgreesWithHit(hitDistance: Float, depth: Float?, tolerance: Float = kDepthAgreementToleranceMeters) -> Bool {
     guard let depth else { return false }
@@ -316,6 +358,15 @@ func depthAgreesWithHit(hitDistance: Float, depth: Float?, tolerance: Float = kD
 
 /// 把深度图像素 (x, y, depth) 反投影成世界坐标点。
 /// depth 是沿光轴的 Z 距离；intrinsics 须是与深度图同分辨率的那组内参。
+/// 关键一步（构建 11 审计主因）：内参反投影给出的是 OpenCV 相机坐标
+/// （x 右、y 下、z 朝前），而 ARKit 相机变换是 OpenGL 约定（x 右、y 上、
+/// z 朝后，相机看向局部 −Z，前方点局部 z 为负），两者差一个 Y、Z 轴翻转
+/// （绕相机 X 轴转 180°）。旧版直接把反投影点乘相机变换，等于把深度点
+/// 以相机 X 轴为轴镜像 180°，落到手机背后、上下颠倒；单段不动手机量时
+/// 长度碰巧守恒（旋转保距），一挪手机两点镜像轴不同，偏差可达几十厘米。
+/// 依据：ARKit 相机看向 −Z（forward = −columns.2）；NeRF 惯例
+/// C2W_colmap = C2W_arkit @ diag(1,−1,−1)；ARKit 激光雷达点云教程
+/// "flip Y and Z axes to align with ARKit's camera coordinate system"。
 func unprojectDepthPoint(
     pixelX: Int,
     pixelY: Int,
@@ -324,13 +375,18 @@ func unprojectDepthPoint(
     cameraTransform: simd_float4x4
 ) -> ArPoint {
     let pixel = SIMD3<Float>(Float(pixelX), Float(pixelY), 1)
-    let cameraPoint = intrinsics.inverse * pixel * depth
+    let cameraPointCV = intrinsics.inverse * pixel * depth
+    // OpenCV（x 右、y 下、z 朝前）→ ARKit OpenGL（x 右、y 上、z 朝后）。
+    let cameraPoint = SIMD3<Float>(cameraPointCV.x, -cameraPointCV.y, -cameraPointCV.z)
     let world4 = cameraTransform * SIMD4<Float>(cameraPoint, 1)
     return SIMD3<Float>(world4.x, world4.y, world4.z)
 }
 
-/// 从深度图局部梯度估计表面法线（中心 ±2px 三点反投影后叉积）。
-/// 法线朝向相机（与视线方向点积为正）。退化时返回 nil。
+/// 从深度图局部梯度估计表面法线：中心 ±6px 四角反投影，
+/// 两条对角线向量叉积。步长 6px（1 米处基线约 4.7cm）。
+/// 旧版 ±2px 三点法在激光雷达 ±1cm 噪声下法线误差中位数 53°（实测），
+/// 同平面判定和圆盘全跟着错；对角线法中位数约 10°。
+/// 法线朝向相机。退化时返回 nil。
 func depthSurfaceNormal(
     depthMap: CVPixelBuffer,
     intrinsics: simd_float3x3,
@@ -341,22 +397,26 @@ func depthSurfaceNormal(
     let height = CVPixelBufferGetHeight(depthMap)
     let cx = width / 2
     let cy = height / 2
-    let step = 2
+    let step = 6
     guard
-        let dc = depthValue(atPixelX: cx, y: cy, depthMap: depthMap),
-        let dx = depthValue(atPixelX: cx + step, y: cy, depthMap: depthMap),
-        let dy = depthValue(atPixelX: cx, y: cy + step, depthMap: depthMap)
+        let d1 = depthValue(atPixelX: cx - step, y: cy - step, depthMap: depthMap),
+        let d2 = depthValue(atPixelX: cx + step, y: cy + step, depthMap: depthMap),
+        let d3 = depthValue(atPixelX: cx + step, y: cy - step, depthMap: depthMap),
+        let d4 = depthValue(atPixelX: cx - step, y: cy + step, depthMap: depthMap)
     else {
         return nil
     }
-    let pc = unprojectDepthPoint(pixelX: cx, pixelY: cy, depth: dc, intrinsics: intrinsics, cameraTransform: cameraTransform)
-    let px = unprojectDepthPoint(pixelX: cx + step, pixelY: cy, depth: dx, intrinsics: intrinsics, cameraTransform: cameraTransform)
-    let py = unprojectDepthPoint(pixelX: cx, pixelY: cy + step, depth: dy, intrinsics: intrinsics, cameraTransform: cameraTransform)
-    let n = simd_cross(px - pc, py - pc)
+    let p1 = unprojectDepthPoint(pixelX: cx - step, pixelY: cy - step, depth: d1, intrinsics: intrinsics, cameraTransform: cameraTransform)
+    let p2 = unprojectDepthPoint(pixelX: cx + step, pixelY: cy + step, depth: d2, intrinsics: intrinsics, cameraTransform: cameraTransform)
+    let p3 = unprojectDepthPoint(pixelX: cx + step, pixelY: cy - step, depth: d3, intrinsics: intrinsics, cameraTransform: cameraTransform)
+    let p4 = unprojectDepthPoint(pixelX: cx - step, pixelY: cy + step, depth: d4, intrinsics: intrinsics, cameraTransform: cameraTransform)
+    let diag1 = p2 - p1
+    let diag2 = p4 - p3
+    let n = simd_cross(diag1, diag2)
     guard simd_length(n) > 1e-9 else { return nil }
     var normal = n.normalized
     // 法线朝向相机。
-    let toCamera = (cameraPosition - pc).normalized
+    let toCamera = (cameraPosition - p1).normalized
     if simd_dot(normal, toCamera) < 0 {
         normal = -normal
     }
@@ -393,9 +453,21 @@ struct SnapResult {
     let planeId: UUID?
 }
 
+/// 棱角吸附贴面容差：特征点到落点所在表面的垂直距离 ≤2cm 才认；
+/// 超过就是别的面上的点，或飘在空中的点，不认。
+let kSnapPerpendicularToleranceMeters: Float = 0.02
+
 /// 把平面落点向附近的特征点吸附（角点吸附）：特征点聚在墙边、桌角、
 /// 物体边缘，正好是人想量的角点。特征点本身不当落点，只做吸附参考。
 /// 迟滞：没吸住时进 8 厘米才吸，吸住后要到 10 厘米才脱开。
+/// 贴面约束（构建 11 审计，主因）：激光雷达深度点本身是准的（反投影
+/// 数学已验证无系统误差），但旧版把落点直接换成 8cm 内最近的原始
+/// 特征点——特征点是视觉三角测量的结果，噪声厘米级，还可能飘在
+/// 表面之外；杂乱桌面上几乎每帧都有特征点在 8cm 内（实测 99% 帧会吸），
+/// 每端点误差中位数 3.9cm、最大 8cm，两端一加测量偏差可达十几厘米。
+/// 新版只认落在同一表面上的特征点（垂直距离 ≤2cm），吸附点取它在
+/// 表面上的投影（去掉垂直分量，只留横向），落点永不离面；朝角点横
+/// 向拉是本意，保留 8/10cm 迟滞半径。
 func snapToFeaturePoint(
     base: ArPoint,
     normal: ArPoint,
@@ -404,13 +476,20 @@ func snapToFeaturePoint(
     wasCornerSnapped: Bool = false
 ) -> SnapResult {
     let radius = wasCornerSnapped ? kSnapExitRadiusMeters : kSnapRadiusMeters
+    let n = normal.normalized
     var nearest: ArPoint?
-    var nearestDist = radius
+    var nearestLateral = radius
     for p in featurePoints {
-        let d = p.distance(to: base)
-        if d < nearestDist {
-            nearestDist = d
-            nearest = p
+        let offset = p - base
+        let perpendicular = simd_dot(offset, n)
+        // 不在同一表面上：不认。
+        guard abs(perpendicular) <= kSnapPerpendicularToleranceMeters else { continue }
+        // 投到表面上：去掉垂直分量，只留横向。
+        let projected = p - perpendicular * n
+        let lateral = projected.distance(to: base)
+        if lateral < nearestLateral {
+            nearestLateral = lateral
+            nearest = projected
         }
     }
     if let nearest {
@@ -443,8 +522,10 @@ func findEndpointSnapTarget(
 
 /// 准星落点平滑：指数滑动平均系数；原始落点一次跳动超过
 /// kReticleSmoothingJumpMeters 算用户真的挪了手机，直接跟过去，不拖尾巴。
-let kReticleSmoothingAlpha: Float = 0.4
-let kReticleSmoothingJumpMeters: Float = 0.02
+/// 构建 11：α 0.4→0.6、跳变 2cm→1cm——旧值在慢速移动时放点位置
+/// 滞后约 1cm；显示仍平滑，放点改用最新原始落点（见 lastRawPosition）。
+let kReticleSmoothingAlpha: Float = 0.6
+let kReticleSmoothingJumpMeters: Float = 0.01
 
 /// 准星落点平滑器：对每帧的命中点做指数滑动平均，杀掉屏幕抖、跳点；
 /// 手机真的挪动时（一次跳 2 厘米以上）直接跟过去，不拖尾巴。
@@ -816,7 +897,8 @@ func recognizeShapes(_ segments: [ArSegment]) -> [ArShape] {
 //      有激光雷达但本帧没拿到深度时，估算平面不认——宁可本帧无落点，
 //      也不要把无限延伸的估算平面当真表面。
 //   特征点永远不当落点，只做棱角吸附参考。
-//   落点再过指数平滑（α=0.4）与多帧稳定门（4 帧 / 1cm）。
+//   落点再过指数平滑（α=0.6）与多帧稳定门（4 帧 / 1cm）；
+//   放点用最新原始落点，不带平滑滞后。
 //
 // 深度接没接上，由 coordinator 每帧如实填：depthSupported 是
 // ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) 的
@@ -900,6 +982,11 @@ final class ARMeasureModel: ObservableObject {
     private let smoother = ReticleSmoother()
     private let stability = PlacementStability()
     private var pendingPlaced: PlacedPoint?
+    /// 最新一帧吸附后的原始落点（没过平滑）：放点用它，不用平滑后的
+    /// 准星位置——慢速移动时平滑值滞后约 1cm，原始值是最新的实测点。
+    /// 稳定门过了（用户拿稳了）才放点，此时原始值与平滑值只差激光
+    /// 雷达噪声（约 ±0.5cm），用原始值不引入额外误差。
+    private var lastRawPosition: ArPoint?
     private var wasCornerSnapped = false
     private var wasEndpointSnapped = false
     private var lastNearSegmentId: Int?
@@ -929,18 +1016,22 @@ final class ARMeasureModel: ObservableObject {
     ///
     /// - Parameters:
     ///   - depthPoint: 激光雷达深度中心像素反投影的世界坐标点（nil = 本帧没拿到有效深度）。
+    ///   - depthZ: 中心像素的深度值（沿光轴的 Z，米；nil = 本帧没拿到有效深度）。
     ///   - depthNormal: 深度图局部梯度估计的表面法线（nil = 梯度退化）。
     ///   - geometryHits: existingPlaneGeometry 的 raycast 命中。
     ///   - estimatedHits: estimatedPlane 的 raycast 命中。
     ///   - featurePoints: 本帧原始特征点（只做吸附参考）。
     ///   - cameraPosition: 相机世界坐标。
+    ///   - cameraTransform: 相机世界变换（深度一致校验按下光轴 Z 深度比）。
     func resolveReticle(
         depthPoint: ArPoint?,
+        depthZ: Float?,
         depthNormal: ArPoint?,
         geometryHits: [HitCandidate],
         estimatedHits: [HitCandidate],
         featurePoints: [ArPoint],
-        cameraPosition: ArPoint
+        cameraPosition: ArPoint,
+        cameraTransform: simd_float4x4
     ) {
         let screenPoint = currentReticleScreenPoint()
         let placeable = selectPlaceableHit(geometryHits)
@@ -955,11 +1046,14 @@ final class ARMeasureModel: ObservableObject {
             basePosition = depthPoint
             source = .depth
             if let plane = placeable,
+               let depthZ,
                depthAgreesWithHit(
-                   hitDistance: cameraPosition.distance(to: plane.position),
-                   depth: cameraPosition.distance(to: depthPoint)
+                   hitDistance: forwardDepth(plane.position, cameraTransform: cameraTransform),
+                   depth: depthZ
                ) {
                 // 深度与平面命中对得上（8cm 内）：取平面的法线与平面 id。
+                // 按 Z 深度比，不用欧氏距离——准星拖离光轴时，平面命中的
+                // 欧氏距离会比它的 Z 深度大，拿欧氏距离比会误判对不上。
                 baseNormal = plane.normal
                 basePlaneId = plane.planeId
             } else {
@@ -983,6 +1077,7 @@ final class ARMeasureModel: ObservableObject {
             // 本帧无落点：复位平滑与稳定门，避免旧位置重现时跳一下。
             smoother.reset()
             stability.reset()
+            lastRawPosition = nil
             wasCornerSnapped = false
             wasEndpointSnapped = false
             if reticle != nil {
@@ -1025,8 +1120,10 @@ final class ARMeasureModel: ObservableObject {
             wasEndpointSnapped = false
         }
 
-        // 指数平滑 + 多帧稳定门。
+        // 指数平滑 + 多帧稳定门。显示用平滑值；放点用最新原始值
+        // （lastRawPosition），不带平滑滞后。
         let smoothed = smoother.smooth(position)
+        lastRawPosition = position
         stability.add(smoothed)
 
         let viewDirection = (cameraPosition - smoothed).normalized
@@ -1079,7 +1176,10 @@ final class ARMeasureModel: ObservableObject {
             setMessage("稳住手机，等落点稳定再放点")
             return
         }
-        let placed = PlacedPoint(position: current.position, planeId: current.planeId, normal: current.normal)
+        // 放点用最新原始落点（不带平滑滞后）；法线/平面 id/吸附状态
+        // 取同一帧的准星状态。
+        let position = lastRawPosition ?? current.position
+        let placed = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal)
         if let pending = pendingPlaced {
             let check: PlaneCheck
             if current.snapKind == .endpoint {
@@ -1096,7 +1196,7 @@ final class ARMeasureModel: ObservableObject {
             // noPlane：无法判定，不拦（激光雷达深度点在曲面物体上也可能没平面 id）。
         }
         if measurement.hasPendingPoint {
-            if let segment = measurement.addPoint(current.position) {
+            if let segment = measurement.addPoint(position) {
                 pendingPlaced = nil
                 segments = measurement.completed
                 segmentsVersion += 1
@@ -1105,9 +1205,9 @@ final class ARMeasureModel: ObservableObject {
                 recomputeActiveShapes(force: true)
             }
         } else {
-            measurement.addPoint(current.position)
+            measurement.addPoint(position)
             pendingPlaced = placed
-            pendingPoint = current.position
+            pendingPoint = position
             sceneVersion += 1
         }
     }

@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// 屏幕尺 v1：横向直尺 + 型号自动识别 + 银行卡校准兜底。简单版，不做美化。
-/// 进页面时自动转横屏，竖尺贴着屏幕左边缘（0 刻度在上，刻度线从左边缘
-/// 向右伸，量东西时把手机左边贴着物体读数）；退出时回到竖屏。
+/// 进页面时自动转横屏，竖尺贴着屏幕左边缘（0 刻度在上，刻度线朝左、
+/// 刻度尖贴着左边缘，量东西时把手机左边贴着物体读数）；退出时回到竖屏。
 struct RulerView: View {
     @StateObject private var model = RulerModel()
     @State private var unit: RulerUnit = .cm
@@ -15,7 +15,7 @@ struct RulerView: View {
     var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                // 横屏：竖尺贴着屏幕左边缘，0 刻度在上，刻度线从左边缘向右伸。
+                // 横屏：竖尺贴着屏幕左边缘，0 刻度在上，刻度线朝左、尖贴着左边缘。
                 RulerCanvas(pxPerMm: pxPerMm, unit: unit, height: geometry.size.height)
                     .frame(width: 110)
                     .background(Color.white)
@@ -108,20 +108,26 @@ struct RulerView: View {
     }
 }
 
-/// 竖尺：基线贴左边缘，0 在上往下增大；刻度线从左边缘向右伸；
-/// 数字横着写在刻度右边，上下居中在刻度线上。
-/// 与 Flutter 版 RulerPainter._paintVertical 同款画法。
+/// 竖尺：基线在刻度条右侧（x=38），0 在上往下增大；刻度线从基线
+/// 向左伸，刻度尖贴着屏幕左边缘（量东西时把手机左边贴着物体读数）；
+/// 数字横着写在基线右边，上下居中在刻度线上。
+/// 构建 11 修：旧版基线贴左边缘、刻度线从左边缘向右伸，刻度朝右；
+/// 加上方向锁在 iOS 16+ 上转不过去，页面实际还停在竖屏，用户横着拿
+/// 手机时整条尺横过来、刻度朝下。现基线放右侧、刻度一律朝左。
 private struct RulerCanvas: View {
     let pxPerMm: Double
     let unit: RulerUnit
     let height: CGFloat
 
+    /// 基线 x（刻度条右侧）；最长刻度 34pt，尖伸到 x=4，贴着左边缘。
+    private let baselineX: CGFloat = 38
+
     var body: some View {
         Canvas { context, size in
-            // 基线贴左边缘
+            // 基线在刻度条右侧
             var basePath = Path()
-            basePath.move(to: CGPoint(x: 1, y: 0))
-            basePath.addLine(to: CGPoint(x: 1, y: size.height))
+            basePath.move(to: CGPoint(x: baselineX, y: 0))
+            basePath.addLine(to: CGPoint(x: baselineX, y: size.height))
             context.stroke(basePath, with: .color(.black), lineWidth: 2)
 
             if unit == .cm {
@@ -132,15 +138,15 @@ private struct RulerCanvas: View {
                     let is5 = mm % 5 == 0
                     let len: CGFloat = isCm ? 34 : (is5 ? 24 : 14)
                     var tick = Path()
-                    tick.move(to: CGPoint(x: 0, y: y))
-                    tick.addLine(to: CGPoint(x: len, y: y))
+                    tick.move(to: CGPoint(x: baselineX, y: y))
+                    tick.addLine(to: CGPoint(x: baselineX - len, y: y))
                     context.stroke(tick, with: .color(.black), lineWidth: 1)
                     if isCm {
                         context.draw(
                             Text("\(mm / 10)")
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundColor(.black),
-                            at: CGPoint(x: 42, y: y),
+                            at: CGPoint(x: baselineX + 8, y: y),
                             anchor: .leading
                         )
                     }
@@ -156,15 +162,15 @@ private struct RulerCanvas: View {
                     let isQuarter = s % 4 == 0
                     let len: CGFloat = isInch ? 34 : (isHalf ? 26 : (isQuarter ? 20 : 14))
                     var tick = Path()
-                    tick.move(to: CGPoint(x: 0, y: y))
-                    tick.addLine(to: CGPoint(x: len, y: y))
+                    tick.move(to: CGPoint(x: baselineX, y: y))
+                    tick.addLine(to: CGPoint(x: baselineX - len, y: y))
                     context.stroke(tick, with: .color(.black), lineWidth: 1)
                     if isInch {
                         context.draw(
                             Text("\(s / 16)")
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundColor(.black),
-                            at: CGPoint(x: 42, y: y),
+                            at: CGPoint(x: baselineX + 8, y: y),
                             anchor: .leading
                         )
                     }
