@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// 屏幕尺 v1：横向直尺 + 型号自动识别 + 银行卡校准兜底。简单版，不做美化。
-/// 进页面时自动转横屏，竖尺贴着屏幕左边缘（0 刻度在上，刻度线朝左、
-/// 刻度尖贴着左边缘，量东西时把手机左边贴着物体读数）；退出时回到竖屏。
+/// 直尺沿竖屏左侧长边显示。
 struct RulerView: View {
     @StateObject private var model = RulerModel()
     @State private var unit: RulerUnit = .cm
@@ -15,7 +13,6 @@ struct RulerView: View {
     var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                // 横屏：竖尺贴着屏幕左边缘，0 刻度在上，刻度线朝左、尖贴着左边缘。
                 RulerCanvas(pxPerMm: pxPerMm, unit: unit, height: geometry.size.height)
                     .frame(width: 110)
                     .background(Color.white)
@@ -97,30 +94,19 @@ struct RulerView: View {
         }
         .navigationTitle("手机尺")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            // 只放开横屏两个方向：进页面就自动转横屏；AR 页和首页不受影响，
-            // 它们只在竖屏方向下打开（退出本页时 onDisappear 会恢复竖屏）。
-            OrientationLock.lock([.landscapeLeft, .landscapeRight])
-        }
-        .onDisappear {
-            OrientationLock.lock(.portrait)
-        }
+        .ignoresSafeArea(.container, edges: .leading)
+        .environment(\.layoutDirection, .leftToRight)
     }
 }
 
-/// 竖尺：基线在刻度条右侧（x=38），0 在上往下增大；刻度线从基线
-/// 向左伸，刻度尖贴着屏幕左边缘（量东西时把手机左边贴着物体读数）；
-/// 数字横着写在基线右边，上下居中在刻度线上。
-/// 构建 11 修：旧版基线贴左边缘、刻度线从左边缘向右伸，刻度朝右；
-/// 加上方向锁在 iOS 16+ 上转不过去，页面实际还停在竖屏，用户横着拿
-/// 手机时整条尺横过来、刻度朝下。现基线放右侧、刻度一律朝左。
+/// 刻度朝向左边缘，厘米和英寸的整刻度都延伸到边缘。
 private struct RulerCanvas: View {
     let pxPerMm: Double
     let unit: RulerUnit
     let height: CGFloat
 
-    /// 基线 x（刻度条右侧）；最长刻度 34pt，尖伸到 x=4，贴着左边缘。
-    private let baselineX: CGFloat = 38
+    /// 基线距屏幕左边缘 34pt。
+    private let baselineX: CGFloat = 34
 
     var body: some View {
         Canvas { context, size in
@@ -130,10 +116,12 @@ private struct RulerCanvas: View {
             basePath.addLine(to: CGPoint(x: baselineX, y: size.height))
             context.stroke(basePath, with: .color(.black), lineWidth: 2)
 
+            let zeroY: CGFloat = 10
+            let span = max(0, size.height - 2 * zeroY)
             if unit == .cm {
-                let totalMm = Int(size.height / pxPerMm)
+                let totalMm = Int(span / pxPerMm)
                 for mm in 0...totalMm {
-                    let y = CGFloat(mm) * pxPerMm
+                    let y = zeroY + CGFloat(mm) * pxPerMm
                     let isCm = mm % 10 == 0
                     let is5 = mm % 5 == 0
                     let len: CGFloat = isCm ? 34 : (is5 ? 24 : 14)
@@ -154,9 +142,9 @@ private struct RulerCanvas: View {
             } else {
                 let pxPerInch = pxPerMm * 25.4
                 let pxPerSixteenth = pxPerInch / 16
-                let total = Int(size.height / pxPerSixteenth)
+                let total = Int(span / pxPerSixteenth)
                 for s in 0...total {
-                    let y = CGFloat(s) * pxPerSixteenth
+                    let y = zeroY + CGFloat(s) * pxPerSixteenth
                     let isInch = s % 16 == 0
                     let isHalf = s % 8 == 0
                     let isQuarter = s % 4 == 0

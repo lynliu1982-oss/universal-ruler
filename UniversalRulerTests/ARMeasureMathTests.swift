@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreVideo
 import Foundation
 import simd
@@ -129,6 +130,45 @@ final class ARMeasureMathTests: XCTestCase {
                                "scaled K mismatch at column \(c) row \(r)")
             }
         }
+    }
+
+    func testOffsetReticleAccountsForCameraRotationAndCrop() throws {
+        // x_view = 1.2 - 1.4 * y_image; y_view = x_image.
+        let transform = CGAffineTransform(a: 0, b: 1, c: -1.4, d: 0, tx: 1.2, ty: 0)
+        let pixel = try XCTUnwrap(reticleDepthPixel(
+            screenPoint: CGPoint(x: 130, y: 600),
+            viewportSize: CGSize(width: 400, height: 800),
+            displayTransform: transform,
+            depthSize: CGSize(width: 256, height: 192)
+        ))
+        XCTAssertEqual(pixel.x, 192, accuracy: 0.001)
+        XCTAssertEqual(pixel.y, 120, accuracy: 0.001)
+    }
+
+    func testFinishingSegmentClearsStartAndUsesThreeDimensionalDistance() throws {
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+
+        func place(_ point: ArPoint, normal: ArPoint) {
+            for _ in 0..<4 {
+                model.resolveReticle(
+                    depthPoint: point, depthZ: -point.z, depthNormal: normal,
+                    geometryHits: [], estimatedHits: [],
+                    cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                    project: { _ in nil }
+                )
+            }
+            model.placePoint()
+        }
+
+        place(ArPoint(0, 0, -1), normal: ArPoint(0, 1, 0))
+        XCTAssertNotNil(model.pendingPoint)
+        place(ArPoint(0.3, 0, -1.4), normal: ArPoint(0, 0, 1))
+        XCTAssertNil(model.pendingPoint)
+        XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.5, accuracy: 0.0001)
+        place(ArPoint(0.7, 0, -1.4), normal: ArPoint(0, 0, 1))
+        XCTAssertNotNil(model.pendingPoint)
+        XCTAssertEqual(model.segments.count, 1)
     }
 
     // MARK: - 反投影

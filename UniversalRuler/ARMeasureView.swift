@@ -12,7 +12,7 @@ import simd
 // 未经验证；2D 椭圆只依赖 |法线 · 视线方向| 一个可验证的标量，
 // 是最稳的一种）。长轴固定水平，短长轴比 = discRatio：
 // 正对表面是正圆，斜了是椭圆，近 90° 压成细线。
-// 圆盘颜色：棱角吸附黄、端点靠拢绿、无吸附白。
+// 圆盘颜色：端点靠拢时绿色，其余为白色。
 // 绝不用手机陀螺仪：圆盘只反映被测表面的状态，不是手机水平仪。
 
 struct ARMeasureView: View {
@@ -20,31 +20,34 @@ struct ARMeasureView: View {
 
     var body: some View {
         ZStack {
-            ARViewContainer(model: model)
-                .ignoresSafeArea()
+            ZStack {
+                ARViewContainer(model: model)
 
-            // 圆盘准星（2D 椭圆覆盖层），画在准星屏幕位置上。
-            if let reticle = model.reticle {
-                Ellipse()
-                    .stroke(discColor(for: reticle.snapKind), lineWidth: 3)
-                    .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
-                    .position(reticle.screenPoint)
-                Circle()
-                    .fill(discColor(for: reticle.snapKind))
-                    .frame(width: 6, height: 6)
-                    .position(reticle.screenPoint)
-            }
+                // 圆盘准星（2D 椭圆覆盖层），画在准星屏幕位置上。
+                if let reticle = model.reticle {
+                    Ellipse()
+                        .stroke(discColor(for: reticle.snapKind), lineWidth: 3)
+                        .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
+                        .position(reticle.screenPoint)
+                    Circle()
+                        .fill(discColor(for: reticle.snapKind))
+                        .frame(width: 6, height: 6)
+                        .position(reticle.screenPoint)
+                }
 
-            // 距离 / 面积标签（3D 点投影到屏幕的 SwiftUI 覆盖层）。
-            ForEach(model.labelOverlays) { overlay in
-                Text(overlay.text)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(overlay.amber ? Color(red: 0.95, green: 0.65, blue: 0.1) : .white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .position(overlay.point)
+                // 距离 / 面积标签（3D 点投影到屏幕的 SwiftUI 覆盖层）。
+                ForEach(model.labelOverlays) { overlay in
+                    Text(overlay.text)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(overlay.amber ? Color(red: 0.95, green: 0.65, blue: 0.1) : .white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .position(overlay.point)
+                }
             }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
 
             VStack {
                 // 顶部：提示 / 落点来源。
@@ -123,7 +126,7 @@ struct ARMeasureView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    // 底部圆钮：点按放点（橡皮擦模式下删线）；按住拖动可平移准星，松手回中央。
+                    // 底部圆钮：点按放点（橡皮擦模式下删线）；按住拖动可平移准星，稳住后松手放点。
                     Circle()
                         .stroke(.white, lineWidth: 3)
                         .background(
@@ -141,8 +144,7 @@ struct ARMeasureView: View {
                                     model.dragOffset = clampedDrag(value.translation)
                                 }
                                 .onEnded { value in
-                                    let wasTap = hypot(value.translation.width, value.translation.height) < 12
-                                    model.handleReticleDragEnded(wasTap: wasTap)
+                                    model.handleReticleDragEnded(at: clampedDrag(value.translation))
                                 }
                         )
                 }
@@ -212,12 +214,18 @@ private struct ARViewContainer: UIViewRepresentable {
         model.setDepthSupported(depthSupported)
 
         context.coordinator.arView = arView
+        arView.session.delegateQueue = .main
         arView.session.delegate = context.coordinator
         arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
         return arView
     }
 
     func updateUIView(_ uiView: ARView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: ARView, coordinator: ARCoordinator) {
+        uiView.session.delegate = nil
+        uiView.session.pause()
+    }
 }
 
 // MARK: - AR 会话协调器：每帧管线 + RealityKit 实体同步
@@ -244,42 +252,48 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         guard viewSize != .zero else { return }
 
         let camera = frame.camera
+        guard case .normal = camera.trackingState else {
+            model.clearReticle()
+            updateLabelOverlays(arView: arView)
+            return
+        }
         let cameraTransform = camera.transform
         let cameraPosition = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let screenPoint = model.currentReticleScreenPoint()
 
-        // --- 激光雷达深度：中心像素（拖动 ≤60pt 时才与本射线对应）---
+        // Use the same viewport point for the LiDAR sample and the raycast.
+        let orientation = arView.window?.windowScene?.interfaceOrientation ?? .portrait
+        let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewSize)
         var depthPoint: ArPoint?
         var depthZ: Float?
         var depthNormal: ArPoint?
-        var depthIntrinsics = camera.intrinsics
         if let depthData = frame.sceneDepth {
-            // 内参按深度图尺寸 / 图像分辨率的比例缩放（见 Model 的
-            // scaledDepthIntrinsics；缩放本身数学已验证无系统误差，
-            // 但反投影须翻 Y、Z 轴，见 unprojectDepthPoint）。
+            let depthMap = depthData.depthMap
             let depthSize = CGSize(
-                width: CVPixelBufferGetWidth(depthData.depthMap),
-                height: CVPixelBufferGetHeight(depthData.depthMap)
+                width: CVPixelBufferGetWidth(depthMap),
+                height: CVPixelBufferGetHeight(depthMap)
             )
-            depthIntrinsics = scaledDepthIntrinsics(
-                cameraIntrinsics: camera.intrinsics,
-                imageSize: camera.imageResolution,
-                depthSize: depthSize
-            )
-            if model.dragMagnitude <= kDepthCheckMaxDragPixels {
-                let width = CVPixelBufferGetWidth(depthData.depthMap)
-                let height = CVPixelBufferGetHeight(depthData.depthMap)
-                if let depth = depthValueAtCenter(depthData.depthMap) {
+            if let pixel = reticleDepthPixel(
+                screenPoint: screenPoint, viewportSize: viewSize,
+                displayTransform: displayTransform, depthSize: depthSize
+            ) {
+                let x = Int(pixel.x.rounded())
+                let y = Int(pixel.y.rounded())
+                if let depth = depthSample(x: x, y: y, depthData: depthData) {
+                    let intrinsics = scaledDepthIntrinsics(
+                        cameraIntrinsics: camera.intrinsics,
+                        imageSize: camera.imageResolution,
+                        depthSize: depthSize
+                    )
                     depthZ = depth
                     depthPoint = unprojectDepthPoint(
-                        pixelX: width / 2, pixelY: height / 2, depth: depth,
-                        intrinsics: depthIntrinsics, cameraTransform: cameraTransform
+                        pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: depth,
+                        intrinsics: intrinsics, cameraTransform: cameraTransform
                     )
                     depthNormal = depthSurfaceNormal(
-                        depthMap: depthData.depthMap,
-                        intrinsics: depthIntrinsics,
-                        cameraTransform: cameraTransform,
-                        cameraPosition: cameraPosition
+                        depthMap: depthMap, intrinsics: intrinsics,
+                        cameraTransform: cameraTransform, cameraPosition: cameraPosition,
+                        sampleX: x, sampleY: y
                     )
                 }
             }
@@ -290,18 +304,17 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             .map(hitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPosition))
         let estimatedHits = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .any)
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
-        let featurePoints = frame.rawFeaturePoints?.points ?? []
 
-        // --- 解析准星（深度优先 → 平面 → 估算平面后备；见 Model 说明）---
+        // Resolve the measured point and project it in the shared camera viewport.
         model.resolveReticle(
             depthPoint: depthPoint,
             depthZ: depthZ,
             depthNormal: depthNormal,
             geometryHits: geometryHits,
             estimatedHits: estimatedHits,
-            featurePoints: featurePoints,
             cameraPosition: cameraPosition,
-            cameraTransform: cameraTransform
+            cameraTransform: cameraTransform,
+            project: { arView.project($0) }
         )
 
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---
@@ -326,10 +339,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        model.clearReticle()
         model.setMessage("AR 会话出错，请返回重进")
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        model.clearReticle()
         model.setMessage("AR 会话被打断")
     }
 

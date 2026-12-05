@@ -1,4 +1,5 @@
 import ARKit
+import Combine
 import CoreGraphics
 import CoreVideo
 import Foundation
@@ -12,19 +13,6 @@ import simd
 // RealityKit 实体同步、SwiftUI 覆盖层与手势。
 //
 // 内部距离统一用米；角度用度。
-// 数值全部从 Flutter 旧版原样移植（构建 8 / 构建 9 未完成版）：
-//   吸附（棱角/特征点）进 8cm / 出 10cm，贴面约束：特征点到落点
-//   所在表面的垂直距离 ≤2cm 才认，吸附点取它在表面上的投影；
-//   端点靠拢进 5cm / 出 7cm；
-//   落点平滑 α=0.6、跳变 1cm 直接跟；放点稳定 4 帧、 spread 1cm，
-//   放点用最新原始落点（不带平滑滞后）；
-//   深度一致容差 8cm（按下光轴 Z 深度比，不用欧氏距离）；
-//   深度法线用对角线 ±6px（±2px 三点法噪声下误差中位数 53°）；
-//   同平面法线夹角 ≤10°、距离 ≤2cm；
-//   图形：最短边 5cm、直角 ±10°、平行 ±10°、邻边夹角 30°~150°、
-//   对边长度差 ≤2cm 或 10%、四点共面 ≤3cm、同一点判定 1mm；
-//   橡皮擦选中半径 10cm；平面范围校验容差 5cm；准星拖动上限 160pt，
-//   深度交叉验证只在拖动 ≤60pt 时做；圆盘抬离平面 2mm。
 
 // MARK: 点与向量（SIMD3<Float> 即 ArPoint）
 
@@ -274,20 +262,59 @@ func bestEstimatedHit(_ hits: [HitCandidate]) -> HitCandidate? {
 
 // MARK: 激光雷达深度（sceneDepth）
 //
-// 深度图来自 ARFrame.sceneDepth（ARDepthData.depthMap，Float32，单位米）。
-// 中心像素不受深度图朝向旋转影响，用它做交叉验证与反投影最稳。
-// 深度值是沿光轴的 Z 距离；中心射线基本就是光轴，Z 距离与沿射线的
-// 欧氏距离可直接比（容差 8cm 内算对得上）。
-// 反投影用深度图自己的内参：ARDepthData.cameraCalibrationData.intrinsics
-// （已按深度图分辨率缩放）；拿不到时把相机内参按
-// 深度图尺寸 / 图像分辨率的比例缩放后用。
-// 反投影后须翻转 Y、Z 轴再乘相机变换（见 unprojectDepthPoint）：内参给出
-// 的是 OpenCV 相机坐标，ARKit 相机变换是 OpenGL 约定；缺这一步深度点
-// 会镜像到手机背后，是构建 11 审计出的偏差主因。
-// 深度法线用中心像素 ±6px 对角线反投影后叉积求得，是真数据，
-// 不是猜的；退化时（邻点无效/共线）返回 nil，调用方再回退。
+/// View coordinates account for the rotation and crop of the camera preview.
+func reticleDepthPixel(
+    screenPoint: CGPoint,
+    viewportSize: CGSize,
+    displayTransform: CGAffineTransform,
+    depthSize: CGSize
+) -> CGPoint? {
+    guard viewportSize.width > 0, viewportSize.height > 0,
+          depthSize.width > 0, depthSize.height > 0 else { return nil }
+    let imagePoint = CGPoint(
+        x: screenPoint.x / viewportSize.width,
+        y: screenPoint.y / viewportSize.height
+    ).applying(displayTransform.inverted())
+    let x = imagePoint.x * depthSize.width
+    let y = imagePoint.y * depthSize.height
+    guard x >= 0, x.rounded() < depthSize.width,
+          y >= 0, y.rounded() < depthSize.height else { return nil }
+    return CGPoint(x: x, y: y)
+}
 
-/// 深度交叉验证容差：激光雷达深度与命中距离差 8 厘米内算对得上。
+/// Median of neighboring samples on the center pixel's surface.
+func depthSample(x: Int, y: Int, depthData: ARDepthData) -> Float? {
+    let depth = depthData.depthMap
+    guard let center = depthValue(atPixelX: x, y: y, depthMap: depth),
+          let confidence = depthData.confidenceMap,
+          CVPixelBufferLockBaseAddress(confidence, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(confidence, .readOnly) }
+
+    guard let confidenceBase = CVPixelBufferGetBaseAddress(confidence) else { return nil }
+    let width = CVPixelBufferGetWidth(confidence)
+    let height = CVPixelBufferGetHeight(confidence)
+    let stride = CVPixelBufferGetBytesPerRow(confidence)
+    let minimum = UInt8(ARConfidenceLevel.medium.rawValue)
+
+    func isReliable(_ x: Int, _ y: Int) -> Bool {
+        guard x >= 0, x < width, y >= 0, y < height else { return false }
+        return confidenceBase.load(fromByteOffset: y * stride + x, as: UInt8.self) >= minimum
+    }
+
+    guard isReliable(x, y) else { return nil }
+    var samples = [center]
+    for row in (y - 1)...(y + 1) {
+        for column in (x - 1)...(x + 1) where row != y || column != x {
+            if isReliable(column, row),
+               let sample = depthValue(atPixelX: column, y: row, depthMap: depth),
+               abs(sample - center) <= 0.025 {
+                samples.append(sample)
+            }
+        }
+    }
+    return samples.sorted()[samples.count / 2]
+}
+
 let kDepthAgreementToleranceMeters: Float = 0.08
 
 /// 深度图某像素的深度（米）：拿不到 / 无效（≤0 / 非有限）返回 nil。
@@ -307,13 +334,6 @@ func depthValue(atPixelX x: Int, y: Int, depthMap: CVPixelBuffer) -> Float? {
     let value = base.load(fromByteOffset: offset, as: Float.self)
     guard value.isFinite, value > 0 else { return nil }
     return value
-}
-
-/// 深度图中心像素的深度（米）。
-func depthValueAtCenter(_ depthMap: CVPixelBuffer) -> Float? {
-    let width = CVPixelBufferGetWidth(depthMap)
-    let height = CVPixelBufferGetHeight(depthMap)
-    return depthValue(atPixelX: width / 2, y: height / 2, depthMap: depthMap)
 }
 
 /// 把相机内参缩放到深度图分辨率：K_depth = diag(sx, sy, 1) * K，
@@ -374,7 +394,20 @@ func unprojectDepthPoint(
     intrinsics: simd_float3x3,
     cameraTransform: simd_float4x4
 ) -> ArPoint {
-    let pixel = SIMD3<Float>(Float(pixelX), Float(pixelY), 1)
+    unprojectDepthPoint(
+        pixelX: Float(pixelX), pixelY: Float(pixelY), depth: depth,
+        intrinsics: intrinsics, cameraTransform: cameraTransform
+    )
+}
+
+func unprojectDepthPoint(
+    pixelX: Float,
+    pixelY: Float,
+    depth: Float,
+    intrinsics: simd_float3x3,
+    cameraTransform: simd_float4x4
+) -> ArPoint {
+    let pixel = SIMD3<Float>(pixelX, pixelY, 1)
     let cameraPointCV = intrinsics.inverse * pixel * depth
     // OpenCV（x 右、y 下、z 朝前）→ ARKit OpenGL（x 右、y 上、z 朝后）。
     let cameraPoint = SIMD3<Float>(cameraPointCV.x, -cameraPointCV.y, -cameraPointCV.z)
@@ -391,12 +424,14 @@ func depthSurfaceNormal(
     depthMap: CVPixelBuffer,
     intrinsics: simd_float3x3,
     cameraTransform: simd_float4x4,
-    cameraPosition: ArPoint
+    cameraPosition: ArPoint,
+    sampleX: Int? = nil,
+    sampleY: Int? = nil
 ) -> ArPoint? {
     let width = CVPixelBufferGetWidth(depthMap)
     let height = CVPixelBufferGetHeight(depthMap)
-    let cx = width / 2
-    let cy = height / 2
+    let cx = sampleX ?? width / 2
+    let cy = sampleY ?? height / 2
     let step = 6
     guard
         let d1 = depthValue(atPixelX: cx - step, y: cy - step, depthMap: depthMap),
@@ -522,8 +557,7 @@ func findEndpointSnapTarget(
 
 /// 准星落点平滑：指数滑动平均系数；原始落点一次跳动超过
 /// kReticleSmoothingJumpMeters 算用户真的挪了手机，直接跟过去，不拖尾巴。
-/// 构建 11：α 0.4→0.6、跳变 2cm→1cm——旧值在慢速移动时放点位置
-/// 滞后约 1cm；显示仍平滑，放点改用最新原始落点（见 lastRawPosition）。
+/// 确认放点使用屏幕上当前显示的平滑落点。
 let kReticleSmoothingAlpha: Float = 0.6
 let kReticleSmoothingJumpMeters: Float = 0.01
 
@@ -653,10 +687,6 @@ func discScreenRatio(normal: ArPoint, viewDirection: ArPoint) -> Double {
 
 /// 准星拖动上限：手指最多把准星从屏幕中央挪开 160 逻辑像素。
 let kReticleMaxDragPixels: Double = 160.0
-
-/// 深度验证只在准星离屏幕中央不太远时做：拖得太远，中心深度像素
-/// 对不上这条射线。单位：逻辑像素。
-let kDepthCheckMaxDragPixels: Double = 60.0
 
 /// 准星在屏幕上的位置：中央 + 手指拖动的偏移（圆形限幅，松手后回到中央）。
 /// 返回的点钳在视图内。
@@ -886,25 +916,6 @@ func recognizeShapes(_ segments: [ArSegment]) -> [ArShape] {
 
 // MARK: - ARMeasureModel：会话状态机（ObservableObject）
 //
-// 落点解析优先级（每帧，见 resolveReticle）：
-//   1. 激光雷达深度点（sceneDepth 中心像素反投影，真表面点）。
-//      有平面命中且距离对得上（8cm 内）时，取该平面的法线与平面 id；
-//      对不上时仍以深度点为准（真表面优先于检出的平面），
-//      法线用深度图局部梯度，梯度退化时退回“正对相机”假设。
-//   2. 没深度点时：已检测平面实际几何内的命中（existingPlaneGeometry，
-//      再过一道实测矩形范围校验；超出范围不认）。
-//   3. 没激光雷达的设备（depthSupported == false）：估算平面做后备。
-//      有激光雷达但本帧没拿到深度时，估算平面不认——宁可本帧无落点，
-//      也不要把无限延伸的估算平面当真表面。
-//   特征点永远不当落点，只做棱角吸附参考。
-//   落点再过指数平滑（α=0.6）与多帧稳定门（4 帧 / 1cm）；
-//   放点用最新原始落点，不带平滑滞后。
-//
-// 深度接没接上，由 coordinator 每帧如实填：depthSupported 是
-// ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) 的
-// 静态查询结果；本帧有没有深度点，看 frame.sceneDepth 的中心像素
-// 是否有效。拿不到深度时走回退，不硬编数据。
-
 /// 准星落点的数据来源（顶部小字如实显示，供核验）。
 enum ReticleSource: Equatable {
     /// 激光雷达深度点（平面法线对得上 / 仅深度法线两种子情况不区分显示）。
@@ -981,13 +992,8 @@ final class ARMeasureModel: ObservableObject {
     private let measurement = ArMeasurement()
     private let smoother = ReticleSmoother()
     private let stability = PlacementStability()
-    private var pendingPlaced: PlacedPoint?
-    /// 最新一帧吸附后的原始落点（没过平滑）：放点用它，不用平滑后的
-    /// 准星位置——慢速移动时平滑值滞后约 1cm，原始值是最新的实测点。
-    /// 稳定门过了（用户拿稳了）才放点，此时原始值与平滑值只差激光
-    /// 雷达噪声（约 ±0.5cm），用原始值不引入额外误差。
-    private var lastRawPosition: ArPoint?
-    private var wasCornerSnapped = false
+    private var lastResolvedTime: TimeInterval = 0
+    private var lastTarget: CGPoint?
     private var wasEndpointSnapped = false
     private var lastNearSegmentId: Int?
     private var lastShapeSegmentVersion = -1
@@ -1009,142 +1015,94 @@ final class ARMeasureModel: ObservableObject {
         reticleScreenPoint(viewSize: viewSize, dragOffset: dragOffset)
     }
 
-    /// 拖动幅度（逻辑像素），供深度交叉验证门限（≤60pt 才用中心深度像素）用。
-    var dragMagnitude: Double { hypot(dragOffset.width, dragOffset.height) }
-
-    /// 解析本帧准星落点。返回 nil 表示本帧射线什么都没打到（无落点）。
-    ///
-    /// - Parameters:
-    ///   - depthPoint: 激光雷达深度中心像素反投影的世界坐标点（nil = 本帧没拿到有效深度）。
-    ///   - depthZ: 中心像素的深度值（沿光轴的 Z，米；nil = 本帧没拿到有效深度）。
-    ///   - depthNormal: 深度图局部梯度估计的表面法线（nil = 梯度退化）。
-    ///   - geometryHits: existingPlaneGeometry 的 raycast 命中。
-    ///   - estimatedHits: estimatedPlane 的 raycast 命中。
-    ///   - featurePoints: 本帧原始特征点（只做吸附参考）。
-    ///   - cameraPosition: 相机世界坐标。
-    ///   - cameraTransform: 相机世界变换（深度一致校验按下光轴 Z 深度比）。
     func resolveReticle(
         depthPoint: ArPoint?,
         depthZ: Float?,
         depthNormal: ArPoint?,
         geometryHits: [HitCandidate],
         estimatedHits: [HitCandidate],
-        featurePoints: [ArPoint],
         cameraPosition: ArPoint,
-        cameraTransform: simd_float4x4
+        cameraTransform: simd_float4x4,
+        project: (ArPoint) -> CGPoint?
     ) {
-        let screenPoint = currentReticleScreenPoint()
-        let placeable = selectPlaceableHit(geometryHits)
+        let target = currentReticleScreenPoint()
+        let plane = selectPlaceableHit(geometryHits)
+        let position: ArPoint
+        let surfaceNormal: ArPoint?
+        let planeID: UUID?
+        let source: ReticleSource
 
-        var basePosition: ArPoint?
-        var baseNormal: ArPoint?
-        var basePlaneId: UUID?
-        var source: ReticleSource
-
-        if let depthPoint {
-            // 路径 1：激光雷达深度点优先（真表面）。
-            basePosition = depthPoint
-            source = .depth
-            if let plane = placeable,
-               let depthZ,
-               depthAgreesWithHit(
-                   hitDistance: forwardDepth(plane.position, cameraTransform: cameraTransform),
-                   depth: depthZ
-               ) {
-                // 深度与平面命中对得上（8cm 内）：取平面的法线与平面 id。
-                // 按 Z 深度比，不用欧氏距离——准星拖离光轴时，平面命中的
-                // 欧氏距离会比它的 Z 深度大，拿欧氏距离比会误判对不上。
-                baseNormal = plane.normal
-                basePlaneId = plane.planeId
-            } else {
-                // 对不上或根本没平面命中：仍以深度点为准，法线用深度梯度。
-                baseNormal = depthNormal
-                basePlaneId = nil
-            }
-        } else if let plane = placeable {
-            // 路径 2：没深度点，回退到已检测平面实际几何内的命中。
-            basePosition = plane.position
-            baseNormal = plane.normal
-            basePlaneId = plane.planeId
+        if let plane, depthPoint == nil || depthAgreesWithHit(
+            hitDistance: forwardDepth(plane.position, cameraTransform: cameraTransform),
+            depth: depthZ, tolerance: 0.02
+        ) {
+            position = plane.position
+            surfaceNormal = plane.normal
+            planeID = plane.planeId
             source = .plane
+        } else if let depthPoint {
+            position = depthPoint
+            surfaceNormal = depthNormal
+            planeID = nil
+            source = .depth
         } else if !depthSupported, let estimated = bestEstimatedHit(estimatedHits) {
-            // 路径 3：没激光雷达的设备，估算平面做后备。
-            basePosition = estimated.position
-            baseNormal = estimated.normal
-            basePlaneId = nil
+            position = estimated.position
+            surfaceNormal = estimated.normal
+            planeID = nil
             source = .estimatedPlane
         } else {
-            // 本帧无落点：复位平滑与稳定门，避免旧位置重现时跳一下。
-            smoother.reset()
-            stability.reset()
-            lastRawPosition = nil
-            wasCornerSnapped = false
-            wasEndpointSnapped = false
-            if reticle != nil {
-                reticle = nil
-                liveCurrentMeters = pendingPoint == nil ? measurement.lastSegmentMeters : nil
-            }
+            clearReticle()
             return
         }
 
-        guard let rawPosition = basePosition else {
-            reticle = nil
-            return
+        let normal = surfaceNormal ?? (cameraPosition - position).normalized
+        let eligibleEndpoints = measurement.completedEndpoints.filter { endpoint in
+            guard forwardDepth(endpoint, cameraTransform: cameraTransform) > 0,
+                  let projected = project(endpoint) else { return false }
+            return screenDistance(projected, target) <= 8 && endpoint.distance(to: position) <= 0.02
         }
-
-        // 法线兜底：深度梯度与平面法线都拿不到时，假设表面正对相机
-        // （圆盘显示正圆）。这只是显示兜底，不参与同平面判定以外的量测。
-        let viewDirGuess = (cameraPosition - rawPosition).normalized
-        let normal = (baseNormal ?? -viewDirGuess).normalized
-
-        // 吸附：先棱角（特征点，8/10cm 迟滞），再端点（5/7cm 迟滞，优先）。
-        let cornerSnap = snapToFeaturePoint(
-            base: rawPosition,
-            normal: normal,
-            planeId: basePlaneId,
-            featurePoints: featurePoints,
-            wasCornerSnapped: wasCornerSnapped
+        let endpoint = findEndpointSnapTarget(
+            point: position, existing: eligibleEndpoints, wasEndpointSnapped: wasEndpointSnapped
         )
-        var position = cornerSnap.position
-        var snapKind: SnapKind = cornerSnap.snapped ? .corner : .none
-        wasCornerSnapped = cornerSnap.snapped
-        if let endpoint = findEndpointSnapTarget(
-            point: position,
-            existing: measurement.completedEndpoints,
-            wasEndpointSnapped: wasEndpointSnapped
-        ) {
-            position = endpoint
-            snapKind = .endpoint
-            wasEndpointSnapped = true
-        } else {
-            wasEndpointSnapped = false
+        let point = endpoint ?? position
+        let snapKind: SnapKind = endpoint == nil ? .none : .endpoint
+        if let previous = reticle, let lastTarget,
+           previous.source != source || previous.planeId != planeID ||
+           previous.snapKind != snapKind || screenDistance(lastTarget, target) > 2 {
+            stability.reset()
+            smoother.reset()
         }
-
-        // 指数平滑 + 多帧稳定门。显示用平滑值；放点用最新原始值
-        // （lastRawPosition），不带平滑滞后。
-        let smoothed = smoother.smooth(position)
-        lastRawPosition = position
-        stability.add(smoothed)
-
-        let viewDirection = (cameraPosition - smoothed).normalized
-        let ratio = discScreenRatio(normal: normal, viewDirection: viewDirection)
+        stability.add(point)
+        let displayed = endpoint ?? smoother.smooth(point)
+        let projected = project(displayed) ?? target
+        lastTarget = target
+        lastResolvedTime = ProcessInfo.processInfo.systemUptime
+        wasEndpointSnapped = endpoint != nil
 
         reticle = ReticleState(
-            position: smoothed,
-            normal: normal,
-            planeId: basePlaneId,
-            snapKind: snapKind,
-            screenPoint: screenPoint,
-            discRatio: ratio,
+            position: displayed, normal: normal, planeId: planeID, snapKind: snapKind,
+            screenPoint: projected, discRatio: discScreenRatio(
+                normal: normal, viewDirection: (cameraPosition - displayed).normalized
+            ),
             source: source
         )
+        liveCurrentMeters = pendingPoint.map { Double($0.distance(to: displayed)) }
+            ?? measurement.lastSegmentMeters
+    }
 
-        // 本段实时长度：有待定点时显示待定点到准星的距离。
-        if let pending = pendingPoint {
-            liveCurrentMeters = Double(pending.distance(to: smoothed))
-        } else {
-            liveCurrentMeters = measurement.lastSegmentMeters
+    func clearReticle() {
+        smoother.reset()
+        stability.reset()
+        lastTarget = nil
+        wasEndpointSnapped = false
+        if reticle != nil {
+            reticle = nil
+            liveCurrentMeters = pendingPoint == nil ? measurement.lastSegmentMeters : nil
         }
+    }
+
+    private func screenDistance(_ first: CGPoint, _ second: CGPoint) -> CGFloat {
+        hypot(first.x - second.x, first.y - second.y)
     }
 
     // MARK: 放点 / 撤销 / 擦除 / 清除
@@ -1158,46 +1116,30 @@ final class ARMeasureModel: ObservableObject {
         }
     }
 
-    /// 拖动结束：轻点（位移 <12pt）算点按；否则只是松手回中央。
-    func handleReticleDragEnded(wasTap: Bool) {
-        dragOffset = .zero
-        if wasTap {
-            handleRoundButtonTap()
+    /// Confirm against the position shown just before the release.
+    func handleReticleDragEnded(at offset: CGSize) {
+        dragOffset = hypot(offset.width, offset.height) < 12 ? .zero : offset
+        defer { dragOffset = .zero }
+        guard let lastTarget, screenDistance(lastTarget, currentReticleScreenPoint()) <= 3 else {
+            setMessage("稳住准星再松手")
+            return
         }
+        handleRoundButtonTap()
     }
 
-    /// 放一个点。须先稳住（多帧稳定门）；同平面约束不过时不放点并提示。
     func placePoint() {
         guard let current = reticle else {
             setMessage("先对准平面或物体表面")
             return
         }
-        guard stability.isStable else {
+        guard stability.isStable, ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
             setMessage("稳住手机，等落点稳定再放点")
             return
         }
-        // 放点用最新原始落点（不带平滑滞后）；法线/平面 id/吸附状态
-        // 取同一帧的准星状态。
-        let position = lastRawPosition ?? current.position
-        let placed = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal)
-        if let pending = pendingPlaced {
-            let check: PlaneCheck
-            if current.snapKind == .endpoint {
-                // 靠上已有端点时，只看端点到待定点所在平面的距离（≤2cm）。
-                let dist = abs(simd_dot(current.position - pending.position, pending.normal?.normalized ?? SIMD3<Float>(0, 1, 0)))
-                check = dist <= kSamePlaneDistanceMeters ? .samePlane : .differentPlane
-            } else {
-                check = checkSamePlane(pending, placed)
-            }
-            if check == .differentPlane {
-                setMessage("两点不在同一平面，挪一下再试")
-                return
-            }
-            // noPlane：无法判定，不拦（激光雷达深度点在曲面物体上也可能没平面 id）。
-        }
+        let position = current.position
         if measurement.hasPendingPoint {
             if let segment = measurement.addPoint(position) {
-                pendingPlaced = nil
+                pendingPoint = nil
                 segments = measurement.completed
                 segmentsVersion += 1
                 sceneVersion += 1
@@ -1206,7 +1148,6 @@ final class ARMeasureModel: ObservableObject {
             }
         } else {
             measurement.addPoint(position)
-            pendingPlaced = placed
             pendingPoint = position
             sceneVersion += 1
         }
@@ -1216,7 +1157,6 @@ final class ARMeasureModel: ObservableObject {
     func undo() {
         guard measurement.hasPendingPoint else { return }
         measurement.undo()
-        pendingPlaced = nil
         pendingPoint = nil
         sceneVersion += 1
     }
@@ -1241,7 +1181,6 @@ final class ARMeasureModel: ObservableObject {
     /// 清除：全清，并退出擦除模式。
     func clearAll() {
         measurement.clear()
-        pendingPlaced = nil
         pendingPoint = nil
         segments = []
         activeShapes = []
