@@ -1,0 +1,222 @@
+name: Universal Ruler TestFlight build 13
+
+on:
+  push:
+    branches:
+      - codex/testflight-build-13
+    paths:
+      - .github/workflows/testflight-build-13.yml
+
+jobs:
+  build-ios:
+    # Xcode version selection: same verified approach as the shared workflow —
+    # macos-latest, which tracks the current stable Xcode. No xcode-select pin.
+    # The "Show Xcode version" step below prints the exact version used so
+    # every run is traceable; if a future Xcode breaks the build, pin with
+    # `sudo xcode-select -s /Applications/Xcode_<ver>.app` in that step.
+    runs-on: macos-latest
+    steps:
+      - name: Checkout app code
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+
+      - name: Install signing certificate
+        env:
+          P12_BASE64: ${{ secrets.SIGNING_CERT_P12 }}
+          P12_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain-db
+          security create-keychain -p "$P12_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$P12_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$P12_BASE64" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security import $RUNNER_TEMP/cert.p12 -P "$P12_PASSWORD" -A -t cert -f pkcs13 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+      - name: Install provisioning profile
+        env:
+          PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
+          ls -l "$HOME/Library/MobileDevice/Provisioning Profiles/"
+
+      - name: Write ExportOptions.plist
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>Z7Q6D9UZ85</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.lennywang1331.universalruler</key>
+              <string>Universal Ruler Distribution</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Install App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          # xcodebuild / Xcode convention: ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          # Plain <KEY_ID>.p8 copy in the same dir (same key, alternate name).
+          printf '%s' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/${ASC_KEY_ID}.p8
+          # xcrun altool looks the key up as ~/private_keys/AuthKey_<KEY_ID>.p8
+          # (this is the location the shared workflow uses); keep both copies.
+          mkdir -p ~/private_keys
+          printf '%s' "$ASC_PRIVATE_KEY" > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          ls -l ~/.appstoreconnect/private_keys/ ~/private_keys/
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          # Logic tests (UniversalRulerTests) run on any available iPhone simulator.
+          SIMULATOR_ID=$(xcrun simctl list devices available | grep -m1 "iPhone" | grep -oE "[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{13}" || true)
+          if [ -z "$SIMULATOR_ID" ]; then
+            echo "::error::no available iPhone simulator found"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Using simulator $SIMULATOR_ID"
+          xcodebuild test \
+            -project UniversalRuler.xcodeproj \
+            -scheme UniversalRuler \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -only-testing:UniversalRulerTests
+
+      - name: Archive
+        run: |
+          set -euo pipefail
+          xcodebuild -project UniversalRuler.xcodeproj \
+            -scheme UniversalRuler \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/UniversalRuler.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM=Z7Q6D9UZ85 \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="Universal Ruler Distribution" \
+            archive
+
+      - name: Export IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/UniversalRuler.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+          ls -lh "$RUNNER_TEMP/export/"
+
+      - name: Upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          IPA=$(ls "$RUNNER_TEMP/export"/*.ipa | head -n 1)
+          echo "Uploading $IPA"
+          if ! xcrun altool --upload-app -f "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" -t ios 2>&1 | tee "$RUNNER_TEMP/altool.log"; then
+            echo "::error::altool upload failed — see log above"
+            tail -n 50 "$RUNNER_TEMP/altool.log"
+            exit 1
+          fi
+          echo "Upload finished"
+
+  verify:
+    needs: build-ios
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check Apple processing and internal testing state
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { sign } from 'node:crypto';
+          import { setTimeout } from 'node:timers/promises';
+
+          const { ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY } = process.env;
+          const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+          const issuedAt = Math.floor(Date.now() / 1000);
+          const header = encode({ alg: 'ES256', kid: ASC_KEY_ID, typ: 'JWT' });
+          const claims = encode({
+            iss: ASC_ISSUER_ID, iat: issuedAt, exp: issuedAt + 600,
+            aud: 'appstoreconnect-v1'
+          });
+          const signingInput = header + '.' + claims;
+          const signature = sign('sha256', Buffer.from(signingInput), {
+            key: ASC_PRIVATE_KEY, dsaEncoding: 'ieee-p1363'
+          }).toString('base64url');
+          const jwt = signingInput + '.' + signature;
+
+          async function get(path, query) {
+            const url = new URL(path, 'https://api.appstoreconnect.apple.com');
+            url.search = new URLSearchParams(query);
+            const response = await fetch(url, {
+              headers: { Authorization: 'Bearer ' + jwt },
+              signal: AbortSignal.timeout(15000)
+            });
+            if (!response.ok) throw new Error(path + ': HTTP ' + response.status);
+            return response.json();
+          }
+
+          const { data: apps } = await get('/v1/apps', {
+            'filter[bundleId]': 'com.lennywang1331.universalruler',
+            'fields[apps]': 'bundleId'
+          });
+          if (apps.length !== 1) throw new Error('Could not identify Universal Ruler');
+          const app = apps[0];
+          console.log('App Store Connect app ID:', app.id);
+          for (let attempt = 0; attempt < 16; attempt++) {
+            const result = await get('/v1/builds', {
+              'filter[app]': app.id, 'filter[version]': '13',
+              include: 'preReleaseVersion,buildBetaDetail,betaGroups',
+              'fields[builds]': 'version,processingState,preReleaseVersion,buildBetaDetail,betaGroups',
+              'fields[preReleaseVersions]': 'version,platform',
+              'fields[buildBetaDetails]': 'internalBuildState,externalBuildState',
+              'fields[betaGroups]': 'isInternalGroup,hasAccessToAllBuilds'
+            });
+            const related = (build, relationship, type) => result.included?.find(
+              (item) => item.type === type && item.id === build.relationships?.[relationship]?.data?.id
+            );
+            const build = result.data.find((item) =>
+              related(item, 'preReleaseVersion', 'preReleaseVersions')?.attributes.version === '1.0.0'
+            );
+            const state = build?.attributes.processingState;
+            const betaState = build && related(build, 'buildBetaDetail', 'buildBetaDetails')?.attributes.internalBuildState;
+            const internalGroups = result.included?.filter(
+              (item) => item.type === 'betaGroups' && item.attributes.isInternalGroup
+            ).length ?? 0;
+            console.log('Build 1.0.0 (13):', state ?? 'not listed', '| internal:', betaState ?? 'pending', '| internal groups:', internalGroups);
+            if (state === 'INVALID' || state === 'FAILED') throw new Error('Apple rejected the build');
+            if (state === 'VALID' && betaState && betaState !== 'PROCESSING') process.exit(0);
+            if (attempt < 15) await setTimeout(30000);
+          }
+          throw new Error('Apple processing was still pending when the check ended');
+          NODE
