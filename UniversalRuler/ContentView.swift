@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// 首页：两个入口，AR 尺和手机尺（屏幕尺）。
 struct ContentView: View {
     var body: some View {
         NavigationStack {
@@ -12,6 +11,17 @@ struct ContentView: View {
                         systemImage: "view.in.ar",
                         title: "AR 尺",
                         subtitle: "打开摄像头，点一点量长度"
+                    )
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink {
+                    LaserDistanceView()
+                } label: {
+                    EntryCard(
+                        systemImage: "scope",
+                        title: "激光测距",
+                        subtitle: "测量手机到准星所指物体的距离"
                     )
                 }
                 .buttonStyle(.plain)

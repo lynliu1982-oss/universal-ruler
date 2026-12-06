@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 直尺沿竖屏左侧长边显示。
+/// 直尺沿竖屏右侧长边显示。
 struct RulerView: View {
     @StateObject private var model = RulerModel()
     @State private var unit: RulerUnit = .cm
@@ -13,14 +13,9 @@ struct RulerView: View {
     var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                RulerCanvas(pxPerMm: pxPerMm, unit: unit, height: geometry.size.height)
-                    .frame(width: 110)
-                    .background(Color.white)
-                    .border(Color.black, width: 1)
-
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("把实物贴到屏幕左沿，对着刻度读数。")
+                        Text("把实物贴到屏幕右沿，对着刻度读数。")
                             .font(.system(size: 14))
                             .padding(.horizontal, 12)
 
@@ -56,7 +51,7 @@ struct RulerView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("校准：银行卡长边 85.6mm")
                                 .fontWeight(.bold)
-                            Text("拖滑块，让左边蓝线的长度等于银行卡的长边，再点保存。")
+                            Text("拖滑块，让尺上蓝线的长度等于银行卡的长边，再点保存。")
                             Slider(
                                 value: Binding(
                                     get: { pxPerMm },
@@ -85,27 +80,29 @@ struct RulerView: View {
                     }
                     .padding(.vertical, 12)
                 }
+
+                RulerCanvas(pxPerMm: pxPerMm, unit: unit, height: geometry.size.height)
+                    .frame(width: 110)
+                    .background(Color.white)
+                    .border(Color.black, width: 1)
             }
         }
         .navigationTitle("手机尺")
         .navigationBarTitleDisplayMode(.inline)
-        .ignoresSafeArea(.container, edges: .leading)
+        .ignoresSafeArea(.container, edges: .trailing)
         .environment(\.layoutDirection, .leftToRight)
     }
 }
 
-/// 刻度朝向左边缘，厘米和英寸的整刻度都延伸到边缘。
+/// 刻度朝向右边缘，厘米和英寸的整刻度都延伸到边缘。
 private struct RulerCanvas: View {
     let pxPerMm: Double
     let unit: RulerUnit
     let height: CGFloat
 
-    /// 基线距屏幕左边缘 34pt。
-    private let baselineX: CGFloat = 34
-
     var body: some View {
         Canvas { context, size in
-            // 基线在刻度条右侧
+            let baselineX = size.width - 34
             var basePath = Path()
             basePath.move(to: CGPoint(x: baselineX, y: 0))
             basePath.addLine(to: CGPoint(x: baselineX, y: size.height))
@@ -113,7 +110,7 @@ private struct RulerCanvas: View {
 
             let zeroY: CGFloat = 10
             let span = max(0, size.height - 2 * zeroY)
-            let calibrationLineX = size.width - 16
+            let calibrationLineX: CGFloat = 16
             let calibrationLength = CGFloat(pxPerMm * kBankCardMm)
             var calibrationLine = Path()
             calibrationLine.move(to: CGPoint(x: calibrationLineX, y: zeroY))
@@ -129,15 +126,15 @@ private struct RulerCanvas: View {
                     let len: CGFloat = isCm ? 34 : (is5 ? 24 : 14)
                     var tick = Path()
                     tick.move(to: CGPoint(x: baselineX, y: y))
-                    tick.addLine(to: CGPoint(x: baselineX - len, y: y))
+                    tick.addLine(to: CGPoint(x: baselineX + len, y: y))
                     context.stroke(tick, with: .color(.black), lineWidth: 1)
                     if isCm {
                         context.draw(
                             Text("\(mm / 10)")
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundColor(.black),
-                            at: CGPoint(x: baselineX + 8, y: y),
-                            anchor: .leading
+                            at: CGPoint(x: baselineX - 8, y: y),
+                            anchor: .trailing
                         )
                     }
                 }
@@ -153,15 +150,15 @@ private struct RulerCanvas: View {
                     let len: CGFloat = isInch ? 34 : (isHalf ? 26 : (isQuarter ? 20 : 14))
                     var tick = Path()
                     tick.move(to: CGPoint(x: baselineX, y: y))
-                    tick.addLine(to: CGPoint(x: baselineX - len, y: y))
+                    tick.addLine(to: CGPoint(x: baselineX + len, y: y))
                     context.stroke(tick, with: .color(.black), lineWidth: 1)
                     if isInch {
                         context.draw(
                             Text("\(s / 16)")
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundColor(.black),
-                            at: CGPoint(x: baselineX + 8, y: y),
-                            anchor: .leading
+                            at: CGPoint(x: baselineX - 8, y: y),
+                            anchor: .trailing
                         )
                     }
                 }

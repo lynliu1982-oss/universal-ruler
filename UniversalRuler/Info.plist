@@ -23,7 +23,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>AR 测量需要使用摄像头来识别平面、放置测量点，请允许访问摄像头。</string>
+	<string>AR 尺和激光测距需要使用后置摄像头来定位测量目标。</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
