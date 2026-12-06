@@ -132,6 +132,26 @@ final class ARMeasureMathTests: XCTestCase {
         }
     }
 
+    func testDetectedEdgeSelectsBothEndpointsAndRejectsDuplicate() throws {
+        let model = ARMeasureModel()
+        let edge = DetectedEdge(
+            from: ArPoint(0, 0, -1), to: ArPoint(0.6, 0, -1),
+            screenStart: CGPoint(x: 20, y: 200), screenEnd: CGPoint(x: 200, y: 200)
+        )
+        model.updateDetectedEdge(edge)
+        XCTAssertNotNil(model.detectedEdge)
+        model.selectDetectedEdge()
+        XCTAssertNil(model.pendingPoint)
+        XCTAssertNil(model.detectedEdge)
+        XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.6, accuracy: 0.0001)
+        model.updateDetectedEdge(DetectedEdge(
+            from: edge.to, to: edge.from, screenStart: edge.screenEnd, screenEnd: edge.screenStart
+        ))
+        XCTAssertNil(model.detectedEdge)
+        model.selectDetectedEdge()
+        XCTAssertEqual(model.segments.count, 1)
+    }
+
     func testOffsetReticleAccountsForCameraRotationAndCrop() throws {
         // x_view = 1.2 - 1.4 * y_image; y_view = x_image.
         let transform = CGAffineTransform(a: 0, b: 1, c: -1.4, d: 0, tx: 1.2, ty: 0)

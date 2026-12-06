@@ -3,6 +3,7 @@ import CoreVideo
 import RealityKit
 import SwiftUI
 import UIKit
+import Vision
 import simd
 
 // MARK: - AR 尺界面
@@ -33,6 +34,14 @@ struct ARMeasureView: View {
                         .fill(discColor(for: reticle.snapKind))
                         .frame(width: 6, height: 6)
                         .position(reticle.screenPoint)
+                }
+
+                if let edge = model.detectedEdge {
+                    Path { path in
+                        path.move(to: edge.screenStart)
+                        path.addLine(to: edge.screenEnd)
+                    }
+                    .stroke(.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                 }
 
                 // 距离 / 面积标签（3D 点投影到屏幕的 SwiftUI 覆盖层）。
@@ -90,6 +99,19 @@ struct ARMeasureView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(.black.opacity(0.55), in: Capsule())
+
+                    if let edge = model.detectedEdge {
+                        Button {
+                            model.selectDetectedEdge()
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text("选取此线段")
+                                Text(formatArDistance(edge.meters, unit: model.unit))
+                                    .font(.caption.monospacedDigit())
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
 
                     HStack(spacing: 20) {
                         Picker("单位", selection: $model.unit) {
@@ -236,6 +258,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     private var rootAnchor: AnchorEntity?
     private var lastBuiltSceneVersion = -1
+    private let edgeDetectionQueue = DispatchQueue(label: "UniversalRuler.edgeDetection", qos: .userInitiated)
+    private var edgeDetectionInFlight = false
+    private var nextEdgeDetectionTime: TimeInterval = 0
+    private var edgeFrameTime: TimeInterval = 0
+    private var edgePlaneID: UUID?
+    private var detectedEdges: [ArSegment] = []
 
     init(model: ARMeasureModel) {
         self.model = model
@@ -317,6 +345,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             project: { arView.project($0) }
         )
 
+        updateEdgeSelection(
+            frame: frame, arView: arView, target: screenPoint,
+            orientation: orientation, displayTransform: displayTransform,
+            plane: selectPlaceableHit(geometryHits)
+        )
+
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---
         if let reticle = model.reticle {
             // 找离准星最近的已完成线段（10cm 内）；注意：这里直接读 model
@@ -350,6 +384,89 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     func sessionInterruptionEnded(_ session: ARSession) {
         model.clearMessage()
+    }
+
+    private func updateEdgeSelection(
+        frame: ARFrame, arView: ARView, target: CGPoint,
+        orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
+        plane: HitCandidate?
+    ) {
+        guard model.canDetectEdge, let plane, let planeID = plane.planeId,
+              let planeTransform = plane.planeTransform,
+              let center = plane.planeCenter, let extent = plane.planeExtent,
+              let reticle = model.reticle, reticle.planeId == planeID else {
+            model.updateDetectedEdge(nil)
+            return
+        }
+        let size = arView.bounds.size
+        if !edgeDetectionInFlight, frame.timestamp >= nextEdgeDetectionTime {
+            edgeDetectionInFlight = true
+            nextEdgeDetectionTime = frame.timestamp + 0.20
+            let pixels = frame.capturedImage
+            let camera = frame.camera
+            let timestamp = frame.timestamp
+            edgeDetectionQueue.async { [weak self] in
+                let request = VNDetectRectanglesRequest()
+                request.minimumConfidence = 0.65
+                request.maximumObservations = 16
+                request.minimumSize = 0.08
+                try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
+                let rectangles = (request.results ?? []).map {
+                    [$0.topLeft, $0.topRight, $0.bottomRight, $0.bottomLeft]
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.edgeDetectionInFlight = false
+                    self.edgeFrameTime = timestamp
+                    self.edgePlaneID = planeID
+                    self.detectedEdges = rectangles.flatMap { corners -> [ArSegment] in
+                        let points = corners.map { corner -> ArPoint? in
+                            let view = CGPoint(x: corner.x, y: 1 - corner.y).applying(displayTransform)
+                            let point = CGPoint(x: view.x * size.width, y: view.y * size.height)
+                            guard CGRect(origin: .zero, size: size).insetBy(dx: 4, dy: 4).contains(point),
+                                  let world = camera.unprojectPoint(
+                                    point, ontoPlane: planeTransform,
+                                    orientation: orientation, viewportSize: size
+                                  ),
+                                  forwardDepth(world, cameraTransform: camera.transform) > 0,
+                                  isHitWithinPlaneExtent(
+                                    hit: world, planeCenter: center, planeExtent: extent,
+                                    planeTransform: planeTransform
+                                  ) else { return nil }
+                            return world
+                        }
+                        return points.indices.compactMap { index in
+                            guard let from = points[index], let to = points[(index + 1) % points.count],
+                                  from.distance(to: to) >= 0.025 else { return nil }
+                            return ArSegment(id: 0, from: from, to: to)
+                        }
+                    }
+                }
+            }
+        }
+
+        guard edgePlaneID == planeID, frame.timestamp - edgeFrameTime < 0.5 else {
+            model.updateDetectedEdge(nil)
+            return
+        }
+        var best: DetectedEdge?
+        var bestDistance: CGFloat = 22
+        for segment in detectedEdges {
+            guard pointToSegmentDistance(reticle.position, segment) <= 0.05,
+                  let from = projectIfVisible(arView: arView, world: segment.from),
+                  let to = projectIfVisible(arView: arView, world: segment.to) else { continue }
+            let dx = to.x - from.x
+            let dy = to.y - from.y
+            let squaredLength = dx * dx + dy * dy
+            guard squaredLength >= 24 * 24 else { continue }
+            let fraction = max(0, min(1, ((target.x - from.x) * dx + (target.y - from.y) * dy) / squaredLength))
+            let distance = hypot(target.x - from.x - dx * fraction, target.y - from.y - dy * fraction)
+            if distance < bestDistance {
+                bestDistance = distance
+                best = DetectedEdge(from: segment.from, to: segment.to, screenStart: from, screenEnd: to)
+            }
+        }
+        model.updateDetectedEdge(best)
     }
 
     // MARK: 命中转换

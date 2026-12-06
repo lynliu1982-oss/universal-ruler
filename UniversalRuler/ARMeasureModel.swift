@@ -117,10 +117,15 @@ final class ArMeasurement {
             current.append(point)
             return nil
         }
-        let segment = ArSegment(id: nextSegmentId, from: first, to: point)
+        current.removeAll()
+        return addSegment(from: first, to: point)
+    }
+
+    @discardableResult
+    func addSegment(from: ArPoint, to: ArPoint) -> ArSegment {
+        let segment = ArSegment(id: nextSegmentId, from: from, to: to)
         nextSegmentId += 1
         completed.append(segment)
-        current.removeAll()
         return segment
     }
 
@@ -956,6 +961,20 @@ struct ReticleState: Equatable {
     }
 }
 
+struct DetectedEdge: Equatable {
+    let from: ArPoint
+    let to: ArPoint
+    let screenStart: CGPoint
+    let screenEnd: CGPoint
+
+    var meters: Double { Double(from.distance(to: to)) }
+
+    func matches(_ segment: ArSegment, tolerance: Float = 0.015) -> Bool {
+        (from.distance(to: segment.from) <= tolerance && to.distance(to: segment.to) <= tolerance)
+            || (from.distance(to: segment.to) <= tolerance && to.distance(to: segment.from) <= tolerance)
+    }
+}
+
 /// 3D 场景覆盖层的标识（线段 / 补边 / 待定点）。
 struct LabelOverlay: Identifiable, Equatable {
     let id: String
@@ -969,6 +988,7 @@ final class ARMeasureModel: ObservableObject {
 
     @Published var unit: RulerUnit = .cm
     @Published private(set) var reticle: ReticleState?
+    @Published private(set) var detectedEdge: DetectedEdge?
     @Published private(set) var segments: [ArSegment] = []
     @Published private(set) var pendingPoint: ArPoint?
     /// 正在量的本段实时长度（有待定点时 = 待定点到准星的距离；否则为最后一段）。
@@ -992,6 +1012,8 @@ final class ARMeasureModel: ObservableObject {
     private let measurement = ArMeasurement()
     private let smoother = ReticleSmoother()
     private let stability = PlacementStability()
+    private var detectedEdgeUpdatedAt: TimeInterval = 0
+    private var automaticSegmentIDs: Set<Int> = []
     private var lastResolvedTime: TimeInterval = 0
     private var lastTarget: CGPoint?
     private var wasEndpointSnapped = false
@@ -1093,6 +1115,7 @@ final class ARMeasureModel: ObservableObject {
     func clearReticle() {
         smoother.reset()
         stability.reset()
+        updateDetectedEdge(nil)
         lastTarget = nil
         wasEndpointSnapped = false
         if reticle != nil {
@@ -1127,6 +1150,37 @@ final class ARMeasureModel: ObservableObject {
         handleRoundButtonTap()
     }
 
+    var canDetectEdge: Bool { !isEraseMode && pendingPoint == nil }
+
+    func updateDetectedEdge(_ edge: DetectedEdge?) {
+        let candidate: DetectedEdge? = canDetectEdge ? edge.flatMap { edge in
+            segments.contains(where: { edge.matches($0) }) ? nil : edge
+        } : nil
+        if candidate != detectedEdge { detectedEdge = candidate }
+        detectedEdgeUpdatedAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    func selectDetectedEdge() {
+        guard let edge = detectedEdge, canDetectEdge,
+              ProcessInfo.processInfo.systemUptime - detectedEdgeUpdatedAt < 0.25 else {
+            updateDetectedEdge(nil)
+            return
+        }
+        let segment = measurement.addSegment(from: edge.from, to: edge.to)
+        automaticSegmentIDs.insert(segment.id)
+        updateDetectedEdge(nil)
+        didComplete(segment)
+    }
+
+    private func didComplete(_ segment: ArSegment) {
+        pendingPoint = nil
+        segments = measurement.completed
+        segmentsVersion += 1
+        sceneVersion += 1
+        liveCurrentMeters = segment.meters
+        recomputeActiveShapes(force: true)
+    }
+
     func placePoint() {
         guard let current = reticle else {
             setMessage("先对准平面或物体表面")
@@ -1139,16 +1193,12 @@ final class ARMeasureModel: ObservableObject {
         let position = current.position
         if measurement.hasPendingPoint {
             if let segment = measurement.addPoint(position) {
-                pendingPoint = nil
-                segments = measurement.completed
-                segmentsVersion += 1
-                sceneVersion += 1
-                liveCurrentMeters = segment.meters
-                recomputeActiveShapes(force: true)
+                didComplete(segment)
             }
         } else {
             measurement.addPoint(position)
             pendingPoint = position
+            updateDetectedEdge(nil)
             sceneVersion += 1
         }
     }
@@ -1172,6 +1222,7 @@ final class ARMeasureModel: ObservableObject {
             return
         }
         measurement.removeSegment(id: target.id)
+        automaticSegmentIDs.remove(target.id)
         segments = measurement.completed
         segmentsVersion += 1
         sceneVersion += 1
@@ -1181,6 +1232,8 @@ final class ARMeasureModel: ObservableObject {
     /// 清除：全清，并退出擦除模式。
     func clearAll() {
         measurement.clear()
+        automaticSegmentIDs.removeAll()
+        updateDetectedEdge(nil)
         pendingPoint = nil
         segments = []
         activeShapes = []
@@ -1193,6 +1246,7 @@ final class ARMeasureModel: ObservableObject {
 
     func toggleEraseMode() {
         isEraseMode.toggle()
+        updateDetectedEdge(nil)
     }
 
     func toggleUnit() {
@@ -1215,7 +1269,7 @@ final class ARMeasureModel: ObservableObject {
     }
 
     private func recomputeActiveShapes(force: Bool) {
-        let all = recognizeShapes(measurement.completed)
+        let all = recognizeShapes(measurement.completed.filter { !automaticSegmentIDs.contains($0.id) })
         let filtered: [ArShape]
         if let nearId = lastNearSegmentId {
             filtered = all.filter { $0.sourceSegmentIds.contains(nearId) }
