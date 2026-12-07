@@ -579,29 +579,47 @@ struct DetectedCuboid {
 
     /// 线框边 + 该边是不是估算边：边两边的面都没扫到（置信度 <0.35）
     /// 时才算估算边；只要有一边的面扫到了，边的位置就是实测的。
+    /// 边表沿用旧版 wireframeEdges 的画法（12 条边各画一次，正对着拍
+    /// 只画高×宽那面 4 条边）：前面 4 条、左右侧面各 3 条（与前面共
+    /// 用的竖边不重复画）、三面全有时补前面顶底 2 条。
     /// 12 条边按角点下标：0:(−,−,−) 1:(−,−,+) 2:(−,+,−) 3:(−,+,+)
     /// 4:(+,−,−) 5:(+,−,+) 6:(+,+,−) 7:(+,+,+)。
     func wireframeEdgesWithEstimate() -> [(from: ArPoint, to: ArPoint, estimated: Bool)] {
         let c = corners()
-        // 每条边 + 它两边的面：顶/底边是（顶或底 + 一个侧面），竖边是（两个侧面）。
-        let edges: [(Int, Int, ObjectFace, ObjectFace)] = [
-            (0, 2, .bottom, .back), (2, 3, .bottom, .right), (3, 1, .bottom, .front), (1, 0, .bottom, .left),
-            (4, 6, .top, .back), (6, 7, .top, .right), (7, 5, .top, .front), (5, 4, .top, .left),
-            (0, 4, .back, .left), (2, 6, .back, .right), (1, 5, .front, .left), (3, 7, .front, .right),
+        // 每条边 + 它两边的面。
+        let faceEdges: [(Int, Int, ObjectFace, ObjectFace)] = [
+            (0, 2, .back, .bottom), (2, 6, .back, .right),
+            (6, 4, .back, .top), (4, 0, .back, .left),
         ]
-        var out: [(ArPoint, ArPoint, Bool)] = []
-        for (a, b, f1, f2) in edges {
-            // 缺失的维不画：该边在缺失维上没有跨度时跳过（与旧版
-            // wireframeEdges 的画法一致：高/宽/深缺一面就少画）。
-            if heightMeters == nil && (a >= 4) != (b >= 4) { continue }
-            if widthMeters == nil && ((a & 2) != (b & 2)) { continue }
-            if depthMeters == nil && ((a & 1) != (b & 1)) { continue }
-            let estimated = estimatedFaces.contains(f1) && estimatedFaces.contains(f2)
-            out.append((c[a], c[b], estimated))
+        let sideEdges: [(Int, Int, ObjectFace, ObjectFace)] = [
+            (0, 1, .left, .bottom), (1, 5, .left, .front), (5, 4, .left, .top),
+        ]
+        let otherSideEdges: [(Int, Int, ObjectFace, ObjectFace)] = [
+            (2, 3, .right, .bottom), (3, 7, .right, .front), (7, 6, .right, .top),
+        ]
+        let frontEdges: [(Int, Int, ObjectFace, ObjectFace)] = [
+            (1, 3, .front, .bottom), (5, 7, .front, .top),
+        ]
+        var list: [(Int, Int, ObjectFace, ObjectFace)] = []
+        // 前面（高×宽）：宽和高都已知时画。
+        if widthMeters != nil, heightMeters != nil {
+            list += faceEdges
         }
-        // 旧版画法里“前后面只在宽高齐时画、侧面只在深高齐时画”：
-        // 上面的按维跳过已等价覆盖（缺宽时左右边不画、缺深时前后边不画）。
-        return out
+        // 侧面（高×深）：深和高都已知时画；右面还要宽已知。
+        if depthMeters != nil, heightMeters != nil {
+            list += sideEdges
+            if widthMeters != nil {
+                list += otherSideEdges
+            }
+        }
+        // 前面顶底连线：三面全有时补齐。
+        if isComplete {
+            list += frontEdges
+        }
+        return list.map { (a, b, f1, f2) in
+            let estimated = estimatedFaces.contains(f1) && estimatedFaces.contains(f2)
+            return (c[a], c[b], estimated)
+        }
     }
 }
 
