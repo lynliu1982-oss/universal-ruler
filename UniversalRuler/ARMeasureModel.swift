@@ -627,29 +627,35 @@ let kSamePlaneNormalAngleDegrees = 10.0
 let kSamePlaneDistanceMeters: Float = 0.02
 
 /// 一次放点的平面信息：落点 + 平面标识 + 平面法线。
+/// normalReliable 表示法线是不是实测的：false 表示法线是“正对相机”
+/// 的猜测值（深度梯度退化时的显示兜底），不能用来判定同平面。
 struct PlacedPoint {
     let position: ArPoint
     let planeId: UUID?
     let normal: ArPoint?
+    let normalReliable: Bool
 }
 
 /// 同平面判定结果。
-enum PlaneCheck {
+enum PlaneCheck: Equatable {
     case samePlane
     case differentPlane
     case noPlane
 }
 
 /// 判定两个放点是否在同一个平面上：
-/// - 两个点都有平面 id 且相同：直接算同一平面；
-/// - 否则走几何判定：法线夹角 ≤10°（法线无朝向，取夹角与补角的较小值），
+/// - 任一方法线不可靠（“正对相机”的猜测值）或没有法线：算无法判定，
+///   调用方必须拦住，不许悄悄放行（构建 12）；
+/// - 几何判定：法线夹角 ≤10°（法线无朝向，取夹角与补角的较小值），
 ///   且第二点到第一个点所在平面的距离 ≤2cm 才算同一平面
 ///   （平面锚点会分裂/合并，不能只认 id，同一桌面两次命中可能拿到
 ///   不同的锚点 id）；
-/// - 任一点连法线都没有（没打到平面）：算没打到平面。
+/// - 注意：锚点 id 相同不再直接放行。构建 12 根因：05d857e 删门之前，
+///   这里的 id 快捷通道会跳过几何校验，而深度点可能借来别的面的
+///   平面 id；几何校验必须每次都跑。
 func checkSamePlane(_ first: PlacedPoint, _ second: PlacedPoint) -> PlaneCheck {
-    if let id1 = first.planeId, let id2 = second.planeId, id1 == id2 {
-        return .samePlane
+    guard first.normalReliable, second.normalReliable else {
+        return .noPlane
     }
     guard let n1 = first.normal, let n2 = second.normal else {
         return .noPlane
@@ -943,6 +949,9 @@ enum ReticleSource: Equatable {
 struct ReticleState: Equatable {
     let position: ArPoint
     let normal: ArPoint
+    /// 法线是不是实测的：false 表示 normal 是“正对相机”的显示兜底，
+    /// 不能用来判定同平面（构建 12）。
+    let normalReliable: Bool
     let planeId: UUID?
     let snapKind: SnapKind
     let screenPoint: CGPoint
@@ -953,6 +962,7 @@ struct ReticleState: Equatable {
     static func == (lhs: ReticleState, rhs: ReticleState) -> Bool {
         lhs.position == rhs.position
             && lhs.normal == rhs.normal
+            && lhs.normalReliable == rhs.normalReliable
             && lhs.planeId == rhs.planeId
             && lhs.snapKind == rhs.snapKind
             && lhs.screenPoint == rhs.screenPoint
@@ -1012,6 +1022,8 @@ final class ARMeasureModel: ObservableObject {
     private let measurement = ArMeasurement()
     private let smoother = ReticleSmoother()
     private let stability = PlacementStability()
+    /// 待定点（第一点）的平面信息：同平面门以它为准（构建 12 恢复）。
+    private var pendingPlaced: PlacedPoint?
     private var detectedEdgeUpdatedAt: TimeInterval = 0
     private var automaticSegmentIDs: Set<Int> = []
     private var lastResolvedTime: TimeInterval = 0
@@ -1078,6 +1090,9 @@ final class ARMeasureModel: ObservableObject {
         }
 
         let normal = surfaceNormal ?? (cameraPosition - position).normalized
+        // 法线是否实测：surfaceNormal 为 nil 时 normal 是“正对相机”
+        // 的显示兜底，不可靠——不能拿它去判定同平面（构建 12）。
+        let normalReliable = surfaceNormal != nil
         let eligibleEndpoints = measurement.completedEndpoints.filter { endpoint in
             guard forwardDepth(endpoint, cameraTransform: cameraTransform) > 0,
                   let projected = project(endpoint) else { return false }
@@ -1102,7 +1117,8 @@ final class ARMeasureModel: ObservableObject {
         wasEndpointSnapped = endpoint != nil
 
         reticle = ReticleState(
-            position: displayed, normal: normal, planeId: planeID, snapKind: snapKind,
+            position: displayed, normal: normal, normalReliable: normalReliable,
+            planeId: planeID, snapKind: snapKind,
             screenPoint: projected, discRatio: discScreenRatio(
                 normal: normal, viewDirection: (cameraPosition - displayed).normalized
             ),
@@ -1174,6 +1190,7 @@ final class ARMeasureModel: ObservableObject {
 
     private func didComplete(_ segment: ArSegment) {
         pendingPoint = nil
+        pendingPlaced = nil
         segments = measurement.completed
         segmentsVersion += 1
         sceneVersion += 1
@@ -1192,12 +1209,43 @@ final class ARMeasureModel: ObservableObject {
         }
         let position = current.position
         if measurement.hasPendingPoint {
+            // 同平面门（构建 12 恢复）：第二点必须和待定点在同一平面上，
+            // 否则不成段。05d857e 重写放点流程时把这道门删了，17.5 厘米
+            // 那条线就是这样横跨台面边沿量出来的——门删了之后，
+            // checkSamePlane 只剩死代码，一个调用方都没有。
+            if let pending = pendingPlaced {
+                let check: PlaneCheck
+                if current.snapKind == .endpoint {
+                    // 靠上已有端点：只看端点到待定点所在平面的距离；
+                    // 待定点法线不可靠时无法验证，不放行。
+                    if !pending.normalReliable {
+                        check = .noPlane
+                    } else {
+                        let dist = abs(simd_dot(current.position - pending.position, pending.normal?.normalized ?? SIMD3<Float>(0, 1, 0)))
+                        check = dist <= kSamePlaneDistanceMeters ? .samePlane : .differentPlane
+                    }
+                } else {
+                    let placed = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal, normalReliable: current.normalReliable)
+                    check = checkSamePlane(pending, placed)
+                }
+                switch check {
+                case .differentPlane:
+                    setMessage("两点不在同一平面，挪一下再试")
+                    return
+                case .noPlane:
+                    setMessage("无法确认两点在同一平面，换个角度再试")
+                    return
+                case .samePlane:
+                    break
+                }
+            }
             if let segment = measurement.addPoint(position) {
                 didComplete(segment)
             }
         } else {
             measurement.addPoint(position)
             pendingPoint = position
+            pendingPlaced = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal, normalReliable: current.normalReliable)
             updateDetectedEdge(nil)
             sceneVersion += 1
         }
@@ -1208,6 +1256,7 @@ final class ARMeasureModel: ObservableObject {
         guard measurement.hasPendingPoint else { return }
         measurement.undo()
         pendingPoint = nil
+        pendingPlaced = nil
         sceneVersion += 1
     }
 
@@ -1235,6 +1284,7 @@ final class ARMeasureModel: ObservableObject {
         automaticSegmentIDs.removeAll()
         updateDetectedEdge(nil)
         pendingPoint = nil
+        pendingPlaced = nil
         segments = []
         activeShapes = []
         segmentsVersion += 1

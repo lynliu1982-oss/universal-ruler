@@ -372,4 +372,75 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(forwardDepth(point, cameraTransform: matrix_identity_float4x4), 0.8, accuracy: 1e-6)
         XCTAssertGreaterThan(simd_length(point), 0.8)
     }
+
+    // MARK: - 同平面约束（构建 12）
+    //
+    // 背景：真机截图（浴室洗手台）里 17.5 厘米的线横跨了台面边沿——
+    // 上端点在台面水平面上，下端点在台面正面的竖面上。根因不是构建 10
+    // 记过的 noPlane 口子（那条路其实走不到：ReticleState.normal 永远
+    // 有值，checkSamePlane 根本返回不了 .noPlane），而是 05d857e 重写
+    // 放点流程时把 placePoint 里的同平面门整个删了：checkSamePlane 只剩
+    // 死代码，一个调用方都没有。另有两个次因一并修掉：锚点 id 相同的
+    // 快捷通道会跳过几何校验；“正对相机”的猜测法线会被当成实测法线。
+    // 这组测试把修好的门钉住：跨两个垂直面的第二点必须被拒。
+
+    func testSamePlaneRejectsPerpendicularFaces() {
+        // 截图复现：第一点在台面水平面（法线 +Y），第二点在台面正面的
+        // 竖面（法线 +Z，朝向相机），两点相距约 17.5cm 跨过边沿。
+        let first = PlacedPoint(
+            position: SIMD3<Float>(0, 0.90, -0.60), planeId: UUID(),
+            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
+        )
+        let second = PlacedPoint(
+            position: SIMD3<Float>(0.05, 0.75, -0.55), planeId: UUID(),
+            normal: SIMD3<Float>(0, 0, 1), normalReliable: true
+        )
+        XCTAssertEqual(first.position.distance(to: second.position), 0.166, accuracy: 0.01)
+        XCTAssertEqual(checkSamePlane(first, second), .differentPlane)
+    }
+
+    func testSamePlaneIdDoesNotBypassGeometry() {
+        // 同一锚点 id 也不再直接放行：法线垂直 → 必须判不同平面。
+        // 旧版 id 快捷通道会在这里直接返回 .samePlane。
+        let id = UUID()
+        let first = PlacedPoint(
+            position: SIMD3<Float>(0, 0.90, -0.60), planeId: id,
+            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
+        )
+        let second = PlacedPoint(
+            position: SIMD3<Float>(0.05, 0.75, -0.55), planeId: id,
+            normal: SIMD3<Float>(0, 0, 1), normalReliable: true
+        )
+        XCTAssertEqual(checkSamePlane(first, second), .differentPlane)
+    }
+
+    func testSamePlaneAcceptsSamePlane() {
+        // 同一水平面上的两点：法线平行、第二点到第一点平面距离为 0，
+        // 必须判同平面（门不能误拦正常量测）。
+        let first = PlacedPoint(
+            position: SIMD3<Float>(0, 0.90, -0.60), planeId: UUID(),
+            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
+        )
+        let second = PlacedPoint(
+            position: SIMD3<Float>(0.20, 0.90, -0.60), planeId: UUID(),
+            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
+        )
+        XCTAssertEqual(checkSamePlane(first, second), .samePlane)
+    }
+
+    func testSamePlaneNoPlaneWhenNormalUnreliable() {
+        // 任一方法线是猜的（“正对相机”的显示兜底）→ 无法判定，
+        // 必须返回 .noPlane（调用方拦住，不许悄悄放行）。
+        // 旧版会把猜的法线当实测法线：两个垂直面上的点可能都指向
+        // 相机、夹角很小，几何校验就被蒙过去了。
+        let first = PlacedPoint(
+            position: SIMD3<Float>(0, 0.90, -0.60), planeId: UUID(),
+            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
+        )
+        let second = PlacedPoint(
+            position: SIMD3<Float>(0.05, 0.75, -0.55), planeId: nil,
+            normal: SIMD3<Float>(0, 0.3, 0.95).normalized, normalReliable: false
+        )
+        XCTAssertEqual(checkSamePlane(first, second), .noPlane)
+    }
 }
