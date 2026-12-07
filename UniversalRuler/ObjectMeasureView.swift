@@ -7,11 +7,16 @@ import simd
 // MARK: - 视觉识别物体尺寸（单独模块，不复用 ARMeasureView 的界面）
 //
 // 手机对着一个物体（椅子、沙发、电视、杯子），自动认成一个长方体
-// （包围盒），标出长、宽、高，线框画在物体上。单视角、不绕圈：
-// Vision 找物体轮廓 → 折线简化成边缘线 → 按三个主方向分组
-// （竖直=高，另外两个水平方向=宽、深）→ 每个方向的线拼出一个
-// 横截面，三个截面合起来就是长方体；真实长度靠激光雷达深度
-// （角点反投影成三维点）。
+// （包围盒），标出长、宽、高，线框画在物体上。单视角起步、绕着扫
+// 补全：前景分割 + 点云融合 + 重力约束 OBB 是主路，轮廓线拼长方体
+// 是备用路（掩码/点云不足时）。
+// 主路：VNGenerateForegroundInstanceMaskRequest 前景实例分割 → 掩码
+// 像素经激光雷达深度反投影成点云（0.3–3m、置信度 ≥ medium）→ 体素
+// 降采样累积（跨帧融合）→ 凸包 + 旋转卡尺最小矩形 → 顶底延伸成盒。
+// 六个面各自算置信度，没扫到的面画虚线估算边、标“估算”，绝不写成
+// 已确认的精确数；尺寸波动 ≤1cm 持续 1.5 秒才变绿，否则黄；目标
+// 丢失保留 2 秒。点一下可指定目标（深度区域生长），底部可手动调
+// 长/宽/高（步进 1cm），体积跟着重算。
 // 老实处理看不见的那面：正对着拍只能量到两个数，就只显示两个数，
 // 第三个数写“斜一点拍才能量”，绝不凭空编数。电视这种薄板：正面量
 // 高宽，厚度从侧面边缘量，侧面看不到就写“厚度量不到”。
@@ -25,6 +30,12 @@ struct ObjectMeasureView: View {
     var body: some View {
         ZStack {
             ObjectARViewContainer(model: model)
+                .onTapGesture { point in
+                    // 点一下指定目标：协调器清空点云、锁定该处物体
+                    // （掩码优先选中覆盖该点的实例；掩码失败时走深度
+                    // 区域生长）。点空白处不会凭空造出物体。
+                    model.setTapSeed(point)
+                }
 
             ForEach(model.labelOverlays) { overlay in
                 Text(overlay.text)
@@ -50,8 +61,17 @@ struct ObjectMeasureView: View {
                             .clipShape(Circle())
                     }
                     Spacer()
-                    Button(model.unit == .cm ? "厘米" : "英寸") {
+                    Button(model.unit.label) {
                         model.toggleUnit()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+                    Button("重测") {
+                        model.resetScan()
                     }
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
@@ -76,10 +96,31 @@ struct ObjectMeasureView: View {
                         .padding(.bottom, 8)
                 }
 
+                // 手动修正：长/宽/高各 ±1cm（不要复杂的三维拖拽面）。
+                if model.cuboid != nil {
+                    HStack(spacing: 18) {
+                        dimStepper(label: "高", dimension: .height)
+                        dimStepper(label: "宽", dimension: .width)
+                        dimStepper(label: "深", dimension: .depth)
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 14)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.bottom, 8)
+                }
+
                 VStack(spacing: 6) {
-                    Text(bottomTitle)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
+                    HStack(spacing: 6) {
+                        if model.cuboid != nil || model.cylinder != nil {
+                            Circle()
+                                .fill(stateColor)
+                                .frame(width: 10, height: 10)
+                        }
+                        Text(bottomTitle)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
                     Text(bottomSubtitle)
                         .font(.system(size: 13))
                         .foregroundStyle(Color.white.opacity(0.85))
@@ -95,20 +136,48 @@ struct ObjectMeasureView: View {
         .background(Color.black)
     }
 
+    private var stateColor: Color {
+        switch model.state {
+        case .stable: return .green
+        case .insufficient, .searching: return .yellow
+        case .unreliable: return .red
+        }
+    }
+
+    private func dimStepper(label: String, dimension: CuboidDimension) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+            Button("−") { model.adjust(dimension: dimension, delta: -0.01) }
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(Color.white.opacity(0.25))
+                .clipShape(Circle())
+            Button("+") { model.adjust(dimension: dimension, delta: 0.01) }
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .background(Color.white.opacity(0.25))
+                .clipShape(Circle())
+        }
+    }
+
     private var bottomTitle: String {
         if let cylinder = model.cylinder {
-            return "直径 \(formatArDistance(Double(cylinder.diameterMeters), unit: model.unit)) · 高 \(formatArDistance(Double(cylinder.heightMeters), unit: model.unit))"
+            return "直径 \(model.unit.format(meters: cylinder.diameterMeters)) · 高 \(model.unit.format(meters: cylinder.heightMeters))"
         }
         if let cuboid = model.cuboid {
             var parts: [String] = []
             if let h = cuboid.heightMeters {
-                parts.append("高 \(formatArDistance(Double(h), unit: model.unit))")
+                parts.append("高 \(model.unit.format(meters: h))")
             }
             if let w = cuboid.widthMeters {
-                parts.append("宽 \(formatArDistance(Double(w), unit: model.unit))")
+                parts.append("宽 \(model.unit.format(meters: w))")
             }
             if let d = cuboid.depthMeters {
-                parts.append("深 \(formatArDistance(Double(d), unit: model.unit))")
+                parts.append("深 \(model.unit.format(meters: d))")
             }
             return parts.isEmpty ? "对准物体，慢慢斜一点拍" : parts.joined(separator: " · ")
         }
@@ -116,10 +185,29 @@ struct ObjectMeasureView: View {
     }
 
     private var bottomSubtitle: String {
-        if model.cylinder != nil {
-            return "圆柱包围盒：深按杯口直径算"
+        if let cylinder = model.cylinder {
+            return "圆柱包围盒：深按杯口直径算 · \(formatObjectVolume(cylinder.volumeCubicMeters))"
         }
         if let cuboid = model.cuboid {
+            var parts: [String] = []
+            if let v = cuboid.volumeCubicMeters {
+                parts.append(formatObjectVolume(v))
+            }
+            switch model.state {
+            case .stable: parts.append("已稳定")
+            case .insufficient: parts.append("数据不足，移动手机补充扫描")
+            case .unreliable: parts.append("无法可靠测量")
+            case .searching: break
+            }
+            if !cuboid.estimatedFaces.isEmpty {
+                parts.append("虚线边是估算，不是实测")
+            }
+            if let g = model.scanGuidance {
+                parts.append(g)
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: " · ")
+            }
             if cuboid.isComplete { return "长方体包围盒" }
             var missing: [String] = []
             if cuboid.heightMeters == nil { missing.append("高") }
@@ -131,7 +219,7 @@ struct ObjectMeasureView: View {
             }
             return "只量到一部分：斜一点拍才能量\(missing.joined(separator: "、"))"
         }
-        return "小于 5 厘米的物体不认；轮廓要跟背景分得清才认得出来"
+        return "小于 5 厘米的物体不认；对准物体，慢慢移动手机扫正面、侧面、顶面"
     }
 
     /// 标签颜色：绿（长方体/圆柱线框的数字），与 AR 尺的白/琥珀/青/紫区分开。
@@ -160,11 +248,17 @@ private struct ObjectARViewContainer: UIViewRepresentable {
 
         let configuration = ARWorldTrackingConfiguration()
         configuration.planeDetection = [.horizontal, .vertical]
+        // 重力对齐：OBB 的竖直轴就是世界重力方向。
+        configuration.worldAlignment = .gravity
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             configuration.sceneReconstruction = .mesh
         }
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             configuration.frameSemantics.insert(.sceneDepth)
+        }
+        // 平滑深度（支持的设备上）：点云抖动比原始深度小。
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            configuration.frameSemantics.insert(.smoothedSceneDepth)
         }
 
         context.coordinator.arView = arView
@@ -182,7 +276,7 @@ private struct ObjectARViewContainer: UIViewRepresentable {
     }
 }
 
-// MARK: - 协调器：每帧管线（轮廓 → 线 → 分组 → 长方体）
+// MARK: - 协调器：每帧管线（前景分割 → 点云 → OBB；轮廓线拼作备用）
 
 private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     weak var arView: ARView?
@@ -203,6 +297,22 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     private var circlesAt: TimeInterval = 0
     private var screenCircleSeenAt: TimeInterval = 0
     private var lastGlassHintAt: TimeInterval = 0
+
+    // 前景分割（主路）：每 0.25 秒扫一次（目标 3–5 次/秒），单独队列，
+    // 不跟轮廓检测抢。掩码点进体素累积器，跨帧融合。
+    private let segmentQueue = DispatchQueue(label: "UniversalRuler.objectSegment", qos: .userInitiated)
+    private var maskInFlight = false
+    private var nextSegmentTime: TimeInterval = 0
+    private var voxelAccumulator = VoxelAccumulator()
+    private var lockedCentroid: SIMD2<Float>?
+    private var lockedSize = 0
+    private var maskPointsAt: TimeInterval = 0
+    // OBB：每 0.15 秒从累积点云重算一次（目标 5–10 次/秒）。
+    private var obbCandidate: DetectedCuboid?
+    private var obbAt: TimeInterval = 0
+    private var lastOBBTime: TimeInterval = 0
+    private var regionGrowAt: TimeInterval = 0
+    private var lastDistanceHintAt: TimeInterval = 0
 
     init(model: ObjectMeasureModel) {
         self.model = model
@@ -225,10 +335,21 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         let center = CGPoint(x: viewSize.width / 2, y: viewSize.height / 2)
         let orientation = arView.window?.windowScene?.interfaceOrientation ?? .portrait
         let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewSize)
+        // 深度优先用平滑深度（支持的设备上），否则原始深度。
+        let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth
+
+        // 点一下指定目标：清空点云重锁（协调器这边清，模型那边清显示）。
+        let seed = model.tapSeed
+        if seed != nil {
+            voxelAccumulator.clear()
+            lockedCentroid = nil
+            obbCandidate = nil
+            model.clearTapSeed()
+        }
 
         // 正面法线：画面中心像素的激光雷达深度梯度法线（拿不到就 nil，
         // 方向分组退到最长水平线段 / 相机朝向）。
-        let frontNormal = frontNormalAtCenter(frame: frame, center: center, viewSize: viewSize, displayTransform: displayTransform, cameraPosition: cameraPosition)
+        let frontNormal = frontNormalAtCenter(depthData: depthData, frame: frame, center: center, viewSize: viewSize, displayTransform: displayTransform, cameraPosition: cameraPosition)
         // 平面后备：只取已检测平面的实际几何。
         let geometryHits = arView.raycast(from: center, allowing: .existingPlaneGeometry, alignment: .any)
             .map(hitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPosition))
@@ -236,7 +357,13 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
 
         runContourDetection(
             frame: frame, arView: arView,
-            orientation: orientation, displayTransform: displayTransform, plane: plane
+            orientation: orientation, displayTransform: displayTransform, plane: plane,
+            depthData: depthData
+        )
+        runForegroundSegmentation(
+            frame: frame, arView: arView,
+            orientation: orientation, displayTransform: displayTransform,
+            depthData: depthData, seed: seed
         )
         evaluate(
             frame: frame, arView: arView, center: center,
@@ -250,7 +377,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         model.setHint("AR 会话出错：\(error.localizedDescription)")
     }
 
-    // MARK: 轮廓检测（Vision）
+    // MARK: 轮廓检测（Vision，备用路）
 
     /// 每 0.10 秒扫一次画面：VNDetectContoursRequest 找轮廓，深浅两种
     /// 极性轮流扫。轮廓点先折线简化成边缘线段，再用激光雷达深度
@@ -258,7 +385,8 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     /// 同一批轮廓里顺手拟圆（杯口）：拟合在屏幕点数里做。
     private func runContourDetection(
         frame: ARFrame, arView: ARView,
-        orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform, plane: HitCandidate?
+        orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform, plane: HitCandidate?,
+        depthData: ARDepthData?
     ) {
         guard !detectionInFlight, frame.timestamp >= nextDetectionTime else { return }
         detectionInFlight = true
@@ -267,7 +395,6 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         darkOnLight.toggle()
         let pixels = frame.capturedImage
         let camera = frame.camera
-        let depthData = frame.sceneDepth
         let timestamp = frame.timestamp
         let size = arView.bounds.size
         let cameraPosition = SIMD3<Float>(camera.transform.columns.3.x, camera.transform.columns.3.y, camera.transform.columns.3.z)
@@ -391,10 +518,304 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         )
     }
 
+    // MARK: 前景分割（主路）
+
+    /// 每 0.25 秒扫一次（目标 3–5 次/秒）：VNGenerateForegroundInstanceMaskRequest
+    /// 找前景实例（任意显著物体，不依赖类别）。选哪个实例：
+    /// 点了屏幕 → 覆盖该点的实例；已锁定目标 → 质心最近的实例
+    /// （Vision 每帧编号不保证一致，靠质心邻近匹配追踪，锁定后不因
+    /// 手机移动自动切换）；都没选中 → 覆盖准星的实例，其次最大实例。
+    /// 选中实例的掩码像素（步长 6 采样）经深度反投影成三维点，
+    /// 深度 0.3–3m、置信度 ≥ medium 才要；再按与中位深度差 ≤0.5m
+    /// 过滤掉掩码边缘漏进来的背景点，进体素累积器跨帧融合。
+    /// 掩码拿不到实例、又点了屏幕时，退到深度区域生长。
+    private func runForegroundSegmentation(
+        frame: ARFrame, arView: ARView,
+        orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
+        depthData: ARDepthData?, seed: CGPoint?
+    ) {
+        guard !maskInFlight, frame.timestamp >= nextSegmentTime else { return }
+        maskInFlight = true
+        nextSegmentTime = frame.timestamp + 0.25
+        let pixels = frame.capturedImage
+        let camera = frame.camera
+        let timestamp = frame.timestamp
+        let size = arView.bounds.size
+        let cameraPosition = SIMD3<Float>(camera.transform.columns.3.x, camera.transform.columns.3.y, camera.transform.columns.3.z)
+        segmentQueue.async { [weak self] in
+            guard let self else { return }
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
+            guard let observation = request.results?.first as? VNInstanceMaskObservation,
+                  let depthData,
+                  let arrays = self.depthArrays(depthData) else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.maskInFlight = false
+                    if let seed {
+                        self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                    }
+                }
+                return
+            }
+            let (depths, confs, depthW, depthH) = arrays
+            let depthSize = CGSize(width: depthW, height: depthH)
+            let intrinsics = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics, imageSize: camera.imageResolution, depthSize: depthSize)
+            let mask = observation.instanceMask
+            guard CVPixelBufferLockBaseAddress(mask, .readOnly) == kCVReturnSuccess,
+                  let maskBase = CVPixelBufferGetBaseAddress(mask) else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.maskInFlight = false
+                    if let seed {
+                        self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                    }
+                }
+                return
+            }
+            defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+            let maskW = CVPixelBufferGetWidth(mask)
+            let maskH = CVPixelBufferGetHeight(mask)
+            let rowBytes = CVPixelBufferGetBytesPerRow(mask)
+
+            // 3x3 中值深度（数组里读，不反复加锁）；置信度 < medium 的不要。
+            func medianDepthAt(dx: Int, dy: Int) -> Float? {
+                var values: [Float] = []
+                values.reserveCapacity(9)
+                for oy in -1...1 {
+                    for ox in -1...1 {
+                        let x = dx + ox, y = dy + oy
+                        guard x >= 0, x < depthW, y >= 0, y < depthH else { continue }
+                        guard confs[y * depthW + x] >= UInt8(ARConfidenceLevel.medium.rawValue) else { continue }
+                        let v = depths[y * depthW + x]
+                        guard v.isFinite, v > 0 else { continue }
+                        values.append(v)
+                    }
+                }
+                guard !values.isEmpty else { return nil }
+                values.sort()
+                return values[values.count / 2]
+            }
+
+            // 第一遍：每个实例的像素数、质心、中央区域像素数。
+            var stats: [UInt8: (count: Int, sumX: Int, sumY: Int, centerCount: Int)] = [:]
+            for my in stride(from: 0, to: maskH, by: 2) {
+                for mx in stride(from: 0, to: maskW, by: 2) {
+                    let id = maskBase.load(fromByteOffset: my * rowBytes + mx, as: UInt8.self)
+                    guard id != 0 else { continue }
+                    var s = stats[id] ?? (0, 0, 0, 0)
+                    s.count += 1
+                    s.sumX += mx
+                    s.sumY += my
+                    let nx = Float(mx) / Float(maskW), ny = Float(my) / Float(maskH)
+                    if nx > 1 / 3, nx < 2 / 3, ny > 1 / 3, ny < 2 / 3 {
+                        s.centerCount += 1
+                    }
+                    stats[id] = s
+                }
+            }
+            // 种子点落在哪个实例上（屏幕点 → 图像归一化坐标 → 掩码像素）。
+            var seedId: UInt8?
+            if let seed {
+                let norm = CGPoint(x: seed.x / size.width, y: seed.y / size.height)
+                    .applying(displayTransform.inverted())
+                let mx = Int(norm.x * CGFloat(maskW))
+                let my = Int((1 - norm.y) * CGFloat(maskH))
+                if mx >= 0, mx < maskW, my >= 0, my < maskH {
+                    let id = maskBase.load(fromByteOffset: my * rowBytes + mx, as: UInt8.self)
+                    if id != 0 { seedId = id }
+                }
+            }
+            // 选实例：种子点优先，已锁定按质心追踪，其次覆盖准星，再其次最大。
+            var chosenId: UInt8?
+            if let seedId, stats[seedId] != nil {
+                chosenId = seedId
+            } else if let locked = self.lockedCentroid {
+                var bestId: UInt8?
+                var bestDist = Float(60)
+                for (id, s) in stats {
+                    let cx = Float(s.sumX) / Float(max(s.count, 1))
+                    let cy = Float(s.sumY) / Float(max(s.count, 1))
+                    let d = hypot(cx - locked.x, cy - locked.y)
+                    if d < bestDist {
+                        bestDist = d
+                        bestId = id
+                    }
+                }
+                chosenId = bestId
+            }
+            if chosenId == nil {
+                let central = stats.filter { $0.value.centerCount > 0 }
+                chosenId = (central.max(by: { $0.value.centerCount < $1.value.centerCount })
+                    ?? stats.max(by: { $0.value.count < $1.value.count }))?.key
+            }
+            guard let chosenId, stats[chosenId] != nil else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.maskInFlight = false
+                    if let seed {
+                        self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                    }
+                }
+                return
+            }
+            // 第二遍：选中实例的掩码像素反投影成三维点（步长 6，最多 2000 点）。
+            var points: [ArPoint] = []
+            var pointDepths: [Float] = []
+            for my in stride(from: 0, to: maskH, by: 6) {
+                for mx in stride(from: 0, to: maskW, by: 6) {
+                    guard maskBase.load(fromByteOffset: my * rowBytes + mx, as: UInt8.self) == chosenId else { continue }
+                    // 掩码像素（左上原点）→ Vision 归一化（左下原点）→ 屏幕点。
+                    let nx = CGFloat(mx) / CGFloat(maskW), ny = 1 - CGFloat(my) / CGFloat(maskH)
+                    let view = CGPoint(x: nx, y: ny).applying(displayTransform)
+                    let screen = CGPoint(x: view.x * size.width, y: view.y * size.height)
+                    guard let pixel = reticleDepthPixel(screenPoint: screen, viewportSize: size, displayTransform: displayTransform, depthSize: depthSize),
+                          let d = medianDepthAt(Int(pixel.x.rounded()), Int(pixel.y.rounded())),
+                          d >= 0.3, d <= 3.0 else { continue }
+                    points.append(unprojectDepthPoint(pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: d, intrinsics: intrinsics, cameraTransform: camera.transform))
+                    pointDepths.append(d)
+                    if points.count >= 2000 { break }
+                }
+                if points.count >= 2000 { break }
+            }
+            // 深度连续区域提取：去掉与中位深度差 >0.5m 的点（掩码边缘
+            // 漏进来的背景）。
+            if !pointDepths.isEmpty {
+                let sorted = pointDepths.sorted()
+                let median = sorted[sorted.count / 2]
+                points = zip(points, pointDepths).filter { abs($0.1 - median) <= 0.5 }.map { $0.0 }
+            }
+            let chosenStats = stats[chosenId]
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.maskInFlight = false
+                if !points.isEmpty {
+                    let centroid = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count)
+                    let dist = cameraPosition.distance(to: centroid)
+                    self.voxelAccumulator.voxelSize = VoxelAccumulator.voxelSize(forDistance: dist)
+                    self.voxelAccumulator.insert(contentsOf: points)
+                    self.voxelAccumulator.pruneIsolated()
+                    self.maskPointsAt = timestamp
+                    if let s = chosenStats {
+                        self.lockedCentroid = SIMD2<Float>(
+                            Float(s.sumX) / Float(max(s.count, 1)),
+                            Float(s.sumY) / Float(max(s.count, 1)))
+                        self.lockedSize = s.count
+                    }
+                } else if let seed {
+                    self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                }
+            }
+        }
+    }
+
+    /// 深度图 + 置信度图一次加锁读进数组（逐点反复加锁太慢）。
+    /// 没置信度图时全当可靠（老设备兼容）。
+    private func depthArrays(_ depthData: ARDepthData) -> (depths: [Float], confs: [UInt8], width: Int, height: Int)? {
+        let depthMap = depthData.depthMap
+        let width = CVPixelBufferGetWidth(depthMap), height = CVPixelBufferGetHeight(depthMap)
+        guard CVPixelBufferLockBaseAddress(depthMap, .readOnly) == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(depthMap) else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        let stride = CVPixelBufferGetBytesPerRow(depthMap)
+        var depths = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                depths[y * width + x] = base.load(fromByteOffset: y * stride + x * 4, as: Float.self)
+            }
+        }
+        var confs = [UInt8](repeating: UInt8(ARConfidenceLevel.high.rawValue), count: width * height)
+        if let confMap = depthData.confidenceMap,
+           CVPixelBufferLockBaseAddress(confMap, .readOnly) == kCVReturnSuccess {
+            defer { CVPixelBufferUnlockBaseAddress(confMap, .readOnly) }
+            if let cBase = CVPixelBufferGetBaseAddress(confMap) {
+                let cStride = CVPixelBufferGetBytesPerRow(confMap)
+                let cW = CVPixelBufferGetWidth(confMap), cH = CVPixelBufferGetHeight(confMap)
+                for y in 0..<min(height, cH) {
+                    for x in 0..<min(width, cW) {
+                        confs[y * width + x] = cBase.load(fromByteOffset: y * cStride + x, as: UInt8.self)
+                    }
+                }
+            }
+        }
+        return (depths, confs, width, height)
+    }
+
+    // MARK: 深度区域生长（降级路：掩码失败 + 点了屏幕时用）
+
+    private func runRegionGrow(seed: CGPoint, frame: ARFrame, arView: ARView, orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform) {
+        guard frame.timestamp - regionGrowAt > 0.5 else { return }
+        regionGrowAt = frame.timestamp
+        guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth else { return }
+        let camera = frame.camera
+        let size = arView.bounds.size
+        let timestamp = frame.timestamp
+        segmentQueue.async { [weak self] in
+            guard let self else { return }
+            let points = self.regionGrowPoints(seedScreenPoint: seed, viewSize: size, displayTransform: displayTransform, depthData: depthData, camera: camera)
+            guard !points.isEmpty else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.voxelAccumulator.insert(contentsOf: points)
+                self.voxelAccumulator.pruneIsolated()
+                self.maskPointsAt = timestamp
+            }
+        }
+    }
+
+    /// 从种子点出发 BFS：只收深度连续的点（与邻格深度差 ≤6cm、
+    /// 与种子深度差 ≤0.5m）、置信度 ≥ medium、深度 0.3–3m，
+    /// 步长 2 采样、最多 6000 格，反投影成三维点。
+    private func regionGrowPoints(
+        seedScreenPoint: CGPoint, viewSize: CGSize, displayTransform: CGAffineTransform,
+        depthData: ARDepthData, camera: ARCamera
+    ) -> [ArPoint] {
+        guard let arrays = depthArrays(depthData) else { return [] }
+        let (depths, confs, width, height) = arrays
+        let depthSize = CGSize(width: width, height: height)
+        guard let pixel = reticleDepthPixel(screenPoint: seedScreenPoint, viewportSize: viewSize, displayTransform: displayTransform, depthSize: depthSize) else { return [] }
+        let step = 2
+        let gridW = (width + step - 1) / step
+        let gridH = (height + step - 1) / step
+        func depthAtGrid(_ gx: Int, _ gy: Int) -> Float? {
+            let x = gx * step, y = gy * step
+            guard x < width, y < height else { return nil }
+            guard confs[y * width + x] >= UInt8(ARConfidenceLevel.medium.rawValue) else { return nil }
+            let v = depths[y * width + x]
+            guard v.isFinite, v > 0 else { return nil }
+            return v
+        }
+        let sx = Int(pixel.x) / step, sy = Int(pixel.y) / step
+        guard sx >= 0, sx < gridW, sy >= 0, sy < gridH,
+              let seedDepth = depthAtGrid(sx, sy), seedDepth >= 0.3, seedDepth <= 3.0 else { return [] }
+        var seen = [Bool](repeating: false, count: gridW * gridH)
+        var queue: [(Int, Int)] = [(sx, sy)]
+        seen[sy * gridW + sx] = true
+        var cells: [(Int, Int, Float)] = []
+        var head = 0
+        while head < queue.count, cells.count < 6000 {
+            let (gx, gy) = queue[head]
+            head += 1
+            guard let d = depthAtGrid(gx, gy), abs(d - seedDepth) <= 0.5 else { continue }
+            cells.append((gx, gy, d))
+            for (nx, ny) in [(gx + 1, gy), (gx - 1, gy), (gx, gy + 1), (gx, gy - 1)] {
+                guard nx >= 0, nx < gridW, ny >= 0, ny < gridH, !seen[ny * gridW + nx] else { continue }
+                guard let nd = depthAtGrid(nx, ny), abs(nd - d) <= 0.06 else { continue }
+                seen[ny * gridW + nx] = true
+                queue.append((nx, ny))
+            }
+        }
+        let intrinsics = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics, imageSize: camera.imageResolution, depthSize: depthSize)
+        return cells.map { (gx, gy, d) in
+            unprojectDepthPoint(pixelX: Float(gx * step), pixelY: Float(gy * step), depth: d, intrinsics: intrinsics, cameraTransform: camera.transform)
+        }
+    }
+
     // MARK: 每帧评估
 
-    /// 只用新鲜结果（0.5 秒内）：线按三个主方向分组拼长方体；圆在画面
-    /// 中央附近且有杯身边线时按圆柱算（圆柱优先）；都没对上就隐藏。
+    /// OBB 主路（点云融合）→ 轮廓线拼备用路；圆柱（杯子）优先。
+    /// 只用新鲜结果（0.5 秒内）。有效距离 0.3–3m，超出不硬出数。
+    /// 目标丢了 3 秒以上，点云过期清掉（稳定器另有 2 秒保留）。
     private func evaluate(
         frame: ARFrame, arView: ARView, center: CGPoint,
         frontNormal: ArPoint?, cameraPosition: ArPoint
@@ -409,7 +830,30 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         )
         let axes = computeObjectAxes(frontNormal: frontNormal, segments: segments, fallbackForward: forward)
         let groups = groupSegmentsByDirection(segments, axes: axes)
-        let cuboid = assembleCuboid(vertical: groups.vertical, axisA: groups.axisA, axisB: groups.axisB, axes: axes)
+
+        if voxelAccumulator.count > 0 && now - maskPointsAt > 3.0 {
+            voxelAccumulator.clear()
+            obbCandidate = nil
+        }
+
+        // OBB 主路：每 0.15 秒从累积点云重算一次（目标 5–10 次/秒）。
+        if now - lastOBBTime >= 0.15, voxelAccumulator.count >= 4 {
+            lastOBBTime = now
+            var pts = voxelAccumulator.points
+            let planes = supportPlanes(frame: frame, cloud: pts)
+            if let wall = planes.wall {
+                // 贴墙的点（离竖直检测平面 <1.5cm）是墙面，不是物体。
+                pts = pts.filter { abs(simd_dot($0 - wall.0, wall.1)) > 0.015 }
+            }
+            obbCandidate = assembleOBB(points: pts, supportBottomY: planes.bottomY)
+            obbAt = now
+        }
+        let obb: DetectedCuboid? = (now - obbAt < 0.5) ? obbCandidate : nil
+        // 轮廓线拼备用路：OBB 没出来时才用。
+        let lineCuboid: DetectedCuboid? = obb == nil
+            ? assembleCuboid(vertical: groups.vertical, axisA: groups.axisA, axisB: groups.axisB, axes: axes)
+            : nil
+        let cuboid = obb ?? lineCuboid
 
         // 圆柱（杯子）：圆心在画面中央附近（1/4 屏内）才认，避免把
         // 背景里的圆当成杯子。
@@ -428,12 +872,23 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             }
         }
 
-        if let cylinder {
+        func inRange(_ point: ArPoint) -> Bool {
+            let d = simd_length(point - cameraPosition)
+            return d >= 0.3 && d <= 3.0
+        }
+        if let cylinder, inRange(cylinder.center) {
             model.updateCylinder(cylinder, now: now)
-            model.updateCuboid(nil, now: now)
-        } else {
+            model.clearCuboid()
+        } else if let cuboid, inRange(cuboid.center) {
             model.updateCylinder(nil, now: now)
             model.updateCuboid(cuboid, now: now)
+        } else {
+            model.updateCylinder(nil, now: now)
+            model.updateCuboid(nil, now: now)
+            if (cylinder != nil || cuboid != nil), now - lastDistanceHintAt > 2.0 {
+                lastDistanceHintAt = now
+                model.setHint("离 0.3–3 米内再量")
+            }
         }
 
         // 玻璃杯、亮面杯：屏幕上明明拟出了圆，但 1 秒了都没拿到三维圆，
@@ -446,12 +901,41 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
+    /// 支撑平面：点云下方 15cm 内、且不高于点云底面 5cm 的水平检测
+    /// 平面，取最高的那个当底面（底面贴桌面/地面时用它推底高）。
+    /// 墙面：点云里 >20% 的点离某竖直检测平面 <5cm 时，认它是墙。
+    private func supportPlanes(frame: ARFrame, cloud: [ArPoint]) -> (bottomY: Float?, wall: (ArPoint, ArPoint)?) {
+        guard !cloud.isEmpty else { return (nil, nil) }
+        let minY = cloud.map(\.y).min() ?? 0
+        var bottomY: Float?
+        var wall: (ArPoint, ArPoint)?
+        for anchor in frame.anchors.compactMap({ $0 as? ARPlaneAnchor }) {
+            let t = anchor.transform
+            let v = t * SIMD4<Float>(anchor.center.x, anchor.center.y, anchor.center.z, 1)
+            let worldCenter = SIMD3<Float>(v.x, v.y, v.z)
+            if anchor.alignment == .horizontal {
+                let y = worldCenter.y
+                if y <= minY + 0.05 && y >= minY - 0.15 {
+                    bottomY = max(bottomY ?? -Float.greatestFiniteMagnitude, y)
+                }
+            } else if anchor.alignment == .vertical {
+                let n4 = t * SIMD4<Float>(0, 1, 0, 0)
+                let n = SIMD3<Float>(n4.x, n4.y, n4.z).normalized
+                let near = cloud.filter { abs(simd_dot($0 - worldCenter, n)) < 0.05 }.count
+                if near * 5 > cloud.count {
+                    wall = (worldCenter, n)
+                }
+            }
+        }
+        return (bottomY, wall)
+    }
+
     /// 画面中心像素的激光雷达深度梯度法线（±6px 对角线法）。
     private func frontNormalAtCenter(
-        frame: ARFrame, center: CGPoint, viewSize: CGSize,
+        depthData: ARDepthData?, frame: ARFrame, center: CGPoint, viewSize: CGSize,
         displayTransform: CGAffineTransform, cameraPosition: ArPoint
     ) -> ArPoint? {
-        guard let depthData = frame.sceneDepth else { return nil }
+        guard let depthData else { return nil }
         let depthMap = depthData.depthMap
         let depthSize = CGSize(width: CVPixelBufferGetWidth(depthMap), height: CVPixelBufferGetHeight(depthMap))
         guard let pixel = reticleDepthPixel(screenPoint: center, viewportSize: viewSize, displayTransform: displayTransform, depthSize: depthSize) else { return nil }
@@ -499,7 +983,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                let point = projectIfVisible(arView: arView, world: cuboid.center + cuboid.up * (h / 2)) {
                 overlays.append(LabelOverlay(
                     id: "cuboid-hw",
-                    text: "高 \(formatArDistance(Double(h), unit: model.unit)) · 宽 \(formatArDistance(Double(w), unit: model.unit))",
+                    text: "高 \(model.unit.format(meters: h)) · 宽 \(model.unit.format(meters: w))",
                     point: point,
                     tint: .white
                 ))
@@ -508,7 +992,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                let point = projectIfVisible(arView: arView, world: cuboid.center + cuboid.axisB * (d / 2)) {
                 overlays.append(LabelOverlay(
                     id: "cuboid-d",
-                    text: "深 \(formatArDistance(Double(d), unit: model.unit))",
+                    text: "深 \(model.unit.format(meters: d))",
                     point: point,
                     tint: .white
                 ))
@@ -518,7 +1002,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             if let point = projectIfVisible(arView: arView, world: cylinder.center) {
                 overlays.append(LabelOverlay(
                     id: "cylinder-d",
-                    text: "直径 \(formatArDistance(Double(cylinder.diameterMeters), unit: model.unit))",
+                    text: "直径 \(model.unit.format(meters: cylinder.diameterMeters))",
                     point: point,
                     tint: .white
                 ))
@@ -527,7 +1011,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             if let point = projectIfVisible(arView: arView, world: side) {
                 overlays.append(LabelOverlay(
                     id: "cylinder-h",
-                    text: "高 \(formatArDistance(Double(cylinder.heightMeters), unit: model.unit))",
+                    text: "高 \(model.unit.format(meters: cylinder.heightMeters))",
                     point: point,
                     tint: .white
                 ))
@@ -542,10 +1026,25 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         let signature = [
             model.cuboid?.dwellKey ?? "-",
             model.cylinder?.dwellKey ?? "-",
+            String(describing: model.state),
+            (model.cuboid?.estimatedFaces ?? []).map(\.rawValue).sorted().joined(separator: ","),
         ].joined(separator: "|")
         guard signature != lastBuiltSignature else { return }
         lastBuiltSignature = signature
         rebuildScene(arView: arView)
+    }
+
+    /// 线框颜色跟状态走：绿=已稳定，黄=数据不足（请移动手机补充扫描），
+    /// 红=无法可靠测量。没扫到的面只画虚线估算边（琥珀色）。
+    private func stateMaterial() -> UnlitMaterial {
+        switch model.state {
+        case .stable:
+            return UnlitMaterial(color: UIColor(red: 0.3, green: 0.9, blue: 0.4, alpha: 1))
+        case .insufficient, .searching:
+            return UnlitMaterial(color: UIColor(red: 0.95, green: 0.8, blue: 0.2, alpha: 1))
+        case .unreliable:
+            return UnlitMaterial(color: UIColor(red: 0.95, green: 0.3, blue: 0.25, alpha: 1))
+        }
     }
 
     private func rebuildScene(arView: ARView) {
@@ -558,14 +1057,18 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         for child in Array(rootAnchor.children) {
             child.removeFromParent()
         }
-        // 长方体/圆柱线框用绿色，与 AR 尺的白/琥珀/青/紫区分开。
-        let green = UnlitMaterial(color: UIColor(red: 0.3, green: 0.9, blue: 0.4, alpha: 1))
+        let material = stateMaterial()
+        let dashMaterial = UnlitMaterial(color: UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1))
         if let cuboid = model.cuboid {
-            for edge in cuboid.wireframeEdges() {
-                rootAnchor.addChild(lineEntity(from: edge.from, to: edge.to, material: green))
+            for edge in cuboid.wireframeEdgesWithEstimate() {
+                if edge.estimated {
+                    addDashedEdge(rootAnchor: rootAnchor, from: edge.from, to: edge.to, material: dashMaterial)
+                } else {
+                    rootAnchor.addChild(lineEntity(from: edge.from, to: edge.to, material: material))
+                }
             }
             for edge in cuboid.wireframeEdges() {
-                rootAnchor.addChild(sphereEntity(at: edge.from, radius: 0.005, material: green))
+                rootAnchor.addChild(sphereEntity(at: edge.from, radius: 0.005, material: material))
             }
         }
         if let cylinder = model.cylinder {
@@ -579,19 +1082,33 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             for i in 1...steps {
                 let angle = Float(i) / Float(steps) * 2 * Float.pi
                 let point = cylinder.center + (u * cos(angle) + v * sin(angle)) * cylinder.radius
-                rootAnchor.addChild(lineEntity(from: prev, to: point, material: green))
+                rootAnchor.addChild(lineEntity(from: prev, to: point, material: material))
                 prev = point
             }
             rootAnchor.addChild(lineEntity(
                 from: cylinder.center - u * cylinder.radius,
-                to: cylinder.center + u * cylinder.radius, material: green
+                to: cylinder.center + u * cylinder.radius, material: material
             ))
             for i in 0..<4 {
                 let angle = Float(i) * Float.pi / 2
                 let rim = cylinder.center + (u * cos(angle) + v * sin(angle)) * cylinder.radius
-                rootAnchor.addChild(lineEntity(from: rim, to: rim - up * cylinder.heightMeters, material: green))
+                rootAnchor.addChild(lineEntity(from: rim, to: rim - up * cylinder.heightMeters, material: material))
             }
-            rootAnchor.addChild(sphereEntity(at: cylinder.center, radius: 0.006, material: green))
+            rootAnchor.addChild(sphereEntity(at: cylinder.center, radius: 0.006, material: material))
+        }
+    }
+
+    /// 虚线边：8 段里画第 0、2、4、6 段，估算的边一眼能看出来。
+    private func addDashedEdge(rootAnchor: AnchorEntity, from: ArPoint, to: ArPoint, material: UnlitMaterial) {
+        let total = to - from
+        let length = simd_length(total)
+        guard length > 0.01 else { return }
+        let dir = total.normalized
+        let segments = 8
+        for i in stride(from: 0, to: segments, by: 2) {
+            let a = from + dir * (length * Float(i) / Float(segments))
+            let b = from + dir * (length * Float(i + 1) / Float(segments))
+            rootAnchor.addChild(lineEntity(from: a, to: b, material: material))
         }
     }
 

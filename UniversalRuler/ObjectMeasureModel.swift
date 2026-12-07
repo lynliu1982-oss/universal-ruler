@@ -4,21 +4,304 @@ import simd
 
 // MARK: - 视觉识别物体尺寸（单独模块，不复用 AR 尺的自动识别）
 //
-// 思路（用户 2026-12-07 定）：用线识别物体长宽高的横截面，再拼成立方体。
-// 1. 检出物体的边缘线（Vision 轮廓 → 折线简化成线段），按三个主方向
-//    分组（竖直 = 高；另外两个水平方向 = 长、宽）。
-// 2. 每个方向的线对应一个横截面：正面一组线拼出高×宽截面，侧面一组
-//    线拼出高×深截面，三个截面合起来就是长方体。
-// 3. 线在画面里没有尺寸，真实长度靠激光雷达深度（角点反投影成三维点）。
-// 4. 看不见的边按直角关系从可见边推，但推不出来的不硬编：正对着拍、
-//    某个方向一组线都没有时，那个数就不出，提示斜一点拍。
-// 局限：轮廓要跟背景有明显边界才认得出来；背面、椅腿这些看不见的
-// 部分靠可见边推，精度不如平面图形；光线暗、地面反光、物体贴墙时
-// 误差会大。
-// 不规则形状不做（用户 2026-12-07 定：构建 16 只做矩形和圆形自动识别
-// + 这个长方体模块）；椅子绕着扫算高宽深不做（同日定：先不进代码）。
+// 构建 20（按 ChatGPT《iOS物体测量方案》重做）：主路不再是“轮廓找线、
+// 按三方向分组拼截面”，改成前景分割 + 点云融合 + 重力约束 OBB。
+// 1. VNGenerateForegroundInstanceMaskRequest 前景实例分割（任意显著
+//    物体，不依赖类别），优先覆盖准星的实例，跨帧按质心追踪锁定，
+//    锁定后不因手机移动自动切换目标；分割失败退到轮廓线拼长方体。
+// 2. 掩码像素经激光雷达深度反投影成三维点云（深度 0.3–3m、置信度
+//    ≥ medium 才要），深度连续区域提取 + 体素降采样（3–10mm 自适应，
+//    体素哈希存点、上限 20000 防内存无限增长）+ 孤立噪点去除，
+//    只保留目标主区域；椅背、椅腿、杯把手是连续体素柱，不会误删；
+//    贴墙的点（离竖直检测平面 <1.5cm）当墙面剔掉，不把墙量进去。
+// 3. 重力约束 OBB：点云投影到水平 XZ 平面 → 二维凸包（Andrew 单调链）
+//    → 旋转卡尺最小面积矩形 → 顶底沿垂直方向延伸成盒；默认水平较长边
+//    为宽、较短边为深、垂直为高；底面贴桌面/地面时用支撑平面推底高。
+// 4. 多角度融合：点云在世界坐标系里跨帧累积，不再单帧覆盖重写；
+//    按六面置信度提示补扫方向（顶面/背面/侧面）；背面没扫到的面只画
+//    虚线估算边、标“估算”，绝不写成已确认的精确数。
+// 5. 稳定：尺寸波动 ≤1cm 持续 1.5 秒才算稳（绿），否则黄（数据不足，
+//    请移动手机补充扫描）；目标暂时丢失保留 2 秒；六个面各自算置信度。
+// 6. 备用与手动：Vision+LiDAR → 深度区域生长 → 平面交线/边缘拟合
+//    （轮廓线拼）→ 点一下指定目标 → 手动调长/宽/高（步进 1cm）。
+// 7. 体积：长方体 长×宽×高、圆柱 πr²h，底部显示（m³）；单位本地循环
+//    厘米→米→英寸→英尺，不改共享 RulerUnit。
+// 保留的好规矩：小于 5cm 不认；深度置信度过滤；内参缩放到深度图；
+// 玻璃杯/亮面反光测不准时提示不硬出数；看不见的维不编精确数。
 
-// MARK: 折线简化
+// MARK: - 物体模块本地单位（不改共享 RulerUnit）
+
+/// 物体模块自己的单位循环：厘米 → 米 → 英寸 → 英尺。
+enum ObjectUnit: String, CaseIterable, Equatable {
+    case cm, m, inch, foot
+
+    var label: String {
+        switch self {
+        case .cm: return "厘米"
+        case .m: return "米"
+        case .inch: return "英寸"
+        case .foot: return "英尺"
+        }
+    }
+
+    func next() -> ObjectUnit {
+        switch self {
+        case .cm: return .m
+        case .m: return .inch
+        case .inch: return .foot
+        case .foot: return .cm
+        }
+    }
+
+    /// 长度格式化（米 → 当前单位）。
+    func format(meters: Float) -> String {
+        switch self {
+        case .cm: return String(format: "%.1f 厘米", meters * 100)
+        case .m: return String(format: "%.2f 米", meters)
+        case .inch: return String(format: "%.1f 英寸", meters * 39.3701)
+        case .foot: return String(format: "%.2f 英尺", meters * 3.28084)
+        }
+    }
+}
+
+/// 体积一律按 m³ 显示（方案示例：0.1836 m³），太小才用 cm³。
+func formatObjectVolume(cubicMeters: Float) -> String {
+    if cubicMeters >= 0.001 {
+        return String(format: "体积 %.4f m³", cubicMeters)
+    }
+    return String(format: "体积 %.0f cm³", cubicMeters * 1_000_000)
+}
+
+// MARK: - 六个面
+
+enum ObjectFace: String, CaseIterable, Hashable {
+    case top, bottom, front, back, left, right
+
+    var label: String {
+        switch self {
+        case .top: return "顶面"
+        case .bottom: return "底面"
+        case .front: return "正面"
+        case .back: return "背面"
+        case .left: return "左侧面"
+        case .right: return "右侧面"
+        }
+    }
+}
+
+/// 六面置信度（0–1）：每面按落到该面的点云数量算（30 个点以上算满）。
+/// 不是测量准确率，只是“这面有没有扫到”的覆盖度。
+struct FaceConfidence {
+    var top: Float = 0
+    var bottom: Float = 0
+    var front: Float = 0
+    var back: Float = 0
+    var left: Float = 0
+    var right: Float = 0
+
+    static let empty = FaceConfidence()
+
+    func confidence(for face: ObjectFace) -> Float {
+        switch face {
+        case .top: return top
+        case .bottom: return bottom
+        case .front: return front
+        case .back: return back
+        case .left: return left
+        case .right: return right
+        }
+    }
+
+    /// 置信度 <0.35 的面算“没扫到”，画虚线估算边。
+    var estimatedFaces: Set<ObjectFace> {
+        var out = Set<ObjectFace>()
+        for face in ObjectFace.allCases where confidence(for: face) < 0.35 {
+            out.insert(face)
+        }
+        return out
+    }
+}
+
+/// 点云按离哪个面最近，给六个面计分；底面有支撑平面推定时至少 0.9。
+/// 纯函数，可测试。
+func faceConfidences(points: [ArPoint], cuboid: DetectedCuboid, supportBottom: Bool) -> FaceConfidence {
+    guard let h = cuboid.heightMeters, let w = cuboid.widthMeters, let d = cuboid.depthMeters else {
+        return .empty
+    }
+    var counts: [ObjectFace: Int] = [:]
+    let halfH = max(h / 2, 0.001), halfW = max(w / 2, 0.001), halfD = max(d / 2, 0.001)
+    for p in points {
+        let o = p - cuboid.center
+        let x = simd_dot(o, cuboid.axisA) / halfW
+        let y = simd_dot(o, cuboid.up) / halfH
+        let z = simd_dot(o, cuboid.axisB) / halfD
+        let ax = abs(x), ay = abs(y), az = abs(z)
+        if ay >= ax && ay >= az {
+            counts[y > 0 ? .top : .bottom, default: 0] += 1
+        } else if ax >= az {
+            counts[x > 0 ? .right : .left, default: 0] += 1
+        } else {
+            counts[z > 0 ? .front : .back, default: 0] += 1
+        }
+    }
+    func conf(_ n: Int) -> Float { min(1, Float(n) / 30) }
+    var out = FaceConfidence(
+        top: conf(counts[.top] ?? 0), bottom: conf(counts[.bottom] ?? 0),
+        front: conf(counts[.front] ?? 0), back: conf(counts[.back] ?? 0),
+        left: conf(counts[.left] ?? 0), right: conf(counts[.right] ?? 0))
+    if supportBottom {
+        out.bottom = max(out.bottom, 0.9)
+    }
+    return out
+}
+
+// MARK: - 凸包 + 旋转卡尺（重力约束 OBB 的水平部分）
+
+/// 二维凸包（Andrew 单调链）：去重、按 x 再 y 排序，上下链各一遍。
+/// 共线中间点去掉（叉积 ≤0 就弹）。纯函数，可测试。
+func convexHull2D(_ points: [SIMD2<Float>]) -> [SIMD2<Float>] {
+    let pts = Array(Set(points)).sorted { $0.x < $1.x || ($0.x == $1.x && $0.y < $1.y) }
+    guard pts.count > 2 else { return pts }
+    func cross(_ o: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
+        (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+    }
+    var lower: [SIMD2<Float>] = []
+    for p in pts {
+        while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 {
+            lower.removeLast()
+        }
+        lower.append(p)
+    }
+    var upper: [SIMD2<Float>] = []
+    for p in pts.reversed() {
+        while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 {
+            upper.removeLast()
+        }
+        upper.append(p)
+    }
+    lower.removeLast()
+    upper.removeLast()
+    return lower + upper
+}
+
+struct MinAreaRect {
+    let center: SIMD2<Float>
+    /// 较长边的方向（单位向量）。
+    let axisA: SIMD2<Float>
+    /// 较短边的方向（与 axisA 垂直）。
+    let axisB: SIMD2<Float>
+    let length: Float
+    let width: Float
+}
+
+/// 旋转卡尺最小面积矩形：每条凸包边当一个候选方向，把全部点投影到
+/// 该方向及其垂线方向上求面积，取最小。纯函数，可测试。
+func minAreaRect(_ hull: [SIMD2<Float>]) -> MinAreaRect? {
+    guard hull.count >= 3 else { return nil }
+    var best: MinAreaRect?
+    var bestArea = Float.greatestFiniteMagnitude
+    for i in hull.indices {
+        let a = hull[i], b = hull[(i + 1) % hull.count]
+        let edge = b - a
+        guard simd_length(edge) > 1e-6 else { continue }
+        let u = simd_normalize(edge)
+        let v = SIMD2<Float>(-u.y, u.x)
+        var minU = Float.greatestFiniteMagnitude, maxU = -Float.greatestFiniteMagnitude
+        var minV = Float.greatestFiniteMagnitude, maxV = -Float.greatestFiniteMagnitude
+        for p in hull {
+            let pu = simd_dot(p, u), pv = simd_dot(p, v)
+            minU = min(minU, pu); maxU = max(maxU, pu)
+            minV = min(minV, pv); maxV = max(maxV, pv)
+        }
+        let lenU = maxU - minU, lenV = maxV - minV
+        let area = lenU * lenV
+        guard area < bestArea else { continue }
+        bestArea = area
+        let c = u * ((minU + maxU) / 2) + v * ((minV + maxV) / 2)
+        if lenU >= lenV {
+            best = MinAreaRect(center: c, axisA: u, axisB: v, length: lenU, width: lenV)
+        } else {
+            best = MinAreaRect(center: c, axisA: v, axisB: u, length: lenV, width: lenU)
+        }
+    }
+    return best
+}
+
+// MARK: - 体素累积（点云融合）
+
+struct VoxelKey: Hashable {
+    let x: Int
+    let y: Int
+    let z: Int
+}
+
+/// 体素哈希累积点云：同一体素内的点取均值，多角度扫同一处不重复占
+/// 内存；上限 20000 个体素，满了不再收新体素。纯逻辑，可测试。
+struct VoxelAccumulator {
+    /// 体素边长（米）。方案区间 3–10mm：近处 5mm、远处 10mm。
+    var voxelSize: Float = 0.01
+    static let maxVoxels = 20000
+
+    private(set) var voxels: [VoxelKey: ArPoint] = [:]
+    private var counts: [VoxelKey: Int] = [:]
+
+    var count: Int { voxels.count }
+    var points: [ArPoint] { Array(voxels.values) }
+
+    static func voxelSize(forDistance meters: Float) -> Float {
+        meters < 0.8 ? 0.005 : 0.01
+    }
+
+    func key(for p: ArPoint) -> VoxelKey {
+        VoxelKey(
+            x: Int(floor(p.x / voxelSize)),
+            y: Int(floor(p.y / voxelSize)),
+            z: Int(floor(p.z / voxelSize)))
+    }
+
+    mutating func insert(_ p: ArPoint) {
+        let k = key(for: p)
+        if let old = voxels[k], let n = counts[k] {
+            voxels[k] = (old * Float(n) + p) / Float(n + 1)
+            counts[k] = n + 1
+        } else {
+            guard voxels.count < Self.maxVoxels else { return }
+            voxels[k] = p
+            counts[k] = 1
+        }
+    }
+
+    mutating func insert(contentsOf points: [ArPoint]) {
+        for p in points { insert(p) }
+    }
+
+    mutating func clear() {
+        voxels.removeAll()
+        counts.removeAll()
+    }
+
+    /// 孤立噪点去除：删掉 26 邻域里没有任何邻居体素的单点体素。
+    /// 椅腿、杯把手是连续的体素柱，邻域里有邻居，不会被删。
+    mutating func pruneIsolated() {
+        let keys = Set(voxels.keys)
+        voxels = voxels.filter { (k, _) in
+            for dx in -1...1 {
+                for dy in -1...1 {
+                    for dz in -1...1 {
+                        if dx == 0 && dy == 0 && dz == 0 { continue }
+                        if keys.contains(VoxelKey(x: k.x + dx, y: k.y + dy, z: k.z + dz)) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        counts = counts.filter { voxels[$0.key] != nil }
+    }
+}
+
+// MARK: 折线简化（轮廓线拼长方体备用路用，构建 16 原样保留）
 
 /// 折线简化（Douglas–Peucker）：轮廓点太多时压成少数几个拐点，
 /// 相邻拐点连起来就是边缘线。tolerance 用屏幕点数。纯函数，可测试。
@@ -73,7 +356,7 @@ func contourSegments(_ points: [CGPoint], tolerance: CGFloat = 4, minLengthPoint
     return segments
 }
 
-// MARK: 三个主方向
+// MARK: 三个主方向（轮廓线拼长方体备用路用，构建 16 原样保留）
 
 /// 物体的三个主方向：up（竖直 = 高）、axisA（正面横向 = 宽）、
 /// axisB（深度方向，与 up、axisA 正交）。
@@ -189,6 +472,18 @@ func axisExtent(segments: [ArSegment], axis: ArPoint) -> Float? {
 
 // MARK: 长方体
 
+/// 长方体从哪条路来的：掩码点云 OBB 主路 / 轮廓线拼备用路 / 手动调整。
+enum CuboidSource: Equatable {
+    case maskOBB
+    case lineFallback
+    case manual
+}
+
+/// 手动调整改哪个维。
+enum CuboidDimension {
+    case height, width, depth
+}
+
 /// 长方体测量结果：三个数都可能缺（没看到那个方向的线）。
 /// 缺的数界面显示“斜一点拍才能量”，绝不编数。
 /// 整体太小（三个数里最大的 <5cm）时整个物体不认，返回 nil。
@@ -200,6 +495,11 @@ struct DetectedCuboid {
     let heightMeters: Float?
     let widthMeters: Float?
     let depthMeters: Float?
+    /// 六面置信度（OBB 主路填，线拼备用路为空）。
+    var faceConfidence: FaceConfidence = .empty
+    /// 没扫到的面（置信度 <0.35）：这些面上的边画虚线、标“估算”。
+    var estimatedFaces: Set<ObjectFace> = []
+    let source: CuboidSource
 
     var maxDimensionMeters: Float {
         [heightMeters, widthMeters, depthMeters].compactMap { $0 }.max() ?? 0
@@ -207,6 +507,12 @@ struct DetectedCuboid {
 
     var isComplete: Bool {
         heightMeters != nil && widthMeters != nil && depthMeters != nil
+    }
+
+    /// 外包体积（m³）：三个数齐了才算。
+    var volumeCubicMeters: Float? {
+        guard let h = heightMeters, let w = widthMeters, let d = depthMeters else { return nil }
+        return h * w * d
     }
 
     /// 停留键：中心 + 三个数取整到厘米。
@@ -230,43 +536,78 @@ struct DetectedCuboid {
         return true
     }
 
-    /// 线框边：缺失的维按 0 算，只画能量到的面（正对着拍只有高×宽
-    /// 的正面；斜着拍三面全有时画完整 12 条边）。
-    func wireframeEdges() -> [(from: ArPoint, to: ArPoint)] {
+    /// 手动调整：某维 ±1cm（步进），中心不动，来源记手动。
+    func withAdjusted(dimension: CuboidDimension, delta: Float) -> DetectedCuboid {
+        let h: Float?
+        let w: Float?
+        let d: Float?
+        switch dimension {
+        case .height:
+            h = max(0.01, (heightMeters ?? 0) + delta); w = widthMeters; d = depthMeters
+        case .width:
+            h = heightMeters; w = max(0.01, (widthMeters ?? 0) + delta); d = depthMeters
+        case .depth:
+            h = heightMeters; w = widthMeters; d = max(0.01, (depthMeters ?? 0) + delta)
+        }
+        return DetectedCuboid(
+            center: center, up: up, axisA: axisA, axisB: axisB,
+            heightMeters: h, widthMeters: w, depthMeters: d,
+            faceConfidence: faceConfidence, estimatedFaces: estimatedFaces, source: .manual)
+    }
+
+    /// 8 个角点：y=高，x=宽（axisA），z=深（axisB）。
+    func corners() -> [ArPoint] {
         let h = (heightMeters ?? 0) / 2
         let w = (widthMeters ?? 0) / 2
         let d = (depthMeters ?? 0) / 2
         func corner(_ sy: Float, _ sx: Float, _ sz: Float) -> ArPoint {
             center + up * (sy * h) + axisA * (sx * w) + axisB * (sz * d)
         }
-        // 8 个角点：y=高，x=宽，z=深。
-        let c000 = corner(-1, -1, -1), c001 = corner(-1, -1, 1)
-        let c010 = corner(-1, 1, -1), c011 = corner(-1, 1, 1)
-        let c100 = corner(1, -1, -1), c101 = corner(1, -1, 1)
-        let c110 = corner(1, 1, -1), c111 = corner(1, 1, 1)
-        var edges: [(ArPoint, ArPoint)] = []
-        // 前后面（高×宽）：宽已知时画。
-        if widthMeters != nil, heightMeters != nil {
-            edges += [(c000, c010), (c010, c110), (c110, c100), (c100, c000)]
+        return [
+            corner(-1, -1, -1), corner(-1, -1, 1),
+            corner(-1, 1, -1), corner(-1, 1, 1),
+            corner(1, -1, -1), corner(1, -1, 1),
+            corner(1, 1, -1), corner(1, 1, 1),
+        ]
+    }
+
+    /// 线框边：缺失的维按 0 算，只画能量到的面（正对着拍只有高×宽
+    /// 的正面；斜着拍三面全有时画完整 12 条边）。
+    func wireframeEdges() -> [(from: ArPoint, to: ArPoint)] {
+        wireframeEdgesWithEstimate().map { ($0.from, $0.to) }
+    }
+
+    /// 线框边 + 该边是不是估算边：边两边的面都没扫到（置信度 <0.35）
+    /// 时才算估算边；只要有一边的面扫到了，边的位置就是实测的。
+    /// 12 条边按角点下标：0:(−,−,−) 1:(−,−,+) 2:(−,+,−) 3:(−,+,+)
+    /// 4:(+,−,−) 5:(+,−,+) 6:(+,+,−) 7:(+,+,+)。
+    func wireframeEdgesWithEstimate() -> [(from: ArPoint, to: ArPoint, estimated: Bool)] {
+        let c = corners()
+        // 每条边 + 它两边的面：顶/底边是（顶或底 + 一个侧面），竖边是（两个侧面）。
+        let edges: [(Int, Int, ObjectFace, ObjectFace)] = [
+            (0, 2, .bottom, .back), (2, 3, .bottom, .right), (3, 1, .bottom, .front), (1, 0, .bottom, .left),
+            (4, 6, .top, .back), (6, 7, .top, .right), (7, 5, .top, .front), (5, 4, .top, .left),
+            (0, 4, .back, .left), (2, 6, .back, .right), (1, 5, .front, .left), (3, 7, .front, .right),
+        ]
+        var out: [(ArPoint, ArPoint, Bool)] = []
+        for (a, b, f1, f2) in edges {
+            // 缺失的维不画：该边在缺失维上没有跨度时跳过（与旧版
+            // wireframeEdges 的画法一致：高/宽/深缺一面就少画）。
+            if heightMeters == nil && (a >= 4) != (b >= 4) { continue }
+            if widthMeters == nil && ((a & 2) != (b & 2)) { continue }
+            if depthMeters == nil && ((a & 1) != (b & 1)) { continue }
+            let estimated = estimatedFaces.contains(f1) && estimatedFaces.contains(f2)
+            out.append((c[a], c[b], estimated))
         }
-        // 侧面（高×深）：深已知时画。
-        if depthMeters != nil, heightMeters != nil {
-            edges += [(c000, c001), (c001, c101), (c101, c100)]
-            if widthMeters != nil {
-                edges += [(c010, c011), (c011, c111), (c111, c110)]
-            }
-        }
-        // 顶底连线：三面全有时补齐。
-        if isComplete {
-            edges += [(c001, c011), (c101, c111)]
-        }
-        return edges
+        // 旧版画法里“前后面只在宽高齐时画、侧面只在深高齐时画”：
+        // 上面的按维跳过已等价覆盖（缺宽时左右边不画、缺深时前后边不画）。
+        return out
     }
 }
 
-/// 三个截面拼长方体：每组线段沿各自方向轴的跨度就是那个维度的长度。
-/// 某组没有线、或跨度 <1cm，那个数记缺（不硬编）；三个数里最大的
-/// <5cm 时整个物体不认，返回 nil。中心取三组端点的包围盒中心。
+/// 三个截面拼长方体（备用路）：每组线段沿各自方向轴的跨度就是那个
+/// 维度的长度。某组没有线、或跨度 <1cm，那个数记缺（不硬编）；三个数
+/// 里最大的 <5cm 时整个物体不认，返回 nil。中心取三组端点的包围盒中心。
 func assembleCuboid(
     vertical: [ArSegment], axisA: [ArSegment], axisB: [ArSegment], axes: ObjectAxes
 ) -> DetectedCuboid? {
@@ -297,8 +638,44 @@ func assembleCuboid(
     }
     return DetectedCuboid(
         center: center, up: axes.up, axisA: axes.axisA, axisB: axes.axisB,
-        heightMeters: height, widthMeters: width, depthMeters: depth
+        heightMeters: height, widthMeters: width, depthMeters: depth, source: .lineFallback
     )
+}
+
+/// 重力约束 OBB（主路）：点云投影到水平 XZ 平面 → 凸包 → 旋转卡尺
+/// 最小面积矩形 → 顶底沿垂直方向延伸成盒。水平较长边为宽、较短边为深。
+/// 底面贴支撑平面（桌面/地面）3cm 内时，底高用支撑平面推。
+/// 点太少（<4）、高度 <1cm、最大维 <5cm 时不认，返回 nil。
+/// 纯函数，可测试。
+func assembleOBB(points: [ArPoint], supportBottomY: Float?) -> DetectedCuboid? {
+    guard points.count >= 4 else { return nil }
+    let xz = points.map { SIMD2<Float>($0.x, $0.z) }
+    let hull = convexHull2D(xz)
+    guard let rect = minAreaRect(hull) else { return nil }
+    var minY = Float.greatestFiniteMagnitude
+    var maxY = -Float.greatestFiniteMagnitude
+    for p in points {
+        minY = min(minY, p.y)
+        maxY = max(maxY, p.y)
+    }
+    if let bottom = supportBottomY, abs(minY - bottom) <= 0.03 {
+        minY = bottom
+    }
+    let height = maxY - minY
+    guard height >= 0.01 else { return nil }
+    let maxDim = max(rect.length, rect.width, height)
+    guard maxDim >= kAutoDetectMinSizeMeters else { return nil }
+    let axisA = SIMD3<Float>(rect.axisA.x, 0, rect.axisA.y).normalized
+    let axisB = SIMD3<Float>(rect.axisB.x, 0, rect.axisB.y).normalized
+    let center = SIMD3<Float>(rect.center.x, (minY + maxY) / 2, rect.center.y)
+    var cuboid = DetectedCuboid(
+        center: center, up: SIMD3<Float>(0, 1, 0), axisA: axisA, axisB: axisB,
+        heightMeters: height, widthMeters: rect.length, depthMeters: rect.width,
+        source: .maskOBB)
+    let conf = faceConfidences(points: points, cuboid: cuboid, supportBottom: supportBottomY != nil)
+    cuboid.faceConfidence = conf
+    cuboid.estimatedFaces = conf.estimatedFaces
+    return cuboid
 }
 
 // MARK: 圆柱（杯子）
@@ -317,6 +694,8 @@ struct DetectedCylinder {
     /// 深度按杯口直径算（单视角假设）。
     var depthMeters: Float { diameterMeters }
     var areaSquareMeters: Double { Double.pi * Double(radius * radius) }
+    /// 外包体积 πr²h（m³）。
+    var volumeCubicMeters: Float { Float.pi * radius * radius * heightMeters }
 
     /// 停留键：圆心 + 半径 + 高取整到厘米。
     var dwellKey: String {
@@ -347,51 +726,175 @@ func measureCylinder(
     return DetectedCylinder(center: circle.center, radius: circle.radius, heightMeters: height, up: axis)
 }
 
+// MARK: - 稳定器：1.5 秒确认 + 丢失保留 2 秒
+
+/// 连续稳定确认 1.5 秒（与锚点比，尺寸波动 ≤1cm 才算稳），目标暂时
+/// 丢失保留 2 秒（2 秒内回来继续显示，不闪）。纯逻辑，可测试。
+struct ObjectStabilizer {
+    static let stableSeconds: TimeInterval = 1.5
+    static let lossRetentionSeconds: TimeInterval = 2.0
+    static let toleranceMeters: Float = 0.01
+
+    private(set) var shown: DetectedCuboid?
+    private(set) var isStable = false
+
+    private var anchor: DetectedCuboid?
+    private var stableSince: TimeInterval?
+    private var lastSeenAt: TimeInterval = 0
+    private var held = false
+
+    /// 返回（当前显示的长方体，是否已稳定）。
+    mutating func update(candidate: DetectedCuboid?, now: TimeInterval) -> (DetectedCuboid?, Bool) {
+        guard let candidate else {
+            if held { return (shown, isStable) }
+            if now - lastSeenAt < Self.lossRetentionSeconds {
+                return (shown, isStable)
+            }
+            shown = nil
+            isStable = false
+            anchor = nil
+            stableSince = nil
+            return (nil, false)
+        }
+        held = false
+        lastSeenAt = now
+        if let a = anchor, a.isSameAs(candidate, tolerance: Self.toleranceMeters) {
+            // 仍在锚点 1cm 内，计时继续。
+        } else {
+            anchor = candidate
+            stableSince = now
+            isStable = false
+        }
+        shown = candidate
+        if let since = stableSince, now - since >= Self.stableSeconds {
+            isStable = true
+        }
+        return (shown, isStable)
+    }
+
+    /// 手动调整后直接锁定显示（不再等 1.5 秒），丢失也不隐藏，
+    /// 直到下一次自动候选进来或 resetScan。
+    mutating func force(_ cuboid: DetectedCuboid) {
+        shown = cuboid
+        anchor = cuboid
+        isStable = true
+        stableSince = nil
+        held = true
+    }
+
+    mutating func reset() {
+        shown = nil
+        isStable = false
+        anchor = nil
+        stableSince = nil
+        lastSeenAt = 0
+        held = false
+    }
+}
+
 // MARK: - ObjectMeasureModel：视觉识别会话状态机
+
+/// 测量状态：搜索中 / 数据不足（黄）/ 已稳定（绿）/ 无法可靠测量（红）。
+enum ObjectMeasureState {
+    case searching
+    case insufficient
+    case stable
+    case unreliable
+}
 
 /// 视觉识别物体尺寸的会话状态（ObservableObject）。
 /// 圆柱优先：杯口圆 + 杯身边线都对得上时显示圆柱，否则显示长方体；
-/// 两者都没有时什么都不显示。停留 0.5 秒才显示，抖一下不跳数字。
+/// 两者都没有时什么都不显示。长方体要尺寸波动 ≤1cm 持续 1.5 秒才变绿，
+/// 之前是黄（数据不足，请移动手机补充扫描）；目标丢失保留 2 秒。
 final class ObjectMeasureModel: ObservableObject {
-    @Published var unit: RulerUnit = .cm
+    @Published var unit: ObjectUnit = .cm
     @Published private(set) var cuboid: DetectedCuboid?
     @Published private(set) var cylinder: DetectedCylinder?
     @Published private(set) var labelOverlays: [LabelOverlay] = []
     /// 提示（比如玻璃杯面反光测不准）；2.5 秒后自动消失。
     @Published private(set) var hint: String?
+    @Published private(set) var state: ObjectMeasureState = .searching
+    /// 补扫提示：按六面置信度算（顶面/背面/侧面哪个没扫到）。
+    @Published private(set) var scanGuidance: String?
+    /// 点一下指定的目标（屏幕坐标，协调器读到后用来做区域生长并锁定）。
+    @Published private(set) var tapSeed: CGPoint?
 
-    private var cuboidDwell = AutoDetectDwell()
+    private var stabilizer = ObjectStabilizer()
     private var cylinderDwell = AutoDetectDwell()
     private var hintToken = 0
 
     func toggleUnit() {
-        unit = unit == .cm ? .inch : .cm
+        unit = unit.next()
     }
 
     func updateCuboid(_ candidate: DetectedCuboid?, now: TimeInterval) {
-        guard let candidate else {
-            cuboidDwell.reset()
-            hideCuboid()
+        let (shown, stable) = stabilizer.update(candidate: candidate, now: now)
+        cuboid = shown
+        guard let shown else {
+            state = .searching
+            scanGuidance = nil
             return
         }
-        if cuboidDwell.currentKey != candidate.dwellKey {
-            hideCuboid()
-        }
-        if cuboidDwell.update(key: candidate.dwellKey, now: now) {
-            if let current = cuboid, current.isSameAs(candidate) {
-                if !current.isSameAs(candidate, tolerance: 0.01) {
-                    cuboid = candidate
-                }
-            } else {
-                cuboid = candidate
-            }
-        }
+        state = stable ? .stable : .insufficient
+        scanGuidance = guidance(for: shown)
     }
 
-    private func hideCuboid() {
-        if cuboid != nil {
-            cuboid = nil
+    /// 按六面置信度给补扫方向：顶面没扫到 → 移高一点；背面没扫到 →
+    /// 绕到另一侧；侧面没扫到 → 斜一点拍。线拼备用路没有置信度时，
+    /// 缺维就按老文案提示斜一点拍。
+    private func guidance(for cuboid: DetectedCuboid) -> String? {
+        if cuboid.source == .maskOBB {
+            if cuboid.faceConfidence.top < 0.35 { return "移高一点，扫一下顶面" }
+            if cuboid.faceConfidence.back < 0.35 { return "绕到另一侧，扫一下背面" }
+            if cuboid.faceConfidence.left < 0.35 || cuboid.faceConfidence.right < 0.35 {
+                return "斜一点拍，让侧面露出来"
+            }
+            return nil
         }
+        if !cuboid.isComplete { return "只量到一部分，斜一点拍才能量全" }
+        return nil
+    }
+
+    /// 距离不在 0.3–3m 有效区间、或深度不可靠：标红，不硬出数。
+    func setUnreliable(_ text: String) {
+        state = .unreliable
+        setHint(text)
+    }
+
+    /// 点一下指定目标：协调器读到后清空点云重锁该物体。
+    func setTapSeed(_ point: CGPoint) {
+        tapSeed = point
+    }
+
+    func clearTapSeed() {
+        tapSeed = nil
+    }
+
+    /// 手动修正：某维 ±1cm，改完直接锁定显示，体积跟着重算。
+    func adjust(dimension: CuboidDimension, delta: Float) {
+        guard let current = cuboid else { return }
+        let adjusted = current.withAdjusted(dimension: dimension, delta: delta)
+        stabilizer.force(adjusted)
+        cuboid = adjusted
+        state = .stable
+        scanGuidance = "已手动调整，可继续微调"
+    }
+
+    /// 圆柱显示时立刻清掉长方体（不等稳定器 2 秒保留），避免两套线框叠画。
+    func clearCuboid() {
+        stabilizer.reset()
+        cuboid = nil
+        scanGuidance = nil
+    }
+
+    /// 重新测量：清空稳定器与显示，协调器同时清空点云。
+    func resetScan() {
+        stabilizer.reset()
+        cuboid = nil
+        cylinder = nil
+        state = .searching
+        scanGuidance = nil
+        tapSeed = nil
     }
 
     func updateCylinder(_ candidate: DetectedCylinder?, now: TimeInterval) {
@@ -411,6 +914,7 @@ final class ObjectMeasureModel: ObservableObject {
             } else {
                 cylinder = candidate
             }
+            state = .stable
         }
     }
 

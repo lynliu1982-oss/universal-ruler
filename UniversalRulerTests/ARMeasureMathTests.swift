@@ -1065,4 +1065,163 @@ final class ARMeasureMathTests: XCTestCase {
         stability.add(ArPoint(0.1, 0, 0))
         XCTAssertFalse(stability.isStable)
     }
+
+    // MARK: - 构建 20：前景分割 + 点云融合 + 重力约束 OBB
+
+    func testConvexHull2D() {
+        // 正方形 + 内部点 + 底边共线点：凸包只剩 4 个角。
+        let pts: [SIMD2<Float>] = [
+            SIMD2(0, 0), SIMD2(1, 0), SIMD2(1, 1), SIMD2(0, 1),
+            SIMD2(0.5, 0.5), SIMD2(0.5, 0),
+        ]
+        let hull = convexHull2D(pts)
+        XCTAssertEqual(hull.count, 4)
+        XCTAssertTrue(hull.contains(SIMD2<Float>(0, 0)))
+        XCTAssertTrue(hull.contains(SIMD2<Float>(1, 1)))
+    }
+
+    func testMinAreaRectRotated() {
+        // 0.6 x 0.4 的矩形转 30°：旋转卡尺应找回原来的长宽。
+        let angle: Float = .pi / 6
+        let c = cos(angle), s = sin(angle)
+        func rot(_ x: Float, _ y: Float) -> SIMD2<Float> {
+            SIMD2<Float>(x * c - y * s, x * s + y * c)
+        }
+        let corners = [rot(-0.3, -0.2), rot(0.3, -0.2), rot(0.3, 0.2), rot(-0.3, 0.2)]
+        let rect = minAreaRect(convexHull2D(corners))
+        XCTAssertNotNil(rect)
+        XCTAssertEqual(rect!.length, 0.6, accuracy: 0.002)
+        XCTAssertEqual(rect!.width, 0.4, accuracy: 0.002)
+    }
+
+    func testAssembleOBBBox() {
+        // 0.6（宽）x 0.5（高）x 0.4（深）的盒子点云：OBB 应量出三维。
+        var points: [ArPoint] = []
+        for x in stride(from: Float(-0.3), through: Float(0.3), by: 0.1) {
+            for z in stride(from: Float(-0.2), through: Float(0.2), by: 0.1) {
+                for y in [Float(0), Float(0.25), Float(0.5)] {
+                    points.append(SIMD3<Float>(x, y, z))
+                }
+            }
+        }
+        let box = assembleOBB(points: points, supportBottomY: nil)
+        XCTAssertNotNil(box)
+        XCTAssertEqual(box!.heightMeters ?? 0, 0.5, accuracy: 0.002)
+        XCTAssertEqual(box!.widthMeters ?? 0, 0.6, accuracy: 0.002)
+        XCTAssertEqual(box!.depthMeters ?? 0, 0.4, accuracy: 0.002)
+        XCTAssertEqual(box!.volumeCubicMeters ?? 0, 0.12, accuracy: 0.002)
+        XCTAssertEqual(box!.source, .maskOBB)
+    }
+
+    func testAssembleOBBTooSmall() {
+        // 3cm 的小盒子：小于 5cm 不认。
+        var points: [ArPoint] = []
+        for x in [Float(-0.015), Float(0.015)] {
+            for z in [Float(-0.015), Float(0.015)] {
+                for y in [Float(0), Float(0.03)] {
+                    points.append(SIMD3<Float>(x, y, z))
+                }
+            }
+        }
+        XCTAssertNil(assembleOBB(points: points, supportBottomY: nil))
+    }
+
+    func testVoxelAccumulatorDedupAndPrune() {
+        var acc = VoxelAccumulator()
+        acc.voxelSize = 0.01
+        for _ in 0..<100 { acc.insert(SIMD3<Float>(0.001, 0.001, 0.001)) }
+        XCTAssertEqual(acc.count, 1)
+        acc.insert(SIMD3<Float>(0.5, 0.5, 0.5))
+        XCTAssertEqual(acc.count, 2)
+        // 两个体素互不相邻：都是孤立噪点，删干净。
+        acc.pruneIsolated()
+        XCTAssertEqual(acc.count, 0)
+        // 连续的体素柱（椅腿）：邻域里有邻居，不删。
+        var column = VoxelAccumulator()
+        column.voxelSize = 0.01
+        for i in 0..<10 { column.insert(SIMD3<Float>(Float(i) * 0.01, 0, 0)) }
+        XCTAssertEqual(column.count, 10)
+        column.pruneIsolated()
+        XCTAssertEqual(column.count, 10)
+    }
+
+    func testFaceConfidencesTopOnly() {
+        // 点全在顶面上：顶面满置信度，其余面为 0。
+        let cuboid = DetectedCuboid(
+            center: SIMD3<Float>(0, 0.25, 0),
+            up: SIMD3<Float>(0, 1, 0), axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+            heightMeters: 0.5, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
+        var points: [ArPoint] = []
+        for x in stride(from: Float(-0.3), through: Float(0.3), by: 0.1) {
+            for z in stride(from: Float(-0.2), through: Float(0.2), by: 0.1) {
+                points.append(SIMD3<Float>(x, 0.5, z))
+            }
+        }
+        let conf = faceConfidences(points: points, cuboid: cuboid, supportBottom: false)
+        XCTAssertEqual(conf.top, 1, accuracy: 0.01)
+        XCTAssertEqual(conf.bottom, 0, accuracy: 0.01)
+        XCTAssertTrue(conf.estimatedFaces.contains(.bottom))
+        XCTAssertFalse(conf.estimatedFaces.contains(.top))
+    }
+
+    func testObjectVolume() {
+        let cuboid = DetectedCuboid(
+            center: .zero, up: SIMD3<Float>(0, 1, 0),
+            axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+            heightMeters: 0.5, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
+        XCTAssertEqual(cuboid.volumeCubicMeters ?? 0, 0.12, accuracy: 0.0001)
+        // 缺一个数不算体积。
+        let partial = DetectedCuboid(
+            center: .zero, up: SIMD3<Float>(0, 1, 0),
+            axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+            heightMeters: 0.5, widthMeters: 0.6, depthMeters: nil, source: .lineFallback)
+        XCTAssertNil(partial.volumeCubicMeters)
+        // 圆柱 πr²h。
+        let cylinder = DetectedCylinder(center: .zero, radius: 0.05, heightMeters: 0.2, up: SIMD3<Float>(0, 1, 0))
+        XCTAssertEqual(cylinder.volumeCubicMeters, Float.pi * 0.05 * 0.05 * 0.2, accuracy: 0.00001)
+    }
+
+    func testObjectUnitFormattingAndCycle() {
+        XCTAssertEqual(ObjectUnit.cm.format(meters: 0.5), "50.0 厘米")
+        XCTAssertEqual(ObjectUnit.m.format(meters: 0.5), "0.50 米")
+        XCTAssertEqual(ObjectUnit.inch.format(meters: 0.0254), "1.0 英寸")
+        XCTAssertEqual(ObjectUnit.foot.format(meters: 0.3048), "1.00 英尺")
+        XCTAssertEqual(ObjectUnit.cm.next(), .m)
+        XCTAssertEqual(ObjectUnit.m.next(), .inch)
+        XCTAssertEqual(ObjectUnit.inch.next(), .foot)
+        XCTAssertEqual(ObjectUnit.foot.next(), .cm)
+    }
+
+    func testObjectStabilizerStableAndLossRetention() {
+        let candidate = DetectedCuboid(
+            center: .zero, up: SIMD3<Float>(0, 1, 0),
+            axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+            heightMeters: 0.5, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
+        var stabilizer = ObjectStabilizer()
+        var (shown, stable) = stabilizer.update(candidate: candidate, now: 0)
+        XCTAssertNotNil(shown)
+        XCTAssertFalse(stable)
+        (shown, stable) = stabilizer.update(candidate: candidate, now: 1.0)
+        XCTAssertFalse(stable)
+        (shown, stable) = stabilizer.update(candidate: candidate, now: 1.5)
+        XCTAssertTrue(stable)
+        // 丢失 1 秒内保留显示。
+        (shown, stable) = stabilizer.update(candidate: nil, now: 2.5)
+        XCTAssertNotNil(shown)
+        // 丢失超过 2 秒隐藏。
+        (shown, stable) = stabilizer.update(candidate: nil, now: 3.6)
+        XCTAssertNil(shown)
+        XCTAssertFalse(stable)
+    }
+
+    func testCuboidManualAdjust() {
+        let cuboid = DetectedCuboid(
+            center: .zero, up: SIMD3<Float>(0, 1, 0),
+            axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+            heightMeters: 0.5, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
+        let adjusted = cuboid.withAdjusted(dimension: .height, delta: 0.01)
+        XCTAssertEqual(adjusted.heightMeters ?? 0, 0.51, accuracy: 0.001)
+        XCTAssertEqual(adjusted.source, .manual)
+        XCTAssertEqual(adjusted.volumeCubicMeters ?? 0, 0.51 * 0.6 * 0.4, accuracy: 0.001)
+    }
 }
