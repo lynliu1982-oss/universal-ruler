@@ -284,6 +284,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var edgeFrameTime: TimeInterval = 0
     private var edgePlaneID: UUID?
     private var detectedEdges: [ArSegment] = []
+    /// 画面角点（构建 17）：Vision 检出的边的端点与交点，与
+    /// detectedEdges 同一批次、同 0.5 秒新鲜度。
+    private var detectedCorners: [ArPoint] = []
 
     // 自动识别（矩形 / 圆形）：Vision 在后台队列跑，结果带时间戳存下来，
     // 每帧只取新鲜的（0.5 秒内）做准星包含判定 + 停留计时。
@@ -367,6 +370,14 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
 
         // Resolve the measured point and project it in the shared camera viewport.
+        // 棱角吸附（构建 17 恢复）：ARKit 特征点 + 画面角点（Vision 边的
+        // 端点与交点，0.5 秒内新鲜、且与准星当前所在平面同一平面才用）。
+        // 05d857e 把特征点接线删了，棱角吸附一直是死代码——截图里
+        // 地砖缝交叉点不吸就是这个原因。
+        let plane = selectPlaceableHit(geometryHits)
+        let featurePoints = frame.rawFeaturePoints?.points ?? []
+        let imageCornersFresh: [ArPoint] =
+            (plane?.planeId == edgePlaneID && edgePlaneID != nil && frame.timestamp - edgeFrameTime < 0.5) ? detectedCorners : []
         model.resolveReticle(
             depthPoint: depthPoint,
             depthZ: depthZ,
@@ -375,10 +386,11 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             estimatedHits: estimatedHits,
             cameraPosition: cameraPosition,
             cameraTransform: cameraTransform,
+            featurePoints: featurePoints,
+            imageCorners: imageCornersFresh,
             project: { arView.project($0) }
         )
 
-        let plane = selectPlaceableHit(geometryHits)
         updateEdgeSelection(
             frame: frame, arView: arView, target: screenPoint,
             orientation: orientation, displayTransform: displayTransform,
@@ -486,6 +498,11 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                             return ArSegment(id: 0, from: from, to: to)
                         }
                     }
+                    // 画面角点：边的端点（矩形角点）+ 两条边的交点
+                    // （地砖缝十字交叉就是这种交点）。边已反投影到
+                    // 放置面上，角点天然在面上；吸附时仍走同一套
+                    // 贴面校验（≤2cm、投影到面上）。
+                    self.detectedCorners = imageCorners(from: self.detectedEdges)
                 }
             }
         }

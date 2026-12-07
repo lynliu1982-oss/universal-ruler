@@ -543,18 +543,25 @@ let kSnapPerpendicularToleranceMeters: Float = 0.02
 /// 新版只认落在同一表面上的特征点（垂直距离 ≤2cm），吸附点取它在
 /// 表面上的投影（去掉垂直分量，只留横向），落点永不离面；朝角点横
 /// 向拉是本意，保留 8/10cm 迟滞半径。
+/// 画面角点（构建 17）：平地上特征点本来就少，地砖缝交叉点这种视觉
+/// 上很明显的角，特征点里不一定有——所以 05d857e 删掉特征点接线后
+/// 棱角吸附彻底死了（snapToFeaturePoint 无调用方）。构建 17 把接线
+/// 恢复，并加一路画面角点（Vision 检出的边的端点与交点）做补充：
+/// 两路走同一套贴面校验（≤2cm、投影到面上），最近的赢。
 func snapToFeaturePoint(
     base: ArPoint,
     normal: ArPoint,
     planeId: UUID?,
     featurePoints: [ArPoint],
+    imageCorners: [ArPoint] = [],
     wasCornerSnapped: Bool = false
 ) -> SnapResult {
     let radius = wasCornerSnapped ? kSnapExitRadiusMeters : kSnapRadiusMeters
     let n = normal.normalized
     var nearest: ArPoint?
     var nearestLateral = radius
-    for p in featurePoints {
+    // 两路候选（ARKit 特征点 + 画面角点）走同一套贴面校验。
+    for p in featurePoints + imageCorners {
         let offset = p - base
         let perpendicular = simd_dot(offset, n)
         // 不在同一表面上：不认。
@@ -591,6 +598,76 @@ func findEndpointSnapTarget(
         }
     }
     return nearest
+}
+
+// MARK: 画面角点（构建 17）
+
+/// 两条 3D 线段之间的最近点（Ericson 夹逼迭代）。纯函数，可测试。
+/// 退化线段（长度 ~0）退化成点处理。
+func closestPointsBetweenSegments(_ a: ArSegment, _ b: ArSegment) -> (ArPoint, ArPoint) {
+    let d1 = a.to - a.from
+    let d2 = b.to - b.from
+    let r = a.from - b.from
+    let a11 = simd_dot(d1, d1)
+    let a12 = simd_dot(d1, d2)
+    let a22 = simd_dot(d2, d2)
+    let b1 = simd_dot(d1, r)
+    let b2 = simd_dot(d2, r)
+    var s: Float = 0
+    var t: Float = 0
+    if a11 <= 1e-12, a22 <= 1e-12 {
+        // 两条都退化成点。
+        return (a.from, b.from)
+    }
+    if a11 <= 1e-12 {
+        // a 是点，取 b 上离它最近的点。
+        t = a22 > 1e-12 ? min(1, max(0, -b2 / a22)) : 0
+        return (a.from, b.from + t * d2)
+    }
+    if a22 <= 1e-12 {
+        // b 是点，取 a 上离它最近的点。
+        s = min(1, max(0, -b1 / a11))
+        return (a.from + s * d1, b.from)
+    }
+    let denom = a11 * a22 - a12 * a12
+    if abs(denom) > 1e-12 {
+        s = min(1, max(0, (a12 * b2 - a22 * b1) / denom))
+    }
+    t = min(1, max(0, (b2 + a12 * s) / a22))
+    s = min(1, max(0, (a12 * t - b1) / a11))
+    return (a.from + s * d1, b.from + t * d2)
+}
+
+/// 从 Vision 检出的边（已反投影到放置面上）取角点：每条边的两个端点
+/// 本身就是矩形角点；再加两条边相交的交点（夹角 ≥20°、最近点距离
+/// ≤1cm——地砖缝十字交叉就是这种交点）。1cm 内去重。纯函数，可测试。
+/// 注意：交点只认线段范围内的相交，不外延——外延会把没量到的缝
+/// 凭空拼成角。
+func imageCorners(from segments: [ArSegment]) -> [ArPoint] {
+    var corners: [ArPoint] = []
+    func add(_ p: ArPoint) {
+        guard !corners.contains(where: { $0.distance(to: p) <= 0.01 }) else { return }
+        corners.append(p)
+    }
+    for s in segments {
+        add(s.from)
+        add(s.to)
+    }
+    for i in segments.indices {
+        for j in (i + 1)..<segments.count {
+            let a = segments[i], b = segments[j]
+            let dirA = (a.to - a.from).normalized
+            let dirB = (b.to - b.from).normalized
+            // 平行（夹角 <20°）的边不产生交点角：同一条缝两次检出、
+            // 或两条平行缝，交点是伪影。
+            let angle = angleBetween(dirA, dirB)
+            guard min(angle, 180 - angle) >= 20 else { continue }
+            let (p, q) = closestPointsBetweenSegments(a, b)
+            guard p.distance(to: q) <= 0.01 else { continue }
+            add(p.midpoint(q))
+        }
+    }
+    return corners
 }
 
 // MARK: 落点平滑与放点稳定
@@ -1350,6 +1427,7 @@ final class ARMeasureModel: ObservableObject {
     private var automaticSegmentIDs: Set<Int> = []
     private var lastResolvedTime: TimeInterval = 0
     private var lastTarget: CGPoint?
+    private var wasCornerSnapped = false
     private var wasEndpointSnapped = false
     private var lastNearSegmentId: Int?
     private var lastShapeSegmentVersion = -1
@@ -1382,6 +1460,8 @@ final class ARMeasureModel: ObservableObject {
         estimatedHits: [HitCandidate],
         cameraPosition: ArPoint,
         cameraTransform: simd_float4x4,
+        featurePoints: [ArPoint] = [],
+        imageCorners: [ArPoint] = [],
         project: (ArPoint) -> CGPoint?
     ) {
         let target = currentReticleScreenPoint()
@@ -1423,11 +1503,25 @@ final class ARMeasureModel: ObservableObject {
                   let projected = project(endpoint) else { return false }
             return screenDistance(projected, target) <= 8 && endpoint.distance(to: position) <= 0.02
         }
-        let endpoint = findEndpointSnapTarget(
-            point: position, existing: eligibleEndpoints, wasEndpointSnapped: wasEndpointSnapped
+        // 吸附（构建 17 恢复，构建 11 顺序）：先棱角（ARKit 特征点 +
+        // 画面角点，8/10cm 迟滞），再端点（5/7cm 迟滞，优先覆盖）。
+        // 05d857e 删掉特征点接线后棱角吸附彻底死了，截图里地砖缝
+        // 交叉点不吸就是这个原因——不是特征点少，是根本没去查。
+        let cornerSnap = snapToFeaturePoint(
+            base: position, normal: normal, planeId: planeID,
+            featurePoints: featurePoints, imageCorners: imageCorners,
+            wasCornerSnapped: wasCornerSnapped
         )
-        let point = endpoint ?? position
-        let snapKind: SnapKind = endpoint == nil ? .none : .endpoint
+        var point = cornerSnap.position
+        var snapKind: SnapKind = cornerSnap.snapped ? .corner : .none
+        wasCornerSnapped = cornerSnap.snapped
+        let endpoint = findEndpointSnapTarget(
+            point: point, existing: eligibleEndpoints, wasEndpointSnapped: wasEndpointSnapped
+        )
+        if let endpoint {
+            point = endpoint
+            snapKind = .endpoint
+        }
         if let previous = reticle, let lastTarget,
            previous.source != source || previous.planeId != planeID ||
            previous.snapKind != snapKind || screenDistance(lastTarget, target) > 2 {
@@ -1458,6 +1552,7 @@ final class ARMeasureModel: ObservableObject {
         stability.reset()
         updateDetectedEdge(nil)
         lastTarget = nil
+        wasCornerSnapped = false
         wasEndpointSnapped = false
         if reticle != nil {
             reticle = nil

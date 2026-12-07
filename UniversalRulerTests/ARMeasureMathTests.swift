@@ -710,4 +710,118 @@ final class ARMeasureMathTests: XCTestCase {
         ]
         XCTAssertEqual(contourSegments(square).count, 4)
     }
+
+    // MARK: 画面角点吸附（构建 17）
+
+    func testClosestPointsBetweenSegmentsCrossing() {
+        // 地砖缝十字交叉：两条线段在原点相交。
+        let a = ArSegment(id: 0, from: SIMD3<Float>(-0.3, 0, 0), to: SIMD3<Float>(0.3, 0, 0))
+        let b = ArSegment(id: 1, from: SIMD3<Float>(0, 0, -0.3), to: SIMD3<Float>(0, 0, 0.3))
+        let (p, q) = closestPointsBetweenSegments(a, b)
+        XCTAssertEqual(p.x, 0, accuracy: 0.001)
+        XCTAssertEqual(p.z, 0, accuracy: 0.001)
+        XCTAssertEqual(q.x, 0, accuracy: 0.001)
+        XCTAssertEqual(q.z, 0, accuracy: 0.001)
+        XCTAssertEqual(p.distance(to: q), 0, accuracy: 0.001)
+    }
+
+    func testClosestPointsBetweenSegmentsParallel() {
+        // 两条平行缝，相距 10cm：最近点距离就是 10cm。
+        let a = ArSegment(id: 0, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(0.3, 0, 0))
+        let b = ArSegment(id: 1, from: SIMD3<Float>(0, 0, 0.1), to: SIMD3<Float>(0.3, 0, 0.1))
+        let (p, q) = closestPointsBetweenSegments(a, b)
+        XCTAssertEqual(p.distance(to: q), 0.1, accuracy: 0.001)
+    }
+
+    func testImageCornersFromCrossingSegments() {
+        // 十字交叉：4 个端点 + 1 个交点 = 5 个角点，交点在原点。
+        let segments = [
+            ArSegment(id: 0, from: SIMD3<Float>(-0.3, 0, 0), to: SIMD3<Float>(0.3, 0, 0)),
+            ArSegment(id: 1, from: SIMD3<Float>(0, 0, -0.3), to: SIMD3<Float>(0, 0, 0.3)),
+        ]
+        let corners = imageCorners(from: segments)
+        XCTAssertEqual(corners.count, 5)
+        XCTAssertTrue(corners.contains { $0.distance(to: SIMD3<Float>(0, 0, 0)) <= 0.001 })
+    }
+
+    func testImageCornersParallelSegmentsNoIntersection() {
+        // 两条平行缝：只有 4 个端点，没有交点角。
+        let segments = [
+            ArSegment(id: 0, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(0.3, 0, 0)),
+            ArSegment(id: 1, from: SIMD3<Float>(0, 0, 0.1), to: SIMD3<Float>(0.3, 0, 0.1)),
+        ]
+        XCTAssertEqual(imageCorners(from: segments).count, 4)
+    }
+
+    func testSnapToImageCorner() {
+        // 准星离画面角点 5cm、没有特征点：照样吸上去（黄），落点就是角点。
+        let result = snapToFeaturePoint(
+            base: SIMD3<Float>(0.05, 0.9, 0), normal: SIMD3<Float>(0, 1, 0), planeId: nil,
+            featurePoints: [], imageCorners: [SIMD3<Float>(0, 0.9, 0)]
+        )
+        XCTAssertTrue(result.snapped)
+        XCTAssertEqual(result.position.x, 0, accuracy: 0.001)
+        XCTAssertEqual(result.position.y, 0.9, accuracy: 0.001)
+    }
+
+    func testSnapRejectsImageCornerOffSurface() {
+        // 画面角点飘在地面上 5cm（离面容差 2cm）→ 不认。
+        let result = snapToFeaturePoint(
+            base: SIMD3<Float>(0.05, 0.9, 0), normal: SIMD3<Float>(0, 1, 0), planeId: nil,
+            featurePoints: [], imageCorners: [SIMD3<Float>(0, 0.95, 0)]
+        )
+        XCTAssertFalse(result.snapped)
+    }
+
+    func testSnapPrefersNearestOfTwoSources() {
+        // 两路候选都走同一套校验，最近的赢：特征点 3cm、画面角点 6cm → 吸特征点。
+        let nearFeature = snapToFeaturePoint(
+            base: SIMD3<Float>(0, 0.9, 0), normal: SIMD3<Float>(0, 1, 0), planeId: nil,
+            featurePoints: [SIMD3<Float>(0.03, 0.9, 0)],
+            imageCorners: [SIMD3<Float>(0.06, 0.9, 0)]
+        )
+        XCTAssertTrue(nearFeature.snapped)
+        XCTAssertEqual(nearFeature.position.x, 0.03, accuracy: 0.001)
+        // 反过来：画面角点 3cm、特征点 6cm → 吸画面角点。
+        let nearImage = snapToFeaturePoint(
+            base: SIMD3<Float>(0, 0.9, 0), normal: SIMD3<Float>(0, 1, 0), planeId: nil,
+            featurePoints: [SIMD3<Float>(0.06, 0.9, 0)],
+            imageCorners: [SIMD3<Float>(0.03, 0.9, 0)]
+        )
+        XCTAssertTrue(nearImage.snapped)
+        XCTAssertEqual(nearImage.position.x, 0.03, accuracy: 0.001)
+    }
+
+    func testSnapImageCornerHysteresis() {
+        // 迟滞：吸住后 9cm 还吸着（出 10cm 才脱），11cm 脱开。
+        let held = snapToFeaturePoint(
+            base: SIMD3<Float>(0.09, 0.9, 0), normal: SIMD3<Float>(0, 1, 0), planeId: nil,
+            featurePoints: [], imageCorners: [SIMD3<Float>(0, 0.9, 0)],
+            wasCornerSnapped: true
+        )
+        XCTAssertTrue(held.snapped)
+        let released = snapToFeaturePoint(
+            base: SIMD3<Float>(0.11, 0.9, 0), normal: SIMD3<Float>(0, 1, 0), planeId: nil,
+            featurePoints: [], imageCorners: [SIMD3<Float>(0, 0.9, 0)],
+            wasCornerSnapped: true
+        )
+        XCTAssertFalse(released.snapped)
+    }
+
+    func testResolveReticleSnapsToImageCorner() {
+        // 端到端：准星 5cm 外有个画面角点（无特征点），圆盘变黄、落点吸到角点。
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: SIMD3<Float>(0.05, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 1, 0),
+                geometryHits: [], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                featurePoints: [], imageCorners: [SIMD3<Float>(0, 0, -1)],
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertEqual(model.reticle?.snapKind, .corner)
+        XCTAssertEqual(model.reticle?.position.x ?? 1, 0, accuracy: 0.005)
+    }
 }
