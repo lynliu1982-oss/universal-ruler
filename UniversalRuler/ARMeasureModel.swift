@@ -782,8 +782,25 @@ final class ReticleSmoother {
 
 /// 放点多帧稳定门：同一个落点连续几帧位置稳定了才确认，
 /// 别一帧的跳变就放点。配合 ReticleSmoother 用。
+/// 构建 19：空白墙上落点会飘，4 个样本两两互比 1cm 的门永远过不去；
+/// 改成取中位数、离中位数 2cm 内算稳，单个跳变样本不再一票否决。
 let kPlacementStabilitySamples = 4
-let kPlacementStabilitySpreadMeters: Float = 0.01
+let kPlacementStabilitySpreadMeters: Float = 0.02
+
+/// 若干点的分量中位数（中位数点比均值抗跳变）。
+func medianPoint(_ points: [ArPoint]) -> ArPoint {
+    func median(_ values: [Float]) -> Float {
+        let sorted = values.sorted()
+        guard !sorted.isEmpty else { return 0 }
+        let mid = sorted.count / 2
+        return sorted.count.isMultiple(of: 2) ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+    }
+    return ArPoint(
+        median(points.map(\.x)),
+        median(points.map(\.y)),
+        median(points.map(\.z))
+    )
+}
 
 final class PlacementStability {
     private var recent: [ArPoint] = []
@@ -795,17 +812,11 @@ final class PlacementStability {
         }
     }
 
-    /// 最近 4 次落点都有、且彼此距离都在 1 厘米内，才算稳住了。
+    /// 最近 4 次落点都有、且离中位数都在 2 厘米内，才算稳住了。
     var isStable: Bool {
         guard recent.count >= kPlacementStabilitySamples else { return false }
-        for i in recent.indices {
-            for j in (i + 1)..<recent.count {
-                if recent[i].distance(to: recent[j]) > kPlacementStabilitySpreadMeters {
-                    return false
-                }
-            }
-        }
-        return true
+        let median = medianPoint(recent)
+        return recent.allSatisfy { $0.distance(to: median) <= kPlacementStabilitySpreadMeters }
     }
 
     func reset() { recent.removeAll() }
@@ -1615,19 +1626,27 @@ final class ARMeasureModel: ObservableObject {
         let planeID: UUID?
         let source: ReticleSource
 
-        if let plane, depthPoint == nil || depthAgreesWithHit(
-            hitDistance: forwardDepth(plane.position, cameraTransform: cameraTransform),
-            depth: depthZ, tolerance: 0.02
-        ) {
+        // 落点来源（构建 19）：激光雷达深度优先。深度是逐像素直接测的，
+        // 不依赖视觉特征，空白墙上比平面锚点稳——平面锚点在特征少的墙上
+        // 会飘，截图里“平面”来源 + 稳定门永远过不去就是这么来的。
+        // 深度与平面差 2cm 以内才认（差多了说明深度打到了前景东西上，
+        // 用平面）；深度法线拿不到时借平面法线（同一面，深度已对上）。
+        let depthMatchesPlane = plane.map {
+            depthAgreesWithHit(
+                hitDistance: forwardDepth($0.position, cameraTransform: cameraTransform),
+                depth: depthZ, tolerance: 0.02
+            )
+        } ?? true
+        if let depthPoint, depthMatchesPlane {
+            position = depthPoint
+            surfaceNormal = depthNormal ?? plane?.normal
+            planeID = plane?.planeId
+            source = .depth
+        } else if let plane {
             position = plane.position
             surfaceNormal = plane.normal
             planeID = plane.planeId
             source = .plane
-        } else if let depthPoint {
-            position = depthPoint
-            surfaceNormal = depthNormal
-            planeID = nil
-            source = .depth
         } else if !depthSupported, let estimated = bestEstimatedHit(estimatedHits) {
             position = estimated.position
             surfaceNormal = estimated.normal
@@ -1812,7 +1831,7 @@ final class ARMeasureModel: ObservableObject {
             return
         }
         guard stability.isStable, ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
-            setMessage("稳住手机，等落点稳定再放点")
+            setMessage("落点还在漂移，稍等一下")
             return
         }
         let position = current.position

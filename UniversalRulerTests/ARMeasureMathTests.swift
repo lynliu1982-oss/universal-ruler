@@ -1005,4 +1005,64 @@ final class ARMeasureMathTests: XCTestCase {
         model.updateDetectedEdge(edge, now: 101)
         XCTAssertNil(model.detectedEdge)
     }
+
+    // MARK: - 构建 19：空白墙落点漂移
+
+    func testResolveReticlePrefersDepthOverPlane() {
+        // 深度与平面都对得上时，落点用激光雷达深度（来源显示深度），
+        // 不再用平面锚点——空白墙上平面锚点会飘。
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let planeHit = HitCandidate(
+            type: .existingPlaneGeometry, position: ArPoint(0, 0, -1),
+            normal: ArPoint(0, 0, 1), planeId: UUID(), distance: 1,
+            planeCenter: nil, planeExtent: nil, planeTransform: nil
+        )
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: SIMD3<Float>(0.02, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 0, 1),
+                geometryHits: [planeHit], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertEqual(model.reticle?.source, .depth)
+        XCTAssertEqual(model.reticle?.position.x ?? 1, 0.02, accuracy: 0.005)
+    }
+
+    func testResolveReticleFallsBackToPlaneWhenDepthDisagrees() {
+        // 深度打到了前景东西上（离墙 50cm），用平面，不用深度。
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let planeHit = HitCandidate(
+            type: .existingPlaneGeometry, position: ArPoint(0, 0, -1),
+            normal: ArPoint(0, 0, 1), planeId: UUID(), distance: 1,
+            planeCenter: nil, planeExtent: nil, planeTransform: nil
+        )
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: SIMD3<Float>(0, 0, -0.5), depthZ: 0.5, depthNormal: SIMD3<Float>(0, 0, 1),
+                geometryHits: [planeHit], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertEqual(model.reticle?.source, .plane)
+        XCTAssertEqual(model.reticle?.position.z ?? 0, -1, accuracy: 0.005)
+    }
+
+    func testPlacementStabilityMedianTwoCentimeters() {
+        // 4 个样本在 1.5cm 内抖动（旧门两两互比 1cm 过不去），中位数门放行；
+        // 再来一个 10cm 外的跳变样本，门重新关上。
+        let stability = PlacementStability()
+        XCTAssertFalse(stability.isStable)
+        stability.add(ArPoint(0, 0, 0))
+        stability.add(ArPoint(0.015, 0, 0))
+        stability.add(ArPoint(-0.015, 0, 0))
+        XCTAssertFalse(stability.isStable)
+        stability.add(ArPoint(0, 0.015, 0))
+        XCTAssertTrue(stability.isStable)
+        stability.add(ArPoint(0.1, 0, 0))
+        XCTAssertFalse(stability.isStable)
+    }
 }
