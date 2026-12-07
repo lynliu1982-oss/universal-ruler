@@ -881,7 +881,9 @@ final class ARMeasureMathTests: XCTestCase {
 
     func testPlacePointProjectsSecondPointOntoPendingPlane() throws {
         // 相机在平面上方 1 米处（不在平面上，否则射线平行平面无交点）。
+        // 构建 21：同一平面检查默认关，测投影先把开关打开。
         let model = ARMeasureModel()
+        model.samePlaneCheck = true
         model.viewSize = CGSize(width: 400, height: 800)
         let cameraPosition = ArPoint(0, 1, 0)
         var cameraTransform = matrix_identity_float4x4
