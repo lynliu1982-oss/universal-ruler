@@ -983,7 +983,7 @@ final class ARMeasureMathTests: XCTestCase {
                 project: { _ in CGPoint(x: 200, y: 400) }
             )
         }
-        XCTAssertEqual(model.reticle?.snapKind, .none)
+        XCTAssertEqual(model.reticle?.snapKind, SnapKind.none)
         XCTAssertEqual(model.reticle?.position.x ?? 1, 0.05, accuracy: 0.005)
     }
 
