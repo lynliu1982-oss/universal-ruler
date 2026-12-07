@@ -186,12 +186,12 @@ struct ObjectMeasureView: View {
 
     private var bottomSubtitle: String {
         if let cylinder = model.cylinder {
-            return "圆柱包围盒：深按杯口直径算 · \(formatObjectVolume(cylinder.volumeCubicMeters))"
+            return "圆柱包围盒：深按杯口直径算 · \(formatObjectVolume(cubicMeters: cylinder.volumeCubicMeters))"
         }
         if let cuboid = model.cuboid {
             var parts: [String] = []
             if let v = cuboid.volumeCubicMeters {
-                parts.append(formatObjectVolume(v))
+                parts.append(formatObjectVolume(cubicMeters: v))
             }
             switch model.state {
             case .stable: parts.append("已稳定")
@@ -670,7 +670,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                     let view = CGPoint(x: nx, y: ny).applying(displayTransform)
                     let screen = CGPoint(x: view.x * size.width, y: view.y * size.height)
                     guard let pixel = reticleDepthPixel(screenPoint: screen, viewportSize: size, displayTransform: displayTransform, depthSize: depthSize),
-                          let d = medianDepthAt(Int(pixel.x.rounded()), Int(pixel.y.rounded())),
+                          let d = medianDepthAt(dx: Int(pixel.x.rounded()), dy: Int(pixel.y.rounded())),
                           d >= 0.3, d <= 3.0 else { continue }
                     points.append(unprojectDepthPoint(pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: d, intrinsics: intrinsics, cameraTransform: camera.transform))
                     pointDepths.append(d)
