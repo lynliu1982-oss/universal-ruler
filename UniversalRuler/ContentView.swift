@@ -16,6 +16,17 @@ struct ContentView: View {
                 .buttonStyle(.plain)
 
                 NavigationLink {
+                    ObjectMeasureView()
+                } label: {
+                    EntryCard(
+                        systemImage: "cube",
+                        title: "视觉识别物体尺寸",
+                        subtitle: "对准椅子、电视，自动量长宽高"
+                    )
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink {
                     LaserDistanceView()
                 } label: {
                     EntryCard(

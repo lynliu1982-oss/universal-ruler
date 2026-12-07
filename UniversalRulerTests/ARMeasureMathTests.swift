@@ -447,4 +447,267 @@ final class ARMeasureMathTests: XCTestCase {
         )
         XCTAssertEqual(checkSamePlane(first, second), .noPlane)
     }
+
+    // MARK: 自动识别：矩形
+
+    func testRectangleCornersMeasureSidesAndArea() {
+        // 桌面上的 0.5×0.3 矩形（水平面 y=0.9，角点顺时针）。
+        let corners: [ArPoint] = [
+            SIMD3<Float>(0, 0.9, 0),
+            SIMD3<Float>(0.5, 0.9, 0),
+            SIMD3<Float>(0.5, 0.9, 0.3),
+            SIMD3<Float>(0, 0.9, 0.3),
+        ]
+        guard let measured = measureRectangleCorners(corners) else {
+            return XCTFail("应认出矩形")
+        }
+        XCTAssertEqual(measured.longSide, 0.5, accuracy: 0.001)
+        XCTAssertEqual(measured.shortSide, 0.3, accuracy: 0.001)
+        XCTAssertEqual(measured.area, 0.15, accuracy: 0.001)
+    }
+
+    func testRectangleCornersOnVerticalPlane() {
+        // 墙面上的 0.5×0.3 矩形（竖直面 x=0）：倾斜平面上也要量对。
+        let corners: [ArPoint] = [
+            SIMD3<Float>(0, 0.9, 0),
+            SIMD3<Float>(0, 1.4, 0),
+            SIMD3<Float>(0, 1.4, 0.3),
+            SIMD3<Float>(0, 0.9, 0.3),
+        ]
+        guard let measured = measureRectangleCorners(corners) else {
+            return XCTFail("应认出矩形")
+        }
+        XCTAssertEqual(measured.longSide, 0.5, accuracy: 0.001)
+        XCTAssertEqual(measured.shortSide, 0.3, accuracy: 0.001)
+    }
+
+    func testRectangleCornersRejectNonCoplanar() {
+        // 第四个角抬高 5cm，四角不在同一平面上（容差 2cm）→ 不认。
+        let corners: [ArPoint] = [
+            SIMD3<Float>(0, 0.9, 0),
+            SIMD3<Float>(0.5, 0.9, 0),
+            SIMD3<Float>(0.5, 0.9, 0.3),
+            SIMD3<Float>(0, 0.95, 0.3),
+        ]
+        XCTAssertNil(measureRectangleCorners(corners))
+    }
+
+    func testRectangleCornersRejectShortSide() {
+        // 短边 3cm（<5cm）→ 不认。
+        let corners: [ArPoint] = [
+            SIMD3<Float>(0, 0.9, 0),
+            SIMD3<Float>(0.5, 0.9, 0),
+            SIMD3<Float>(0.5, 0.9, 0.03),
+            SIMD3<Float>(0, 0.9, 0.03),
+        ]
+        XCTAssertNil(measureRectangleCorners(corners))
+    }
+
+    // MARK: 自动识别：圆形
+
+    func testFitCircleDiameter() {
+        // 屏幕上半径 100pt 的圆（24 个点 + ±0.5pt 噪声）。
+        var points: [CGPoint] = []
+        for i in 0..<24 {
+            let angle = Double(i) / 24 * 2 * Double.pi
+            let noise = (i % 2 == 0) ? 0.5 : -0.5
+            points.append(CGPoint(
+                x: 200 + (100 + noise) * cos(angle),
+                y: 200 + (100 + noise) * sin(angle)
+            ))
+        }
+        guard let fit = fitCircle2D(points: points) else {
+            return XCTFail("应拟合出圆")
+        }
+        XCTAssertTrue(isValidCircleFit(fit, points: points))
+        XCTAssertEqual(fit.center.x, 200, accuracy: 2)
+        XCTAssertEqual(fit.center.y, 200, accuracy: 2)
+        XCTAssertEqual(fit.radius, 100, accuracy: 2)
+
+        // 三维：桌面上直径 20cm 的圆（圆心 + 4 个圆周点，水平面）。
+        let center = SIMD3<Float>(0, 0.9, -0.6)
+        let rim: [ArPoint] = [
+            SIMD3<Float>(0.1, 0.9, -0.6),
+            SIMD3<Float>(0, 0.9, -0.5),
+            SIMD3<Float>(-0.1, 0.9, -0.6),
+            SIMD3<Float>(0, 0.9, -0.7),
+        ]
+        guard let measured = measureCircle3D(center: center, rimPoints: rim, normal: SIMD3<Float>(0, 1, 0)) else {
+            return XCTFail("应量出圆")
+        }
+        XCTAssertEqual(measured.radius, 0.1, accuracy: 0.001)
+        XCTAssertEqual(measured.area, Double.pi * 0.01, accuracy: 0.001)
+    }
+
+    func testFitCircleRejectsLine() {
+        // 12 个共线点：拟合矩阵奇异 → 拟不出圆。
+        let points = (0..<12).map { CGPoint(x: Double($0) * 10, y: 50) }
+        XCTAssertNil(fitCircle2D(points: points))
+    }
+
+    func testFitCircleRejectsEllipse() {
+        // 2:1 椭圆（长轴 100、短轴 50）：外接框不是正方形 → 不认。
+        var points: [CGPoint] = []
+        for i in 0..<24 {
+            let angle = Double(i) / 24 * 2 * Double.pi
+            points.append(CGPoint(x: 200 + 100 * cos(angle), y: 200 + 50 * sin(angle)))
+        }
+        guard let fit = fitCircle2D(points: points) else {
+            return XCTFail("椭圆应拟出一个圆（再由校验拒绝）")
+        }
+        XCTAssertFalse(isValidCircleFit(fit, points: points))
+    }
+
+    func testCircleTooSmall() {
+        // 直径 4cm（<5cm）→ 不认。
+        let center = SIMD3<Float>(0, 0.9, -0.6)
+        let rim: [ArPoint] = [
+            SIMD3<Float>(0.02, 0.9, -0.6),
+            SIMD3<Float>(0, 0.9, -0.58),
+            SIMD3<Float>(-0.02, 0.9, -0.6),
+            SIMD3<Float>(0, 0.9, -0.62),
+        ]
+        XCTAssertNil(measureCircle3D(center: center, rimPoints: rim, normal: SIMD3<Float>(0, 1, 0)))
+    }
+
+    func testCircleRejectsNonCoplanarRim() {
+        // 一个圆周点抬高 5cm（离面容差 2cm）→ 不认。
+        let center = SIMD3<Float>(0, 0.9, -0.6)
+        let rim: [ArPoint] = [
+            SIMD3<Float>(0.1, 0.9, -0.6),
+            SIMD3<Float>(0, 0.9, -0.5),
+            SIMD3<Float>(-0.1, 0.9, -0.6),
+            SIMD3<Float>(0, 0.95, -0.7),
+        ]
+        XCTAssertNil(measureCircle3D(center: center, rimPoints: rim, normal: SIMD3<Float>(0, 1, 0)))
+    }
+
+    // MARK: 自动识别：停留计时 + 多边形
+
+    func testAutoDetectDwellRequiresStableHalfSecond() {
+        var dwell = AutoDetectDwell()
+        XCTAssertFalse(dwell.update(key: "a", now: 0))
+        XCTAssertFalse(dwell.update(key: "a", now: 0.4))
+        XCTAssertTrue(dwell.update(key: "a", now: 0.5))
+        // 换 key 重计。
+        XCTAssertFalse(dwell.update(key: "b", now: 0.6))
+        XCTAssertTrue(dwell.update(key: "b", now: 1.1))
+        // key 为 nil 重计。
+        XCTAssertFalse(dwell.update(key: nil, now: 1.2))
+        XCTAssertFalse(dwell.update(key: "b", now: 1.3))
+    }
+
+    func testPointInPolygonAndArea() {
+        let square: [CGPoint] = [
+            CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 0),
+            CGPoint(x: 100, y: 100), CGPoint(x: 0, y: 100),
+        ]
+        XCTAssertEqual(polygonArea(square), 10_000, accuracy: 0.001)
+        XCTAssertTrue(pointInPolygon(CGPoint(x: 50, y: 50), square))
+        XCTAssertFalse(pointInPolygon(CGPoint(x: 150, y: 50), square))
+    }
+
+    // MARK: 视觉识别物体尺寸：线拼长方体
+
+    private func boxSegments() -> [ArSegment] {
+        // 0.4（宽）× 0.5（高）× 0.45（深）的长方体，轴对齐。
+        var segments: [ArSegment] = []
+        var id = 0
+        func add(_ from: ArPoint, _ to: ArPoint) {
+            segments.append(ArSegment(id: id, from: from, to: to))
+            id += 1
+        }
+        // 4 条竖直线（高 0.5）。
+        for (x, z) in [(Float(0), Float(0)), (0.4, 0), (0, 0.45), (0.4, 0.45)] {
+            add(SIMD3<Float>(x, 0, z), SIMD3<Float>(x, 0.5, z))
+        }
+        // 正面上下两条横线（宽 0.4）。
+        add(SIMD3<Float>(0, 0, 0), SIMD3<Float>(0.4, 0, 0))
+        add(SIMD3<Float>(0, 0.5, 0), SIMD3<Float>(0.4, 0.5, 0))
+        // 侧面两条纵线（深 0.45）。
+        add(SIMD3<Float>(0, 0, 0), SIMD3<Float>(0, 0, 0.45))
+        add(SIMD3<Float>(0.4, 0, 0), SIMD3<Float>(0.4, 0, 0.45))
+        return segments
+    }
+
+    func testCuboidAssembly() {
+        let axes = ObjectAxes(up: SIMD3<Float>(0, 1, 0), axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1))
+        let groups = groupSegmentsByDirection(boxSegments(), axes: axes)
+        XCTAssertEqual(groups.vertical.count, 4)
+        XCTAssertEqual(groups.axisA.count, 2)
+        XCTAssertEqual(groups.axisB.count, 2)
+        guard let cuboid = assembleCuboid(vertical: groups.vertical, axisA: groups.axisA, axisB: groups.axisB, axes: axes) else {
+            return XCTFail("应拼出长方体")
+        }
+        XCTAssertEqual(cuboid.heightMeters ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(cuboid.widthMeters ?? -1, 0.4, accuracy: 0.001)
+        XCTAssertEqual(cuboid.depthMeters ?? -1, 0.45, accuracy: 0.001)
+        XCTAssertTrue(cuboid.isComplete)
+        XCTAssertEqual(cuboid.center.x, 0.2, accuracy: 0.001)
+        XCTAssertEqual(cuboid.center.y, 0.25, accuracy: 0.001)
+        XCTAssertEqual(cuboid.center.z, 0.225, accuracy: 0.001)
+        XCTAssertEqual(cuboid.wireframeEdges().count, 12)
+    }
+
+    func testCuboidMissingDepth() {
+        // 正对着拍：只有竖直 + 正面横向两组线，深没有 → 那个数不出，
+        // 其余两个数照常出，线框只画正面。
+        let axes = ObjectAxes(up: SIMD3<Float>(0, 1, 0), axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1))
+        let all = boxSegments()
+        let vertical = all.filter { $0.from.x == $0.to.x && $0.from.z == $0.to.z }
+        let axisA = all.filter { $0.from.y == $0.to.y && $0.from.z == $0.to.z }
+        guard let cuboid = assembleCuboid(vertical: vertical, axisA: axisA, axisB: [], axes: axes) else {
+            return XCTFail("应拼出缺深的长方体")
+        }
+        XCTAssertEqual(cuboid.heightMeters ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(cuboid.widthMeters ?? -1, 0.4, accuracy: 0.001)
+        XCTAssertNil(cuboid.depthMeters)
+        XCTAssertFalse(cuboid.isComplete)
+        XCTAssertEqual(cuboid.wireframeEdges().count, 4)
+    }
+
+    func testCuboidTooSmall() {
+        // 最大的维只有 4cm（<5cm）→ 整个物体不认。
+        let axes = ObjectAxes(up: SIMD3<Float>(0, 1, 0), axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1))
+        let segments = [
+            ArSegment(id: 0, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(0, 0.04, 0)),
+            ArSegment(id: 1, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(0.03, 0, 0)),
+            ArSegment(id: 2, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(0, 0, 0.02)),
+        ]
+        let groups = groupSegmentsByDirection(segments, axes: axes)
+        XCTAssertNil(assembleCuboid(vertical: groups.vertical, axisA: groups.axisA, axisB: groups.axisB, axes: axes))
+    }
+
+    func testCylinderMeasurement() {
+        // 杯子：杯口直径 8cm，高 12cm，深度按杯口直径算。
+        let circle = DetectedCircle(
+            center: SIMD3<Float>(0, 0.1, 0), radius: 0.04,
+            normal: SIMD3<Float>(0, 1, 0), source: .depth
+        )
+        let sides = [
+            ArSegment(id: 0, from: SIMD3<Float>(0.03, 0, 0.02), to: SIMD3<Float>(0.03, 0.12, 0.02)),
+            ArSegment(id: 1, from: SIMD3<Float>(-0.03, 0, -0.02), to: SIMD3<Float>(-0.03, 0.12, -0.02)),
+        ]
+        guard let cylinder = measureCylinder(circle: circle, verticalSegments: sides, up: SIMD3<Float>(0, 1, 0)) else {
+            return XCTFail("应量出圆柱")
+        }
+        XCTAssertEqual(cylinder.diameterMeters, 0.08, accuracy: 0.001)
+        XCTAssertEqual(cylinder.heightMeters, 0.12, accuracy: 0.001)
+        XCTAssertEqual(cylinder.depthMeters, cylinder.diameterMeters)
+    }
+
+    func testSimplifyPolylineAndContourSegments() {
+        // 共线点压掉。
+        let line: [CGPoint] = [
+            CGPoint(x: 0, y: 0), CGPoint(x: 25, y: 0), CGPoint(x: 50, y: 0),
+            CGPoint(x: 75, y: 0), CGPoint(x: 100, y: 0),
+        ]
+        XCTAssertEqual(simplifyPolyline(line, tolerance: 4).count, 2)
+        // 正方形轮廓 → 4 条边。
+        let square: [CGPoint] = [
+            CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 0),
+            CGPoint(x: 100, y: 100), CGPoint(x: 0, y: 100),
+        ]
+        XCTAssertEqual(contourSegments(square).count, 4)
+    }
 }

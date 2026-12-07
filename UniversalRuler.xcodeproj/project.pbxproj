@@ -14,9 +14,12 @@
 		180FC31EA011C24EFE31A68C /* ARMeasureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2AB198801CF222420DBB590 /* ARMeasureView.swift */; };
 		C4BB60338E32471C9814F500 /* LaserDistanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D72A49ED52D448648318F352 /* LaserDistanceView.swift */; };
 		8C85595062C613AFA0A6D6BD /* ARMeasureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */; };
+		8E5156369DDE4143BF0F9854 /* ObjectMeasureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EAAC587D5DA4A89ABB167BF /* ObjectMeasureModel.swift */; };
+		1D1CEE1E8BC347AFB42EE94E /* ObjectMeasureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 394A027CB78F4B629C7CA6A4 /* ObjectMeasureView.swift */; };
 		BCDEA934D2501353B4C4CE9F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */; };
 		7BF890EE8BC70BE7F00C030D /* ARMeasureMathTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1977D31B435CB90F3BA482B1 /* ARMeasureMathTests.swift */; };
 		672FC2BC3B292EA05329DA37 /* ARMeasureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */; };
+		072761897B8F4DEAAF757206 /* ObjectMeasureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EAAC587D5DA4A89ABB167BF /* ObjectMeasureModel.swift */; };
 		8D1F2D3C5C327DAFAB4F9F74 /* RulerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C28951688A78EA18814144C /* RulerModel.swift */; };
 /* End PBXBuildFile section */
 
@@ -28,6 +31,8 @@
 		E2AB198801CF222420DBB590 /* ARMeasureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARMeasureView.swift; sourceTree = "<group>"; };
 		D72A49ED52D448648318F352 /* LaserDistanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaserDistanceView.swift; sourceTree = "<group>"; };
 		8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARMeasureModel.swift; sourceTree = "<group>"; };
+		0EAAC587D5DA4A89ABB167BF /* ObjectMeasureModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObjectMeasureModel.swift; sourceTree = "<group>"; };
+		394A027CB78F4B629C7CA6A4 /* ObjectMeasureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObjectMeasureView.swift; sourceTree = "<group>"; };
 		3FB6BD64A997C517BC11CC6E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		0A73360097B047CD35F6843D /* UniversalRuler.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = UniversalRuler.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -49,6 +54,8 @@
 				E2AB198801CF222420DBB590 /* ARMeasureView.swift */,
 				D72A49ED52D448648318F352 /* LaserDistanceView.swift */,
 				8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */,
+				0EAAC587D5DA4A89ABB167BF /* ObjectMeasureModel.swift */,
+				394A027CB78F4B629C7CA6A4 /* ObjectMeasureView.swift */,
 				3FB6BD64A997C517BC11CC6E /* Info.plist */,
 				CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */,
 			); path = UniversalRuler; sourceTree = "<group>"; };
@@ -100,11 +107,14 @@
 				180FC31EA011C24EFE31A68C /* ARMeasureView.swift in Sources */,
 				C4BB60338E32471C9814F500 /* LaserDistanceView.swift in Sources */,
 				8C85595062C613AFA0A6D6BD /* ARMeasureModel.swift in Sources */,
+				8E5156369DDE4143BF0F9854 /* ObjectMeasureModel.swift in Sources */,
+				1D1CEE1E8BC347AFB42EE94E /* ObjectMeasureView.swift in Sources */,
 			); runOnlyForDeploymentPostprocessing = 0; };
 		8E73C075D6E886083200B394 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (
 				7BF890EE8BC70BE7F00C030D /* ARMeasureMathTests.swift in Sources */,
 				672FC2BC3B292EA05329DA37 /* ARMeasureModel.swift in Sources */,
 				8D1F2D3C5C327DAFAB4F9F74 /* RulerModel.swift in Sources */,
+				072761897B8F4DEAAF757206 /* ObjectMeasureModel.swift in Sources */,
 			); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
@@ -223,7 +233,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "iPhone Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -256,7 +266,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "iPhone Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -284,7 +294,7 @@
 		D84D11ADE33FF8882F956C27 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -305,7 +315,7 @@
 		3E4FBF7A95553423807E83EC /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
