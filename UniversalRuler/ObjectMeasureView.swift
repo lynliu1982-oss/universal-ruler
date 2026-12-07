@@ -191,7 +191,8 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     private var rootAnchor: AnchorEntity?
     private var lastBuiltSignature = ""
 
-    // 轮廓检测：每 0.4 秒扫一次，后台队列跑，结果带时间戳存下来。
+    // 轮廓检测：每 0.10 秒扫一次（构建 18，目标 10Hz；in-flight
+    // 标志防重叠，处理跟不上时自动降速），后台队列跑，结果带时间戳存下来。
     private let detectQueue = DispatchQueue(label: "UniversalRuler.objectDetect", qos: .userInitiated)
     private var detectionInFlight = false
     private var nextDetectionTime: TimeInterval = 0
@@ -251,7 +252,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
 
     // MARK: 轮廓检测（Vision）
 
-    /// 每 0.4 秒扫一次画面：VNDetectContoursRequest 找轮廓，深浅两种
+    /// 每 0.10 秒扫一次画面：VNDetectContoursRequest 找轮廓，深浅两种
     /// 极性轮流扫。轮廓点先折线简化成边缘线段，再用激光雷达深度
     /// 反投影成三维线段（深度优先，平面后备；都拿不到就丢掉）。
     /// 同一批轮廓里顺手拟圆（杯口）：拟合在屏幕点数里做。
@@ -261,7 +262,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     ) {
         guard !detectionInFlight, frame.timestamp >= nextDetectionTime else { return }
         detectionInFlight = true
-        nextDetectionTime = frame.timestamp + 0.4
+        nextDetectionTime = frame.timestamp + 0.10
         let dark = darkOnLight
         darkOnLight.toggle()
         let pixels = frame.capturedImage

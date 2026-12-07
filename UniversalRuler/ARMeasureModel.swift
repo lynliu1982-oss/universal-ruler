@@ -670,6 +670,85 @@ func imageCorners(from segments: [ArSegment]) -> [ArPoint] {
     return corners
 }
 
+// MARK: 砖缝中心线（构建 18）
+
+/// 砖缝中心线合并的容差：两条边夹角 ≤10°、横向间距 ≤2cm、
+/// 沿向重叠 ≥ 较短边 40% 时，认为是同一条砖缝的两侧边。
+/// 相邻两条平行砖缝相距一块砖（几十厘米），2cm 不会误并；
+/// 同一条砖缝的两侧边只差一条缝宽（几毫米），检出噪声下
+/// 反投影后也在 2cm 内。
+let kGroutMergeMaxAngleDegrees = 10.0
+let kGroutMergeMaxLateralMeters: Float = 0.02
+let kGroutMergeMinOverlapRatio: Float = 0.4
+
+/// 同一条砖缝的两侧边合并成一条中心线：Vision 检出的矩形边是砖块
+/// 的边，相邻两块砖的边会检出两条平行、只差一条缝宽的边；直接拿
+/// 其中一条当边量，量出来偏半条缝宽。合并后吸附和量长度都用中心线。
+/// 单条边（另一侧没检出）保留兜底。纯函数，可测试。
+func mergeGroutCenterlines(_ segments: [ArSegment]) -> [ArSegment] {
+    var used = [Bool](repeating: false, count: segments.count)
+    var merged: [ArSegment] = []
+    for i in segments.indices where !used[i] {
+        var bestPartner: Int?
+        var bestLateral: Float = .greatestFiniteMagnitude
+        for j in segments.indices where j != i && !used[j] {
+            guard let lateral = groutPairLateral(segments[i], segments[j]) else { continue }
+            if lateral < bestLateral {
+                bestLateral = lateral
+                bestPartner = j
+            }
+        }
+        if let j = bestPartner {
+            used[i] = true
+            used[j] = true
+            merged.append(centerline(of: segments[i], and: segments[j]))
+        } else {
+            used[i] = true
+            merged.append(segments[i])
+        }
+    }
+    return merged
+}
+
+/// 两条边能不能并成同一条缝的中心线：平行、横向间距 ≤2cm、
+/// 沿向重叠 ≥ 较短边 40%。能并返回横向间距（越小越像同一条缝），
+/// 不能并返回 nil。纯函数，可测试。
+private func groutPairLateral(_ a: ArSegment, _ b: ArSegment) -> Float? {
+    let dirA = (a.to - a.from).normalized
+    let dirB = (b.to - b.from).normalized
+    let angle = angleBetween(dirA, dirB)
+    guard min(angle, 180 - angle) <= kGroutMergeMaxAngleDegrees else { return nil }
+    // 横向间距：各自端点到对方所在直线的垂直距离，取最大。
+    func lateralDistance(point: ArPoint, lineFrom: ArPoint, lineDir: ArPoint) -> Float {
+        let offset = point - lineFrom
+        let perpendicular = offset - simd_dot(offset, lineDir) * lineDir
+        return simd_length(perpendicular)
+    }
+    let lateral = max(
+        lateralDistance(point: a.from, lineFrom: b.from, lineDir: dirB),
+        lateralDistance(point: a.to, lineFrom: b.from, lineDir: dirB),
+        lateralDistance(point: b.from, lineFrom: a.from, lineDir: dirA),
+        lateralDistance(point: b.to, lineFrom: a.from, lineDir: dirA)
+    )
+    guard lateral <= kGroutMergeMaxLateralMeters else { return nil }
+    // 沿向重叠：把 b 的端点投影到 a 的方向上，重叠长度 ≥ 较短边 40%。
+    let lenA = a.from.distance(to: a.to)
+    let lenB = b.from.distance(to: b.to)
+    let t1 = simd_dot(b.from - a.from, dirA)
+    let t2 = simd_dot(b.to - a.from, dirA)
+    let overlap = min(max(t1, t2), lenA) - max(min(t1, t2), 0)
+    guard overlap >= kGroutMergeMinOverlapRatio * min(lenA, lenB) else { return nil }
+    return lateral
+}
+
+/// 两条侧边的中心线：端点按就近配对（a.from 配 b 两端中较近的），
+/// 各取中点。纯函数，可测试。
+private func centerline(of a: ArSegment, and b: ArSegment) -> ArSegment {
+    let (bStart, bEnd) = b.from.distance(to: a.from) <= b.to.distance(to: a.from)
+        ? (b.from, b.to) : (b.to, b.from)
+    return ArSegment(id: a.id, from: a.from.midpoint(bStart), to: a.to.midpoint(bEnd))
+}
+
 // MARK: 落点平滑与放点稳定
 
 /// 准星落点平滑：指数滑动平均系数；原始落点一次跳动超过
@@ -782,6 +861,39 @@ func checkSamePlane(_ first: PlacedPoint, _ second: PlacedPoint) -> PlaneCheck {
         return .differentPlane
     }
     return .samePlane
+}
+
+// MARK: 同一平面投影（构建 18）
+
+/// 射线与平面求交：射线 origin + t·direction 与过 planePoint、法线
+/// planeNormal 的平面相交；射线平行平面、或交点在相机身后时返回 nil。
+/// 纯函数，可测试（ChatGPT 方案 §3.6 的 intersectPlane）。
+func intersectPlane(
+    origin: ArPoint, direction: ArPoint,
+    planePoint: ArPoint, planeNormal: ArPoint
+) -> ArPoint? {
+    let n = planeNormal.normalized
+    let denom = simd_dot(direction, n)
+    guard abs(denom) > 1e-6 else { return nil }
+    let t = simd_dot(planePoint - origin, n) / denom
+    guard t > 0 else { return nil }
+    return origin + direction * t
+}
+
+/// 把一个落点沿它与相机的连线投影到指定平面上：落点已在平面上时
+/// 原样返回；射线平行平面时返回 nil（调用方用原点，不硬算）。
+/// 两端各读各的深度时高度误差直接进长度；投影后两端严格共面。
+/// 纯函数，可测试。
+func projectPointOntoPlane(
+    _ point: ArPoint, cameraPosition: ArPoint,
+    planePoint: ArPoint, planeNormal: ArPoint
+) -> ArPoint? {
+    let direction = point - cameraPosition
+    guard simd_length(direction) > 1e-9 else { return nil }
+    return intersectPlane(
+        origin: cameraPosition, direction: direction.normalized,
+        planePoint: planePoint, planeNormal: planeNormal
+    )
 }
 
 // MARK: 圆盘准星（2D 屏幕椭圆）
@@ -1426,6 +1538,9 @@ final class ARMeasureModel: ObservableObject {
     private var detectedEdgeUpdatedAt: TimeInterval = 0
     private var automaticSegmentIDs: Set<Int> = []
     private var lastResolvedTime: TimeInterval = 0
+    /// 最近一帧的相机位置：放点时第二点沿它与相机的连线投影到
+    /// 待定点所在平面上（构建 18 同一平面投影）。
+    private var lastCameraPosition: ArPoint?
     private var lastTarget: CGPoint?
     private var wasCornerSnapped = false
     private var wasEndpointSnapped = false
@@ -1533,6 +1648,7 @@ final class ARMeasureModel: ObservableObject {
         let projected = project(displayed) ?? target
         lastTarget = target
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
+        lastCameraPosition = cameraPosition
         wasEndpointSnapped = endpoint != nil
 
         reticle = ReticleState(
@@ -1543,7 +1659,21 @@ final class ARMeasureModel: ObservableObject {
             ),
             source: source
         )
-        liveCurrentMeters = pendingPoint.map { Double($0.distance(to: displayed)) }
+        // 实时长度：有待定点时，用投影到待定点所在平面上的点算
+        // （与最终成段一致，预览和结果不差那 2cm 内的高度误差）；
+        // 靠上已有端点时不投影（共享端点不能挪走）。
+        let liveTarget: ArPoint
+        if let pending = pendingPlaced, snapKind != .endpoint,
+           let normal = pending.normal,
+           let projectedPoint = projectPointOntoPlane(
+               displayed, cameraPosition: cameraPosition,
+               planePoint: pending.position, planeNormal: normal
+           ) {
+            liveTarget = projectedPoint
+        } else {
+            liveTarget = displayed
+        }
+        liveCurrentMeters = pendingPoint.map { Double($0.distance(to: liveTarget)) }
             ?? measurement.lastSegmentMeters
     }
 
@@ -1588,29 +1718,48 @@ final class ARMeasureModel: ObservableObject {
 
     var canDetectEdge: Bool { !isEraseMode && pendingPoint == nil }
 
-    func updateDetectedEdge(_ edge: DetectedEdge?) {
+    /// 检出的线段至少停留 1 秒（构建 18）：显示出来后，最后一次检到
+    /// 起 1 秒内，检测丢帧、准星稍微挪开也继续显示；超过 1 秒没再
+    /// 检到才消失。detectedEdgeUpdatedAt 只在真检到时更新，
+    /// 选取新鲜度与停留时长用同一个窗口。
+    /// 用户明确按下的清除（放点、选段、清除、切橡皮擦）走 force，立即清。
+    let kDetectedEdgeHoldSeconds: TimeInterval = 1.0
+
+    func updateDetectedEdge(_ edge: DetectedEdge?, force: Bool = false) {
+        updateDetectedEdge(edge, now: ProcessInfo.processInfo.systemUptime, force: force)
+    }
+
+    func updateDetectedEdge(_ edge: DetectedEdge?, now: TimeInterval, force: Bool = false) {
         let candidate: DetectedEdge? = canDetectEdge ? edge.flatMap { edge in
             segments.contains(where: { edge.matches($0) }) ? nil : edge
         } : nil
-        if candidate != detectedEdge { detectedEdge = candidate }
-        detectedEdgeUpdatedAt = ProcessInfo.processInfo.systemUptime
+        if let candidate {
+            if candidate != detectedEdge { detectedEdge = candidate }
+            detectedEdgeUpdatedAt = now
+            return
+        }
+        if !force, detectedEdge != nil, now - detectedEdgeUpdatedAt < kDetectedEdgeHoldSeconds {
+            return
+        }
+        detectedEdge = nil
     }
 
     func selectDetectedEdge() {
         guard let edge = detectedEdge, canDetectEdge,
-              ProcessInfo.processInfo.systemUptime - detectedEdgeUpdatedAt < 0.25 else {
-            updateDetectedEdge(nil)
+              ProcessInfo.processInfo.systemUptime - detectedEdgeUpdatedAt < kDetectedEdgeHoldSeconds else {
+            updateDetectedEdge(nil, force: true)
             return
         }
         let segment = measurement.addSegment(from: edge.from, to: edge.to)
         automaticSegmentIDs.insert(segment.id)
-        updateDetectedEdge(nil)
+        updateDetectedEdge(nil, force: true)
         didComplete(segment)
     }
 
     private func didComplete(_ segment: ArSegment) {
         pendingPoint = nil
         pendingPlaced = nil
+        updateDetectedEdge(nil, force: true)
         segments = measurement.completed
         segmentsVersion += 1
         sceneVersion += 1
@@ -1659,14 +1808,30 @@ final class ARMeasureModel: ObservableObject {
                     break
                 }
             }
-            if let segment = measurement.addPoint(position) {
+            // 同一平面投影（构建 18）：第二点沿它与相机的连线投影到
+            // 待定点所在平面上再成段——两端各读各的深度时，高度误差
+            // 直接进长度；投影后两端严格共面。待定点的射线与平面相交
+            // 就是它自己（它就在平面上），所以只投影第二点。
+            // 靠上已有端点时不投影（共享端点不能挪走）；
+            // 射线平行平面时投影失败，用原点（门已保证在 2cm 内）。
+            var finalPosition = position
+            if current.snapKind != .endpoint,
+               let pending = pendingPlaced, let normal = pending.normal,
+               let camera = lastCameraPosition,
+               let projected = projectPointOntoPlane(
+                   position, cameraPosition: camera,
+                   planePoint: pending.position, planeNormal: normal
+               ) {
+                finalPosition = projected
+            }
+            if let segment = measurement.addPoint(finalPosition) {
                 didComplete(segment)
             }
         } else {
             measurement.addPoint(position)
             pendingPoint = position
             pendingPlaced = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal, normalReliable: current.normalReliable)
-            updateDetectedEdge(nil)
+            updateDetectedEdge(nil, force: true)
             sceneVersion += 1
         }
     }
@@ -1702,7 +1867,7 @@ final class ARMeasureModel: ObservableObject {
     func clearAll() {
         measurement.clear()
         automaticSegmentIDs.removeAll()
-        updateDetectedEdge(nil)
+        updateDetectedEdge(nil, force: true)
         pendingPoint = nil
         pendingPlaced = nil
         segments = []
@@ -1716,7 +1881,7 @@ final class ARMeasureModel: ObservableObject {
 
     func toggleEraseMode() {
         isEraseMode.toggle()
-        updateDetectedEdge(nil)
+        updateDetectedEdge(nil, force: true)
     }
 
     func toggleUnit() {

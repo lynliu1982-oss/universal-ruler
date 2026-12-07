@@ -824,4 +824,144 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(model.reticle?.snapKind, .corner)
         XCTAssertEqual(model.reticle?.position.x ?? 1, 0, accuracy: 0.005)
     }
+
+    // MARK: - 构建 18：同一平面投影
+
+    func testIntersectPlaneHitsPlane() throws {
+        // 相机在 (0, 1, 0)，射线穿过 (0.3, 0.015, -1.4)，与地面 y=0 相交。
+        let hit = try XCTUnwrap(intersectPlane(
+            origin: ArPoint(0, 1, 0),
+            direction: ArPoint(0.3, -0.985, -1.4).normalized,
+            planePoint: ArPoint(0, 0, -1),
+            planeNormal: ArPoint(0, 1, 0)
+        ))
+        XCTAssertEqual(hit.y, 0, accuracy: 0.001)
+        XCTAssertEqual(hit.x, 0.3046, accuracy: 0.001)
+        XCTAssertEqual(hit.z, -1.4213, accuracy: 0.001)
+    }
+
+    func testIntersectPlaneParallelRayReturnsNil() {
+        XCTAssertNil(intersectPlane(
+            origin: ArPoint(0, 1, 0),
+            direction: ArPoint(1, 0, 0),
+            planePoint: ArPoint(0, 0, 0),
+            planeNormal: ArPoint(0, 1, 0)
+        ))
+    }
+
+    func testIntersectPlaneRayPointingAwayReturnsNil() {
+        XCTAssertNil(intersectPlane(
+            origin: ArPoint(0, 1, 0),
+            direction: ArPoint(0, 1, 0),
+            planePoint: ArPoint(0, 0, 0),
+            planeNormal: ArPoint(0, 1, 0)
+        ))
+    }
+
+    func testProjectPointOntoPlane() throws {
+        // 落点高出平面 1.5cm，沿与相机连线投影回平面上。
+        let projected = try XCTUnwrap(projectPointOntoPlane(
+            ArPoint(0.3, 0.015, -1.4),
+            cameraPosition: ArPoint(0, 1, 0),
+            planePoint: ArPoint(0, 0, -1),
+            planeNormal: ArPoint(0, 1, 0)
+        ))
+        XCTAssertEqual(projected.y, 0, accuracy: 0.001)
+        XCTAssertEqual(projected.x, 0.3046, accuracy: 0.001)
+        // 已在平面上的点原样返回。
+        let same = try XCTUnwrap(projectPointOntoPlane(
+            ArPoint(0.3, 0, -1.4),
+            cameraPosition: ArPoint(0, 1, 0),
+            planePoint: ArPoint(0, 0, -1),
+            planeNormal: ArPoint(0, 1, 0)
+        ))
+        XCTAssertEqual(same.x, 0.3, accuracy: 0.001)
+        XCTAssertEqual(same.z, -1.4, accuracy: 0.001)
+    }
+
+    func testPlacePointProjectsSecondPointOntoPendingPlane() throws {
+        // 相机在平面上方 1 米处（不在平面上，否则射线平行平面无交点）。
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let cameraPosition = ArPoint(0, 1, 0)
+        var cameraTransform = matrix_identity_float4x4
+        cameraTransform.columns.3 = SIMD4<Float>(0, 1, 0, 1)
+
+        func place(_ point: ArPoint, normal: ArPoint) {
+            for _ in 0..<4 {
+                model.resolveReticle(
+                    depthPoint: point, depthZ: 1.4, depthNormal: normal,
+                    geometryHits: [], estimatedHits: [],
+                    cameraPosition: cameraPosition, cameraTransform: cameraTransform,
+                    project: { _ in nil }
+                )
+            }
+            model.placePoint()
+        }
+
+        place(ArPoint(0, 0, -1), normal: ArPoint(0, 1, 0))
+        XCTAssertNotNil(model.pendingPoint)
+        // 第二点高出待定点平面 1.5cm（门内容差 2cm，放行）；投影后两端
+        // 严格共面，长度是投影点到第一点的距离（0.5199），不是两点的
+        // 三维距离（0.5002）——差的就是那 1.5cm 高度误差。
+        place(ArPoint(0.3, 0.015, -1.4), normal: ArPoint(0, 1, 0))
+        XCTAssertNil(model.pendingPoint)
+        XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.5199, accuracy: 0.001)
+    }
+
+    // MARK: - 构建 18：砖缝中心线
+
+    func testMergeGroutCenterlinesMergesCloseParallelPair() {
+        let a = ArSegment(id: 0, from: ArPoint(0, 0, 0), to: ArPoint(0.6, 0, 0))
+        let b = ArSegment(id: 0, from: ArPoint(0, 0.004, 0), to: ArPoint(0.6, 0.004, 0))
+        let merged = mergeGroutCenterlines([a, b])
+        XCTAssertEqual(merged.count, 1)
+        XCTAssertEqual(merged[0].from.y, 0.002, accuracy: 0.0001)
+        XCTAssertEqual(merged[0].to.y, 0.002, accuracy: 0.0001)
+        XCTAssertEqual(merged[0].from.x, 0, accuracy: 0.0001)
+        XCTAssertEqual(merged[0].to.x, 0.6, accuracy: 0.0001)
+    }
+
+    func testMergeGroutCenterlinesKeepsFarParallelAndPerpendicular() {
+        let a = ArSegment(id: 0, from: ArPoint(0, 0, 0), to: ArPoint(0.6, 0, 0))
+        // 相邻砖缝相距一块砖（0.3 米），不是同一条缝的两侧边，不并。
+        let far = ArSegment(id: 0, from: ArPoint(0, 0.3, 0), to: ArPoint(0.6, 0.3, 0))
+        let perp = ArSegment(id: 0, from: ArPoint(0, 0, 0), to: ArPoint(0, 0.6, 0))
+        XCTAssertEqual(mergeGroutCenterlines([a, far, perp]).count, 3)
+    }
+
+    func testMergeGroutCenterlinesRejectsShortOverlap() {
+        let a = ArSegment(id: 0, from: ArPoint(0, 0, 0), to: ArPoint(0.6, 0, 0))
+        // 只重叠 5cm（不到较短边 40%），不是同一条缝，不并。
+        let b = ArSegment(id: 0, from: ArPoint(0.55, 0.004, 0), to: ArPoint(0.9, 0.004, 0))
+        XCTAssertEqual(mergeGroutCenterlines([a, b]).count, 2)
+    }
+
+    func testMergeGroutCenterlinesKeepsSingleSegment() {
+        let a = ArSegment(id: 0, from: ArPoint(0, 0, 0), to: ArPoint(0.6, 0, 0))
+        XCTAssertEqual(mergeGroutCenterlines([a]).count, 1)
+    }
+
+    // MARK: - 构建 18：线段停留 1 秒
+
+    func testDetectedEdgeHoldsOneSecond() {
+        let model = ARMeasureModel()
+        let edge = DetectedEdge(
+            from: ArPoint(0, 0, -1), to: ArPoint(0.6, 0, -1),
+            screenStart: CGPoint(x: 20, y: 200), screenEnd: CGPoint(x: 200, y: 200)
+        )
+        model.updateDetectedEdge(edge, now: 100)
+        XCTAssertNotNil(model.detectedEdge)
+        // 0.5 秒后检测丢了、准星挪开：仍显示。
+        model.updateDetectedEdge(nil, now: 100.5)
+        XCTAssertNotNil(model.detectedEdge)
+        // 1 秒后仍无检测：消失。
+        model.updateDetectedEdge(nil, now: 101.2)
+        XCTAssertNil(model.detectedEdge)
+        // 强制清除：1 秒内也立即消失。
+        model.updateDetectedEdge(edge, now: 200)
+        XCTAssertNotNil(model.detectedEdge)
+        model.updateDetectedEdge(nil, now: 200.5, force: true)
+        XCTAssertNil(model.detectedEdge)
+    }
 }

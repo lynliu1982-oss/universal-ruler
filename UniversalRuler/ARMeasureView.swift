@@ -458,7 +458,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let size = arView.bounds.size
         if !edgeDetectionInFlight, frame.timestamp >= nextEdgeDetectionTime {
             edgeDetectionInFlight = true
-            nextEdgeDetectionTime = frame.timestamp + 0.20
+            // 构建 18：目标 10Hz；in-flight 标志防重叠，处理跟不上时
+            // 自动降速（跳过当次），不堵主线程。
+            nextEdgeDetectionTime = frame.timestamp + 0.10
             let pixels = frame.capturedImage
             let camera = frame.camera
             let timestamp = frame.timestamp
@@ -476,7 +478,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     self.edgeDetectionInFlight = false
                     self.edgeFrameTime = timestamp
                     self.edgePlaneID = planeID
-                    self.detectedEdges = rectangles.flatMap { corners -> [ArSegment] in
+                    // 砖缝中心线（构建 18）：同一条缝的两侧边合并成
+                    // 一条中心线，吸附和量长度都用中心线；单侧边保留。
+                    self.detectedEdges = mergeGroutCenterlines(rectangles.flatMap { corners -> [ArSegment] in
                         let points = corners.map { corner -> ArPoint? in
                             let view = CGPoint(x: corner.x, y: 1 - corner.y).applying(displayTransform)
                             let point = CGPoint(x: view.x * size.width, y: view.y * size.height)
@@ -497,7 +501,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                                   from.distance(to: to) >= 0.025 else { return nil }
                             return ArSegment(id: 0, from: from, to: to)
                         }
-                    }
+                    })
                     // 画面角点：边的端点（矩形角点）+ 两条边的交点
                     // （地砖缝十字交叉就是这种交点）。边已反投影到
                     // 放置面上，角点天然在面上；吸附时仍走同一套
@@ -533,7 +537,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     // MARK: 自动识别：矩形（Vision）+ 圆形（轮廓拟合）
 
-    /// 矩形检测：每 0.25 秒扫一次画面。Vision 检出的矩形角点先用激光
+    /// 矩形检测：每 0.10 秒扫一次画面（构建 18，目标 10Hz；in-flight
+    /// 标志防重叠，处理跟不上时自动降速）。Vision 检出的矩形角点先用激光
     /// 雷达深度反投影（真表面点），拿不到深度退到已检测平面反投影
     /// （须在平面实测范围内）；都没拿到角点作废。没激光雷达的设备
     /// 只有平面这一路，来源记在 candidate.source 里。
@@ -546,7 +551,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
               !rectangleDetectionInFlight,
               frame.timestamp >= nextRectangleDetectionTime else { return }
         rectangleDetectionInFlight = true
-        nextRectangleDetectionTime = frame.timestamp + 0.25
+        nextRectangleDetectionTime = frame.timestamp + 0.10
         let pixels = frame.capturedImage
         let camera = frame.camera
         let depthData = frame.sceneDepth
@@ -587,7 +592,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
-    /// 圆形检测：每 0.5 秒扫一次画面。Vision 没有圆形检测，用
+    /// 圆形检测：每 0.10 秒扫一次画面（构建 18，目标 10Hz；in-flight
+    /// 标志防重叠，轮廓检测较重、处理跟不上时自动降速）。Vision 没有圆形检测，用
     /// VNDetectContoursRequest 找轮廓再最小二乘拟圆（model 层纯函数）；
     /// 深浅两种极性轮流扫（一次深色在浅色上，下一次浅色在深色上），
     /// 两种颜色的圆都能认。圆心 + 4 个圆周点取三维点的方式与矩形
@@ -601,7 +607,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
               !circleDetectionInFlight,
               frame.timestamp >= nextCircleDetectionTime else { return }
         circleDetectionInFlight = true
-        nextCircleDetectionTime = frame.timestamp + 0.5
+        nextCircleDetectionTime = frame.timestamp + 0.10
         let darkOnLight = circleDarkOnLight
         circleDarkOnLight.toggle()
         let pixels = frame.capturedImage
