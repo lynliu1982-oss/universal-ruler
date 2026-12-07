@@ -254,6 +254,7 @@ private struct ARMeasureSettingsView: View {
                 Section {
                     Toggle("自动吸附端点", isOn: $model.autoSnapEndpoints)
                     Toggle("自动识别线段", isOn: $model.autoDetectSegments)
+                    Toggle("同一平面检查", isOn: $model.samePlaneCheck)
                 } footer: {
                     Text("开关立即生效，重启 App 后设置还在。")
                 }

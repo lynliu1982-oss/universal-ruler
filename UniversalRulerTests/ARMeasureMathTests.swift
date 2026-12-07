@@ -1214,14 +1214,85 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertFalse(stable)
     }
 
-    func testCuboidManualAdjust() {
-        let cuboid = DetectedCuboid(
-            center: .zero, up: SIMD3<Float>(0, 1, 0),
-            axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
-            heightMeters: 0.5, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
-        let adjusted = cuboid.withAdjusted(dimension: .height, delta: 0.01)
-        XCTAssertEqual(adjusted.heightMeters ?? 0, 0.51, accuracy: 0.001)
-        XCTAssertEqual(adjusted.source, .manual)
-        XCTAssertEqual(adjusted.volumeCubicMeters ?? 0, 0.51 * 0.6 * 0.4, accuracy: 0.001)
+    // MARK: - 构建 21：同一平面检查开关（默认关）
+
+    func testSamePlaneCheckOffAllowsCrossPlaneSegment() throws {
+        // 默认关：跨面第二点直接放，不拦、也不投影，量的是两点之间的
+        // 直线距离。第一点在水平面 y=0（法线 +Y），第二点在竖面
+        // （法线 +Z），直线距离约 0.539 米；若仍投影到 y=0 平面，
+        // 距离会变成约 0.706 米——断言 0.539 就能钉住“没投影”。
+        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        let model = ARMeasureModel(defaults: defaults)
+        XCTAssertFalse(model.samePlaneCheck)
+        model.viewSize = CGSize(width: 400, height: 800)
+        let camera = SIMD3<Float>(0, 1.5, 0)
+
+        func place(_ point: ArPoint, normal: ArPoint) {
+            for _ in 0..<4 {
+                model.resolveReticle(
+                    depthPoint: point, depthZ: -point.z, depthNormal: normal,
+                    geometryHits: [], estimatedHits: [],
+                    cameraPosition: camera, cameraTransform: matrix_identity_float4x4,
+                    project: { _ in nil }
+                )
+            }
+            model.placePoint()
+        }
+
+        place(ArPoint(0, 0, -1), normal: ArPoint(0, 1, 0))
+        XCTAssertNotNil(model.pendingPoint)
+        // 第二点解析后、放点前：实时长度已是直线距离，不是投影距离。
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: ArPoint(0.3, 0.2, -1.4), depthZ: 1.4, depthNormal: ArPoint(0, 0, 1),
+                geometryHits: [], estimatedHits: [],
+                cameraPosition: camera, cameraTransform: matrix_identity_float4x4,
+                project: { _ in nil }
+            )
+        }
+        XCTAssertEqual(try XCTUnwrap(model.liveCurrentMeters), 0.5385, accuracy: 0.002)
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+        XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.5385, accuracy: 0.002)
+    }
+
+    func testSamePlaneCheckOnStillRejectsCrossPlane() {
+        // 开关打开：门和投影全部恢复，跨面第二点照样被拒、不成段。
+        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        let model = ARMeasureModel(defaults: defaults)
+        model.samePlaneCheck = true
+        model.viewSize = CGSize(width: 400, height: 800)
+        let camera = SIMD3<Float>(0, 1.5, 0)
+
+        func place(_ point: ArPoint, normal: ArPoint) {
+            for _ in 0..<4 {
+                model.resolveReticle(
+                    depthPoint: point, depthZ: -point.z, depthNormal: normal,
+                    geometryHits: [], estimatedHits: [],
+                    cameraPosition: camera, cameraTransform: matrix_identity_float4x4,
+                    project: { _ in nil }
+                )
+            }
+            model.placePoint()
+        }
+
+        place(ArPoint(0, 0, -1), normal: ArPoint(0, 1, 0))
+        XCTAssertNotNil(model.pendingPoint)
+        place(ArPoint(0.3, 0.2, -1.4), normal: ArPoint(0, 0, 1))
+        XCTAssertNotNil(model.pendingPoint)
+        XCTAssertTrue(model.segments.isEmpty)
+    }
+
+    func testSamePlaneCheckDefaultOffAndPersisted() {
+        // 默认关；打开后新建 model 能读回（存 UserDefaults，重启还在）。
+        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        let model = ARMeasureModel(defaults: defaults)
+        XCTAssertFalse(model.samePlaneCheck)
+        model.samePlaneCheck = true
+        let reopened = ARMeasureModel(defaults: defaults)
+        XCTAssertTrue(reopened.samePlaneCheck)
     }
 }

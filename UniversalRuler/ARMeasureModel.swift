@@ -1551,8 +1551,19 @@ final class ARMeasureModel: ObservableObject {
             }
         }
     }
+    /// 同一平面检查（构建 21）：默认关，存 UserDefaults，重启 App 后还在。
+    /// 关掉后放点不再拦跨面、也不再把第二点投影到待定点所在平面上，
+    /// 量的是两点之间的直线距离（和苹果测距仪一样）；开时门和投影
+    /// 全部恢复（先拦后投影）。法线估计误差大时这道门常把同一个面
+    /// 误判成不在同一面，所以先默认关掉。
+    @Published var samePlaneCheck: Bool = false {
+        didSet {
+            defaults.set(samePlaneCheck, forKey: Self.samePlaneCheckKey)
+        }
+    }
     private static let autoSnapEndpointsKey = "ar.autoSnapEndpoints"
     private static let autoDetectSegmentsKey = "ar.autoDetectSegments"
+    private static let samePlaneCheckKey = "ar.samePlaneCheck"
     private let defaults: UserDefaults
     @Published var dragOffset: CGSize = .zero
     @Published var viewSize: CGSize = .zero
@@ -1592,6 +1603,7 @@ final class ARMeasureModel: ObservableObject {
         self.defaults = defaults
         autoSnapEndpoints = defaults.object(forKey: Self.autoSnapEndpointsKey) as? Bool ?? true
         autoDetectSegments = defaults.object(forKey: Self.autoDetectSegmentsKey) as? Bool ?? true
+        samePlaneCheck = defaults.object(forKey: Self.samePlaneCheckKey) as? Bool ?? false
     }
 
     // MARK: 会话配置
@@ -1717,11 +1729,12 @@ final class ARMeasureModel: ObservableObject {
             ),
             source: source
         )
-        // 实时长度：有待定点时，用投影到待定点所在平面上的点算
+        // 实时长度：门开时，有待定点时用投影到待定点所在平面上的点算
         // （与最终成段一致，预览和结果不差那 2cm 内的高度误差）；
+        // 门关时（构建 21）不投影，直接算两点之间的直线距离；
         // 靠上已有端点时不投影（共享端点不能挪走）。
         let liveTarget: ArPoint
-        if let pending = pendingPlaced, snapKind != .endpoint,
+        if samePlaneCheck, let pending = pendingPlaced, snapKind != .endpoint,
            let normal = pending.normal,
            let projectedPoint = projectPointOntoPlane(
                displayed, cameraPosition: cameraPosition,
@@ -1836,11 +1849,15 @@ final class ARMeasureModel: ObservableObject {
         }
         let position = current.position
         if measurement.hasPendingPoint {
-            // 同平面门（构建 12 恢复）：第二点必须和待定点在同一平面上，
-            // 否则不成段。05d857e 重写放点流程时把这道门删了，17.5 厘米
-            // 那条线就是这样横跨台面边沿量出来的——门删了之后，
-            // checkSamePlane 只剩死代码，一个调用方都没有。
-            if let pending = pendingPlaced {
+            // 同平面门（构建 12 恢复，构建 21 加开关：默认关）：
+            // 开时第二点必须和待定点在同一平面上，否则不成段。
+            // 05d857e 重写放点流程时把这道门删了，17.5 厘米那条线就是
+            // 这样横跨台面边沿量出来的——门删了之后，checkSamePlane
+            // 只剩死代码，一个调用方都没有。
+            // 关时整道门跳过（checkSamePlane 那路和靠上已有端点时只查
+            // 端点到待定点平面距离那路都跳过），第二点直接放——法线
+            // 估计误差大时这道门常把同一个面误判成不在同一面。
+            if samePlaneCheck, let pending = pendingPlaced {
                 let check: PlaneCheck
                 if current.snapKind == .endpoint {
                     // 靠上已有端点：只看端点到待定点所在平面的距离；
@@ -1866,14 +1883,18 @@ final class ARMeasureModel: ObservableObject {
                     break
                 }
             }
-            // 同一平面投影（构建 18）：第二点沿它与相机的连线投影到
-            // 待定点所在平面上再成段——两端各读各的深度时，高度误差
-            // 直接进长度；投影后两端严格共面。待定点的射线与平面相交
-            // 就是它自己（它就在平面上），所以只投影第二点。
+            // 同一平面投影（构建 18，构建 21 加开关：门关时停）：
+            // 开时第二点沿它与相机的连线投影到待定点所在平面上再成段
+            // ——两端各读各的深度时，高度误差直接进长度；投影后两端
+            // 严格共面。待定点的射线与平面相交就是它自己（它就在平面
+            // 上），所以只投影第二点。
+            // 关时跳过投影：门关了就没法再保证两点共面，继续投影会把
+            // 跨面的真距离悄悄压扁，数字是错的还看不出来；关时量的是
+            // 两点之间的直线距离（和苹果测距仪一样）。
             // 靠上已有端点时不投影（共享端点不能挪走）；
             // 射线平行平面时投影失败，用原点（门已保证在 2cm 内）。
             var finalPosition = position
-            if current.snapKind != .endpoint,
+            if samePlaneCheck, current.snapKind != .endpoint,
                let pending = pendingPlaced, let normal = pending.normal,
                let camera = lastCameraPosition,
                let projected = projectPointOntoPlane(
