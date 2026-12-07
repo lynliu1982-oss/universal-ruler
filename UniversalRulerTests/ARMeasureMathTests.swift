@@ -1051,16 +1051,16 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(model.reticle?.position.z ?? 0, -1, accuracy: 0.005)
     }
 
-    func testPlacementStabilityMedianTwoCentimeters() {
-        // 4 个样本在 1.5cm 内抖动（旧门两两互比 1cm 过不去），中位数门放行；
-        // 再来一个 10cm 外的跳变样本，门重新关上。
+    func testPlacementStabilityMedianThreeCentimeters() {
+        // 构建 21：门放宽到 3cm。4 个样本在 2.5cm 内抖动（2cm 门过不去），
+        // 中位数门放行；再来一个 10cm 外的跳变样本，门重新关上。
         let stability = PlacementStability()
         XCTAssertFalse(stability.isStable)
         stability.add(ArPoint(0, 0, 0))
-        stability.add(ArPoint(0.015, 0, 0))
-        stability.add(ArPoint(-0.015, 0, 0))
+        stability.add(ArPoint(0.025, 0, 0))
+        stability.add(ArPoint(-0.025, 0, 0))
         XCTAssertFalse(stability.isStable)
-        stability.add(ArPoint(0, 0.015, 0))
+        stability.add(ArPoint(0, 0.025, 0))
         XCTAssertTrue(stability.isStable)
         stability.add(ArPoint(0.1, 0, 0))
         XCTAssertFalse(stability.isStable)
@@ -1294,5 +1294,31 @@ final class ARMeasureMathTests: XCTestCase {
         model.samePlaneCheck = true
         let reopened = ARMeasureModel(defaults: defaults)
         XCTAssertTrue(reopened.samePlaneCheck)
+    }
+
+    // MARK: - 构建 21：L 形补全删除，U 形补全保留
+
+    func testLShapeNoLongerRecognized() {
+        // 两条共端点的垂直邻边：以前会补两条边拼矩形、显示面积；
+        // 构建 21 删掉 L 形补全，现在什么图形都不认。
+        let segments = [
+            ArSegment(id: 1, from: ArPoint(0, 0, 0), to: ArPoint(0.5, 0, 0)),
+            ArSegment(id: 2, from: ArPoint(0, 0, 0), to: ArPoint(0, 0.3, 0)),
+        ]
+        XCTAssertTrue(recognizeShapes(segments).isEmpty)
+    }
+
+    func testUShapeStillRecognized() {
+        // 三条边连成的 U 形链：补最后一条边，认作矩形，面积 0.15 平方米。
+        let segments = [
+            ArSegment(id: 1, from: ArPoint(0, 0, 0), to: ArPoint(0.5, 0, 0)),
+            ArSegment(id: 2, from: ArPoint(0.5, 0, 0), to: ArPoint(0.5, 0.3, 0)),
+            ArSegment(id: 3, from: ArPoint(0.5, 0.3, 0), to: ArPoint(0, 0.3, 0)),
+        ]
+        let shapes = recognizeShapes(segments)
+        XCTAssertEqual(shapes.count, 1)
+        XCTAssertEqual(shapes.first?.kind.label, "矩形")
+        XCTAssertEqual(shapes.first?.areaSquareMeters ?? 0, 0.15, accuracy: 0.001)
+        XCTAssertEqual(shapes.first?.missingEdges.count, 1)
     }
 }

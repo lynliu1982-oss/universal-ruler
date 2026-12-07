@@ -784,8 +784,10 @@ final class ReticleSmoother {
 /// 别一帧的跳变就放点。配合 ReticleSmoother 用。
 /// 构建 19：空白墙上落点会飘，4 个样本两两互比 1cm 的门永远过不去；
 /// 改成取中位数、离中位数 2cm 内算稳，单个跳变样本不再一票否决。
+/// 构建 21：2cm 还是太容易拦，提示“落点还在漂移”跳得太勤；
+/// 再放宽到离中位数 3cm 内算稳（别一下放太宽，真漂移仍要拦）。
 let kPlacementStabilitySamples = 4
-let kPlacementStabilitySpreadMeters: Float = 0.02
+let kPlacementStabilitySpreadMeters: Float = 0.03
 
 /// 若干点的分量中位数（中位数点比均值抗跳变）。
 func medianPoint(_ points: [ArPoint]) -> ArPoint {
@@ -812,7 +814,7 @@ final class PlacementStability {
         }
     }
 
-    /// 最近 4 次落点都有、且离中位数都在 2 厘米内，才算稳住了。
+    /// 最近 4 次落点都有、且离中位数都在 3 厘米内，才算稳住了。
     var isStable: Bool {
         guard recent.count >= kPlacementStabilitySamples else { return false }
         let median = medianPoint(recent)
@@ -1089,14 +1091,15 @@ private func tryUChain(ids: [Int], pts: [ArPoint], segments: [ArSegment]) -> ArS
 }
 
 /// 从已量的线段里识别矩形 / 平行四边形。
-/// 只认两种够格的情况：两条共端点的邻边（L 形），或三条边连成的链（U 形）。
+/// 只认一种够格的情况：三条边连成的链（U 形）。
+/// L 形补全（构建 21 删掉）：两条共端点的邻边不再自动补边拼矩形、
+/// 不再显示面积——用户说删掉。
 /// 两条互不相接的平行线不认——容易把不同物体的边硬凑成图形。
 /// 已经量满四条边的闭合图形不认，没什么可补的。
 /// 单线、夹角过小（<30° 或 >150°）、边 <5cm 的都不认。
 func recognizeShapes(_ segments: [ArSegment]) -> [ArShape] {
     guard segments.count >= 2 else { return [] }
     var shapes: [ArShape] = []
-    var usedInU = Set<Int>()
 
     // 先认 U 形：以每条线段为中间边，找两边各接一条的链。
     for s2 in segments {
@@ -1112,46 +1115,8 @@ func recognizeShapes(_ segments: [ArSegment]) -> [ArShape] {
                 let p3 = samePoint(s3.from, p2) ? s3.to : s3.from
                 if let shape = tryUChain(ids: [s1.id, s2.id, s3.id], pts: [p0, p1, p2, p3], segments: segments) {
                     shapes.append(shape)
-                    usedInU.formUnion([s1.id, s2.id, s3.id])
                 }
             }
-        }
-    }
-
-    // 再认 L 形：两条共端点的邻边，补出平行四边形的另外两条边。
-    // 第四角点 D = B + C − A。
-    for i in segments.indices {
-        for j in (i + 1)..<segments.count {
-            let s1 = segments[i], s2 = segments[j]
-            guard !usedInU.contains(s1.id), !usedInU.contains(s2.id) else { continue }
-            let shared = sharedEndpoints(s1, s2)
-            guard shared.count == 1 else { continue }
-            let a = shared[0]
-            let b = samePoint(s1.from, a) ? s1.to : s1.from
-            let c = samePoint(s2.from, a) ? s2.to : s2.from
-            let ab = b - a, ac = c - a
-            guard simd_length(ab) >= kShapeMinEdgeMeters,
-                  simd_length(ac) >= kShapeMinEdgeMeters else {
-                continue
-            }
-            let angle = angleBetween(ab, ac)
-            guard isPlausibleAdjacentAngle(angle) else { continue }
-            let d = b + c - a
-            var missing: [ArSegment] = []
-            if !hasSegment(segments, b, d) {
-                missing.append(ArSegment(id: -1, from: b, to: d))
-            }
-            if !hasSegment(segments, c, d) {
-                missing.append(ArSegment(id: -1, from: c, to: d))
-            }
-            guard !missing.isEmpty else { continue }
-            shapes.append(ArShape(
-                kind: isRightAngle(angle) ? .rectangle : .parallelogram,
-                corners: [a, b, d, c],
-                areaSquareMeters: Double(simd_length(simd_cross(ab, ac))),
-                sourceSegmentIds: [s1.id, s2.id],
-                missingEdges: missing
-            ))
         }
     }
 
@@ -1970,7 +1935,7 @@ final class ARMeasureModel: ObservableObject {
     // MARK: 图形识别门控
 
     /// 图形识别只在准星停留在某条线段上时展示：只认包含该线段的图形
-    /// （L 形两条共端点邻边 / U 形三条边链，见 recognizeShapes）。
+    /// （U 形三条边链，见 recognizeShapes；L 形补全构建 21 已删）。
     /// 准星离开线段时图形隐藏；线段变化时强制重算。
     func updateActiveShapes(nearSegment: ArSegment?) {
         let nearId = nearSegment?.id
