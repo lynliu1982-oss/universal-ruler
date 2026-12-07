@@ -842,16 +842,21 @@ func medianCuboid(of candidates: [DetectedCuboid]) -> DetectedCuboid? {
 // 的判断本身，真正的投影/累积动作在 View 里。
 
 /// 离群截尾：以锁定三维中心为基准，删掉离中心过远的点（桌面/背景
-/// 点）。阈值按中位距离自适应：max(3×中位距离, 中位距离+0.12m)。
-/// 合法长条物体（点沿 0.4m 长 spread，中位距离约 0.1m）阈值约
-/// 0.3m，全留；棉签盒（点离中心 ≤0.08m）阈值约 0.17m，0.3m 外
-/// 的桌面点全删。点太少（<8）不截，免得把刚锁定的小目标截没。
-/// 纯函数，可测试。
+/// 点）。阈值按中位距离 + 中位绝对偏差（MAD）自适应：
+/// max(中位距离 + 3×MAD, 中位距离 + 0.08m, 1.5×中位距离)。
+/// 只用“3×中位距离”太松：棉签盒点中位距离 0.064m 时阈值 0.19m，
+/// 0.166m 外的桌面点截不掉，OBB 仍宽 0.32m（构建 23 首轮云端测试
+/// 抓到的真失败）。MAD 项让阈值跟上点云自身的离散程度：盒子点
+/// 集中（MAD 约 0.013m）时阈值约 0.144m，桌面点全删；合法长条
+/// 物体（点沿 0.4m 长 spread，中位距离约 0.1m、MAD 约 0.05m）
+/// 阈值约 0.25m，端点全留。点太少（<8）不截，免得把刚锁定的小
+/// 目标截没。纯函数，可测试。
 func trimOutlierPoints(_ points: [ArPoint], center: ArPoint) -> [ArPoint] {
     guard points.count >= 8 else { return points }
     let distances = points.map { simd_distance($0, center) }
     guard let median = medianFloat(distances), median > 0 else { return points }
-    let threshold = max(3 * median, median + 0.12)
+    let mad = medianFloat(distances.map { abs($0 - median) }) ?? 0
+    let threshold = max(median + 3 * mad, median + 0.08, 1.5 * median)
     return points.filter { simd_distance($0, center) <= threshold }
 }
 
