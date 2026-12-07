@@ -183,7 +183,11 @@ final class ARMeasureMathTests: XCTestCase {
 
         place(ArPoint(0, 0, -1), normal: ArPoint(0, 1, 0))
         XCTAssertNotNil(model.pendingPoint)
-        place(ArPoint(0.3, 0, -1.4), normal: ArPoint(0, 0, 1))
+        // 构建 15：同平面门已恢复，第二点必须和第一点在同一平面上，
+        // 所以这里用法线 +Y（同一水平面），三维距离仍是 0.5 米；
+        // 旧版写 +Z 是跨面点，门恢复后会被拒（正是截图里 17.5 厘米
+        // 线跨台面边沿的那种情况）。
+        place(ArPoint(0.3, 0, -1.4), normal: ArPoint(0, 1, 0))
         XCTAssertNil(model.pendingPoint)
         XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.5, accuracy: 0.0001)
         place(ArPoint(0.7, 0, -1.4), normal: ArPoint(0, 0, 1))
