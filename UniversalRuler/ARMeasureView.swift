@@ -18,6 +18,7 @@ import simd
 
 struct ARMeasureView: View {
     @StateObject private var model = ARMeasureModel()
+    @State private var showSettings = false
 
     var body: some View {
         ZStack {
@@ -185,6 +186,16 @@ struct ARMeasureView: View {
         }
         .navigationTitle("AR 尺")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape")
+                }
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            ARMeasureSettingsView(model: model)
+        }
         .onChange(of: model.reticle?.snapKind) { old, new in
             // 吸附震动：只在“没吸住变吸住”的瞬间轻震一次。
             if shouldVibrateOnSnapChange(wasSnapped: old != nil && old != SnapKind.none, isSnapped: new != nil && new != SnapKind.none) {
@@ -228,6 +239,28 @@ struct ARMeasureView: View {
         guard len > kReticleMaxDragPixels else { return translation }
         let scale = kReticleMaxDragPixels / len
         return CGSize(width: translation.width * scale, height: translation.height * scale)
+    }
+}
+
+// MARK: - AR 尺设置（构建 19）
+
+/// 右上角齿轮进来的设置页：两个开关，立即生效，存 UserDefaults。
+private struct ARMeasureSettingsView: View {
+    @ObservedObject var model: ARMeasureModel
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("自动吸附端点", isOn: $model.autoSnapEndpoints)
+                    Toggle("自动识别线段", isOn: $model.autoDetectSegments)
+                } footer: {
+                    Text("开关立即生效，重启 App 后设置还在。")
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+        }
     }
 }
 

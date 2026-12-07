@@ -1518,6 +1518,31 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var detectedCircle: DetectedCircle?
     @Published private(set) var message: String?
     @Published private(set) var isEraseMode = false
+
+    /// 设置开关（构建 19）：默认开，存 UserDefaults，重启 App 后还在。
+    /// 自动吸附端点：棱角吸附（特征点 + 画面角点）+ 端点吸附；关掉后
+    /// 落点就是准星当前位置。
+    @Published var autoSnapEndpoints: Bool = true {
+        didSet {
+            defaults.set(autoSnapEndpoints, forKey: Self.autoSnapEndpointsKey)
+            if !autoSnapEndpoints {
+                wasCornerSnapped = false
+                wasEndpointSnapped = false
+            }
+        }
+    }
+    /// 自动识别线段：检出的边显示 +“选取此线段”；关掉后不显示、不出按钮。
+    @Published var autoDetectSegments: Bool = true {
+        didSet {
+            defaults.set(autoDetectSegments, forKey: Self.autoDetectSegmentsKey)
+            if !autoDetectSegments {
+                updateDetectedEdge(nil, force: true)
+            }
+        }
+    }
+    private static let autoSnapEndpointsKey = "ar.autoSnapEndpoints"
+    private static let autoDetectSegmentsKey = "ar.autoDetectSegments"
+    private let defaults: UserDefaults
     @Published var dragOffset: CGSize = .zero
     @Published var viewSize: CGSize = .zero
     /// 场景实体版本号：线段 / 补边 / 待定点变化时 +1，coordinator 据此重建实体。
@@ -1552,7 +1577,11 @@ final class ARMeasureModel: ObservableObject {
     private var rectangleDwell = AutoDetectDwell()
     private var circleDwell = AutoDetectDwell()
 
-    init() {}
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        autoSnapEndpoints = defaults.object(forKey: Self.autoSnapEndpointsKey) as? Bool ?? true
+        autoDetectSegments = defaults.object(forKey: Self.autoDetectSegmentsKey) as? Bool ?? true
+    }
 
     // MARK: 会话配置
 
@@ -1622,20 +1651,30 @@ final class ARMeasureModel: ObservableObject {
         // 画面角点，8/10cm 迟滞），再端点（5/7cm 迟滞，优先覆盖）。
         // 05d857e 删掉特征点接线后棱角吸附彻底死了，截图里地砖缝
         // 交叉点不吸就是这个原因——不是特征点少，是根本没去查。
-        let cornerSnap = snapToFeaturePoint(
-            base: position, normal: normal, planeId: planeID,
-            featurePoints: featurePoints, imageCorners: imageCorners,
-            wasCornerSnapped: wasCornerSnapped
-        )
-        var point = cornerSnap.position
-        var snapKind: SnapKind = cornerSnap.snapped ? .corner : .none
-        wasCornerSnapped = cornerSnap.snapped
-        let endpoint = findEndpointSnapTarget(
-            point: point, existing: eligibleEndpoints, wasEndpointSnapped: wasEndpointSnapped
-        )
-        if let endpoint {
-            point = endpoint
-            snapKind = .endpoint
+        // 设置开关（构建 19）：关掉自动吸附端点后，落点就是准星当前
+        // 位置，不吸棱角也不吸端点；迟滞状态清掉，重开不带旧状态。
+        var point = position
+        var snapKind: SnapKind = .none
+        var endpoint: ArPoint?
+        if autoSnapEndpoints {
+            let cornerSnap = snapToFeaturePoint(
+                base: position, normal: normal, planeId: planeID,
+                featurePoints: featurePoints, imageCorners: imageCorners,
+                wasCornerSnapped: wasCornerSnapped
+            )
+            point = cornerSnap.position
+            snapKind = cornerSnap.snapped ? .corner : .none
+            wasCornerSnapped = cornerSnap.snapped
+            endpoint = findEndpointSnapTarget(
+                point: point, existing: eligibleEndpoints, wasEndpointSnapped: wasEndpointSnapped
+            )
+            if let endpoint {
+                point = endpoint
+                snapKind = .endpoint
+            }
+        } else {
+            wasCornerSnapped = false
+            wasEndpointSnapped = false
         }
         if let previous = reticle, let lastTarget,
            previous.source != source || previous.planeId != planeID ||
@@ -1716,7 +1755,7 @@ final class ARMeasureModel: ObservableObject {
         handleRoundButtonTap()
     }
 
-    var canDetectEdge: Bool { !isEraseMode && pendingPoint == nil }
+    var canDetectEdge: Bool { !isEraseMode && pendingPoint == nil && autoDetectSegments }
 
     /// 检出的线段至少停留 1 秒（构建 18）：显示出来后，最后一次检到
     /// 起 1 秒内，检测丢帧、准星稍微挪开也继续显示；超过 1 秒没再

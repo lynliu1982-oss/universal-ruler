@@ -964,4 +964,45 @@ final class ARMeasureMathTests: XCTestCase {
         model.updateDetectedEdge(nil, now: 200.5, force: true)
         XCTAssertNil(model.detectedEdge)
     }
+
+    // MARK: - 构建 19：设置开关
+
+    func testAutoSnapEndpointsOffDisablesSnap() {
+        // 关掉自动吸附端点：画面角点就在 5cm 外也不吸，落点就是准星当前位置。
+        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        let model = ARMeasureModel(defaults: defaults)
+        model.viewSize = CGSize(width: 400, height: 800)
+        model.autoSnapEndpoints = false
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: SIMD3<Float>(0.05, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 1, 0),
+                geometryHits: [], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                featurePoints: [], imageCorners: [SIMD3<Float>(0, 0, -1)],
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertEqual(model.reticle?.snapKind, .none)
+        XCTAssertEqual(model.reticle?.position.x ?? 1, 0.05, accuracy: 0.005)
+    }
+
+    func testAutoDetectSegmentsOffHidesDetectedEdge() {
+        // 关掉自动识别线段：检出的边不显示；开关关掉的瞬间，已显示的边立即消失。
+        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        let model = ARMeasureModel(defaults: defaults)
+        let edge = DetectedEdge(
+            from: ArPoint(0, 0, -1), to: ArPoint(0.6, 0, -1),
+            screenStart: CGPoint(x: 20, y: 200), screenEnd: CGPoint(x: 200, y: 200)
+        )
+        XCTAssertTrue(model.canDetectEdge)
+        model.updateDetectedEdge(edge, now: 100)
+        XCTAssertNotNil(model.detectedEdge)
+        model.autoDetectSegments = false
+        XCTAssertNil(model.detectedEdge)
+        XCTAssertFalse(model.canDetectEdge)
+        model.updateDetectedEdge(edge, now: 101)
+        XCTAssertNil(model.detectedEdge)
+    }
 }
