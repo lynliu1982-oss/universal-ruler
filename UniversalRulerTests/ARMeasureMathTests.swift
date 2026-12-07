@@ -1518,4 +1518,140 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertTrue(projectedBoxFitsWithin(barely, allowed: green))
         XCTAssertFalse(projectedBoxFitsWithin([], allowed: green))
     }
+
+    // MARK: - 构建 24：真实边界追踪 + 轮廓兜底 + 黄盒截断显示
+
+    private func gridSet(_ cells: [(Int, Int)]) -> Set<SIMD2<Int>> {
+        Set(cells.map { SIMD2<Int>($0.0, $0.1) })
+    }
+
+    /// 追踪出来的轮廓每一步都落在 8 邻格里（含首尾相接），才是“一圈线”。
+    private func assertClosedLoop(_ contour: [SIMD2<Int>], file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertGreaterThanOrEqual(contour.count, 3, file: file, line: line)
+        for i in contour.indices {
+            let a = contour[i], b = contour[(i + 1) % contour.count]
+            let step = max(abs(a.x - b.x), abs(a.y - b.y))
+            XCTAssertEqual(step, 1, "轮廓在 \(a) 到 \(b) 处断了（步长 \(step)）", file: file, line: line)
+        }
+    }
+
+    func testTraceBoundaryGridSquareOrdersLoop() {
+        // 3x3 方块：外边界 8 个格，按邻接顺序走一圈，不重不漏。
+        let cells = gridSet((0...2).flatMap { x in (0...2).map { y in (x, y) } })
+        let traced = traceBoundaryGrid(inside: cells)
+        XCTAssertEqual(traced.count, 8)
+        XCTAssertEqual(Set(traced), Set(cells).subtracting([SIMD2<Int>(1, 1)]))
+        assertClosedLoop(traced)
+    }
+
+    func testTraceBoundaryGridFollowsNotch() {
+        // 杯子把手式的凹口：5x5 方块顶边挖掉 (2,0)、(2,1) 两格，
+        // 凹口底 (2,2) 必须在轮廓线上；凸包会把凹口桥接，(2,2) 不在包上。
+        var cells: [(Int, Int)] = []
+        for x in 0...4 {
+            for y in 0...4 where !(x == 2 && y <= 1) {
+                cells.append((x, y))
+            }
+        }
+        let traced = traceBoundaryGrid(inside: gridSet(cells))
+        XCTAssertTrue(traced.contains(SIMD2<Int>(2, 2)), "轮廓没跟着凹口走到底")
+        assertClosedLoop(traced)
+        let hull = convexHull2D(cells.map { SIMD2<Float>(Float($0.0), Float($0.1)) })
+        XCTAssertFalse(hull.contains(SIMD2<Float>(2, 2)), "凸包不该含凹口底点")
+    }
+
+    func testTraceBoundaryGridLargestComponent() {
+        // 主块上面飘一个孤立噪点：轮廓只跟最大的那块走，不勾噪点的小圈。
+        var cells: [(Int, Int)] = [(10, 0)]
+        for x in 0...2 {
+            for y in 5...7 { cells.append((x, y)) }
+        }
+        let traced = traceBoundaryGrid(inside: gridSet(cells))
+        XCTAssertEqual(traced.count, 8)
+        XCTAssertTrue(traced.contains(SIMD2<Int>(0, 5)))
+        XCTAssertFalse(traced.contains(SIMD2<Int>(10, 0)))
+        assertClosedLoop(traced)
+    }
+
+    func testTraceBoundaryGridDegenerate() {
+        XCTAssertEqual(traceBoundaryGrid(inside: []), [])
+        XCTAssertEqual(traceBoundaryGrid(inside: gridSet([(3, 3)])), [SIMD2<Int>(3, 3)])
+    }
+
+    func testOutlineEstimateCuboidFromCorners() {
+        // 黑杯子兜底（纯逻辑版）：轮廓外接框四个角在同一深度上反投影，
+        // 宽 10cm、高 12cm，中心 (0, 0.06, 0)；深记缺，来源记估算。
+        let center = ArPoint(0, 0.06, 0)
+        let corners: [ArPoint] = [
+            ArPoint(-0.05, 0, 0), ArPoint(0.05, 0, 0),
+            ArPoint(-0.05, 0.12, 0), ArPoint(0.05, 0.12, 0),
+        ]
+        let cuboid = estimatedCuboidFromOutline(
+            corners: corners, center: center,
+            axisA: ArPoint(1, 0, 0), axisB: ArPoint(0, 0, 1))
+        XCTAssertNotNil(cuboid)
+        XCTAssertEqual(cuboid?.widthMeters ?? 0, 0.10, accuracy: 0.001)
+        XCTAssertEqual(cuboid?.heightMeters ?? 0, 0.12, accuracy: 0.001)
+        XCTAssertNil(cuboid?.depthMeters)
+        XCTAssertEqual(cuboid?.source, .outlineEstimate)
+        XCTAssertEqual(cuboid?.estimatedFaces, Set(ObjectFace.allCases))
+        // 最大维 <5cm 不认。
+        let tiny = estimatedCuboidFromOutline(
+            corners: [ArPoint(-0.02, 0, 0), ArPoint(0.02, 0, 0),
+                      ArPoint(-0.02, 0.04, 0), ArPoint(0.02, 0.04, 0)],
+            center: center, axisA: ArPoint(1, 0, 0), axisB: ArPoint(0, 0, 1))
+        XCTAssertNil(tiny)
+        XCTAssertNil(estimatedCuboidFromOutline(
+            corners: Array(corners.prefix(3)), center: center,
+            axisA: ArPoint(1, 0, 0), axisB: ArPoint(0, 0, 1)))
+    }
+
+    func testClippedCuboidScaleShrinksToFit() {
+        // 投影 300×300、中心 (150,150)，绿框 200×200（50,50）：
+        // 四边各剩 100pt 余量，半宽 150pt，等比缩到 2/3 正好贴边。
+        let projected = CGRect(x: 0, y: 0, width: 300, height: 300)
+        let green = CGRect(x: 50, y: 50, width: 200, height: 200)
+        XCTAssertEqual(clippedCuboidScale(projectedRect: projected, allowed: green) ?? 0, 2.0 / 3.0, accuracy: 0.001)
+        // 已在框里：不用缩。
+        XCTAssertEqual(clippedCuboidScale(
+            projectedRect: CGRect(x: 60, y: 60, width: 100, height: 100), allowed: green) ?? 0, 1, accuracy: 0.001)
+        // 中心本身在框外：缩了也没意义，不出。
+        XCTAssertNil(clippedCuboidScale(
+            projectedRect: CGRect(x: 300, y: 300, width: 100, height: 100), allowed: green))
+        // 要缩到 5% 以下：不如不出。
+        XCTAssertNil(clippedCuboidScale(
+            projectedRect: CGRect(x: -900, y: -900, width: 2000, height: 2000), allowed: green))
+    }
+
+    func testClippedCuboidMarksEstimate() {
+        // 截断后的盒子各维等比缩小、来源改记估算、六面全标估算；
+        // 缺失的维仍记缺，不编数。
+        let original = DetectedCuboid(
+            center: ArPoint(0, 0.06, 0), up: ArPoint(0, 1, 0),
+            axisA: ArPoint(1, 0, 0), axisB: ArPoint(0, 0, 1),
+            heightMeters: 0.12, widthMeters: 0.10, depthMeters: nil, source: .maskOBB)
+        let clipped = clippedCuboid(original, scale: 0.5)
+        XCTAssertEqual(clipped.heightMeters ?? 0, 0.06, accuracy: 0.001)
+        XCTAssertEqual(clipped.widthMeters ?? 0, 0.05, accuracy: 0.001)
+        XCTAssertNil(clipped.depthMeters)
+        XCTAssertEqual(clipped.source, .outlineEstimate)
+        XCTAssertEqual(clipped.estimatedFaces, Set(ObjectFace.allCases))
+    }
+
+    func testEstimatedCylinderDiameter() {
+        // 圆心与圆周点三维距离 4cm → 直径 8cm；距离 2cm → 直径 4cm，
+        // <5cm 不认。
+        XCTAssertEqual(
+            estimatedCylinderDiameter(center: ArPoint(0, 0, 0), rim: ArPoint(0.04, 0, 0)) ?? 0,
+            0.08, accuracy: 0.001)
+        XCTAssertNil(estimatedCylinderDiameter(center: ArPoint(0, 0, 0), rim: ArPoint(0.02, 0, 0)))
+    }
+
+    func testEstimatedCylinderDwellKeyDiffers() {
+        // 估算圆柱与实测圆柱停留键不同：估算值顶不掉实测值，反过来也一样。
+        let measured = DetectedCylinder(center: .zero, radius: 0.05, heightMeters: 0.2, up: SIMD3<Float>(0, 1, 0))
+        let estimated = DetectedCylinder(center: .zero, radius: 0.05, heightMeters: 0.2, up: SIMD3<Float>(0, 1, 0), isEstimated: true)
+        XCTAssertNotEqual(measured.dwellKey, estimated.dwellKey)
+        XCTAssertTrue(estimated.dwellKey.hasSuffix("E"))
+    }
 }

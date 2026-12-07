@@ -242,7 +242,9 @@ struct ObjectMeasureView: View {
 
     private var bottomTitle: String {
         if let cylinder = model.cylinder {
-            return "直径 \(model.unit.format(meters: cylinder.diameterMeters)) · 高 \(model.unit.format(meters: cylinder.heightMeters))"
+            // 构建 24：估算圆柱的数字后面标“估算”，不要当实测数读。
+            let suffix = cylinder.isEstimated ? "（估算）" : ""
+            return "直径 \(model.unit.format(meters: cylinder.diameterMeters)) · 高 \(model.unit.format(meters: cylinder.heightMeters))\(suffix)"
         }
         if let cuboid = model.cuboid {
             var parts: [String] = []
@@ -255,14 +257,23 @@ struct ObjectMeasureView: View {
             if let d = cuboid.depthMeters {
                 parts.append("深 \(model.unit.format(meters: d))")
             }
-            return parts.isEmpty ? "对准物体，慢慢斜一点拍" : parts.joined(separator: " · ")
+            if parts.isEmpty { return "对准物体，慢慢斜一点拍" }
+            // 构建 24：轮廓兜底/截断的盒子是估算，标题上直接标出来。
+            if cuboid.source == .outlineEstimate {
+                parts.append("估算")
+            }
+            return parts.joined(separator: " · ")
         }
         return "对准物体，慢慢斜一点拍"
     }
 
     private var bottomSubtitle: String {
         if let cylinder = model.cylinder {
-            return "圆柱包围盒：深按杯口直径算 · \(formatObjectVolume(cubicMeters: cylinder.volumeCubicMeters))"
+            var text = "圆柱包围盒：深按杯口直径算 · \(formatObjectVolume(cubicMeters: cylinder.volumeCubicMeters))"
+            if cylinder.isEstimated {
+                text += " · 尺寸为估算"
+            }
+            return text
         }
         if let cuboid = model.cuboid {
             var parts: [String] = []
@@ -274,6 +285,9 @@ struct ObjectMeasureView: View {
             case .insufficient: parts.append("数据不足，移动手机补充扫描")
             case .unreliable: parts.append("无法可靠测量")
             case .searching: break
+            }
+            if cuboid.source == .outlineEstimate {
+                parts.append("尺寸为估算")
             }
             if !cuboid.estimatedFaces.isEmpty {
                 parts.append("虚线边是估算，不是实测")
@@ -405,10 +419,17 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     private var lockedBox: CGRect?
     private var lastOutOfBoxHintAt: TimeInterval = 0
     private var lastTranslucentHintAt: TimeInterval = 0
-    // 构建 23：硬约束压住盒子的截止时间——OBB 每 0.15 秒才重算一次，
-    // 压住不能只在重算那帧生效，否则间隙里轮廓备用路会把同样超框
-    // 的盒子顶上来。压住后 1 秒内备用路也不出盒。
-    private var suppressUntil: TimeInterval = 0
+    // 构建 24：二维杯口拟合（屏幕点，拟合在 runContourDetection 里做，
+    // 三维圆拿不到时兜底用）；轮廓兜底尺寸的节流缓存（0.5 秒算一次，
+    // 深度图全量拷贝每帧算太贵）；反光估算提示节流。
+    // 构建 23 的 suppressUntil 已删：超框不再直接压住盒子 1 秒，改成
+    // 截断显示（fitOrClip），压住是“没有尺寸”的直接原因。
+    private var screenCircleFit: (center: CGPoint, radius: CGFloat, at: TimeInterval)?
+    private var lastFallbackAt: TimeInterval = 0
+    private var lastFallbackCuboid: DetectedCuboid?
+    private var lastFallbackCylinder: DetectedCylinder?
+    private var lastFallbackOutlineBox: CGRect?
+    private var lastReflectiveEstimateHintAt: TimeInterval = 0
 
     init(model: ObjectMeasureModel) {
         self.model = model
@@ -532,6 +553,9 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             var segments: [ArSegment] = []
             var circles: [AutoCircleCandidate] = []
             var screenCircleSeen = false
+            // 构建 24：二维杯口拟合也留一份（屏幕点 + 半径），三维圆拿不到
+            // 时兜底用（反光杯口）：二维拟合在、三维圆不在，正是反光的特征。
+            var screenFit: (center: CGPoint, radius: CGFloat)?
             if let observation = request.results?.first {
                 for contour in observation.topLevelContours.prefix(8) {
                     let rawPoints = contour.normalizedPoints
@@ -546,6 +570,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                        isValidCircleFit(fit, points: screenPoints),
                        gateRect?.contains(fit.center) ?? true {
                         screenCircleSeen = true
+                        screenFit = (center: fit.center, radius: fit.radius)
                         if let circle = self.circleCandidate(
                             fit: fit, viewSize: size, displayTransform: displayTransform,
                             depthData: depthData, camera: camera, plane: plane,
@@ -580,6 +605,9 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 self.segmentsAt = timestamp
                 self.circleCandidates = circles
                 self.circlesAt = timestamp
+                // 这一轮没拟出圆就清掉旧的拟合（新鲜度由时间戳判断，
+                // evaluate 里只认 0.5 秒内的拟合）。
+                self.screenCircleFit = screenFit.map { (center: $0.center, radius: $0.radius, at: timestamp) }
                 if screenCircleSeen {
                     self.screenCircleSeenAt = timestamp
                 }
@@ -860,37 +888,37 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 points = zip(points, pointDepths).filter { abs($0.1 - median) <= 0.5 }.map { $0.0 }
             }
             let chosenStats = stats[chosenId]
-            // 锁定证明：锁定实例的掩码边界 → 凸包轮廓（屏幕点，顺序）。
-            // 只在框选/锁定模式下算；自动模式不画。边界像素：4 个邻格
-            // 里有不属于该实例的（或出界）。凸包对杯子/纸巾包这类大致
-            // 凸的外形就是沿外形勾一圈；椅子这类凹外形会把凹处拉直，
-            // 是已知打折，不当精确轮廓用。
-            var outlineHull: [CGPoint] = []
+            // 锁定证明：锁定实例的掩码真实边界（屏幕点，按邻接顺序）。
+            // 只在框选/锁定模式下算；自动模式不画。
+            // 构建 24：不再画凸包——凸包只连最外面的点、直线拉过去，
+            // 会把把手内侧的凹处、杯底的角拉直桥接，绿线看起来不是杯子
+            // 的真外形。改成 Moore-Neighbor 边界追踪：粗网格步长 6（与
+            // 原来边界采样一致），先取最大连通域（孤立噪点不跟），再沿
+            // 外边界走一圈，凹处也跟着走。凸包只留在需要算外包的地方
+            // 用（OBB 的旋转卡尺），不再用来画线。
+            var outlinePoints: [CGPoint] = []
             if selectionBox != nil || lockedCenterScreen != nil {
-                var boundary: [SIMD2<Float>] = []
-                outer: for my in stride(from: 0, to: maskH, by: 6) {
-                    for mx in stride(from: 0, to: maskW, by: 6) {
-                        guard maskBase.load(fromByteOffset: my * rowBytes + mx, as: UInt8.self) == chosenId else { continue }
-                        var isBoundary = false
-                        for (ox, oy) in [(6, 0), (-6, 0), (0, 6), (0, -6)] {
-                            let nx2 = mx + ox, ny2 = my + oy
-                            if nx2 < 0 || nx2 >= maskW || ny2 < 0 || ny2 >= maskH {
-                                isBoundary = true
-                                break
-                            }
-                            if maskBase.load(fromByteOffset: ny2 * rowBytes + nx2, as: UInt8.self) != chosenId {
-                                isBoundary = true
-                                break
-                            }
+                let step = 6
+                var insideCells: Set<SIMD2<Int>> = []
+                for my in stride(from: 0, to: maskH, by: step) {
+                    for mx in stride(from: 0, to: maskW, by: step) {
+                        if maskBase.load(fromByteOffset: my * rowBytes + mx, as: UInt8.self) == chosenId {
+                            insideCells.insert(SIMD2<Int>(mx / step, my / step))
                         }
-                        guard isBoundary else { continue }
-                        let nx = CGFloat(mx) / CGFloat(maskW), ny = 1 - CGFloat(my) / CGFloat(maskH)
-                        let view = CGPoint(x: nx, y: ny).applying(displayTransform)
-                        boundary.append(SIMD2<Float>(Float(view.x * size.width), Float(view.y * size.height)))
-                        if boundary.count >= 400 { break outer }
                     }
                 }
-                outlineHull = convexHull2D(boundary).map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
+                var traced = traceBoundaryGrid(inside: insideCells)
+                // 轮廓点太多时按顺序抽稀（不断线，只是点变疏），最多 400 点。
+                if traced.count > 400 {
+                    let k = (traced.count + 399) / 400
+                    traced = stride(from: 0, to: traced.count, by: k).map { traced[$0] }
+                }
+                outlinePoints = traced.map { g in
+                    let mx = CGFloat(g.x * step), my = CGFloat(g.y * step)
+                    let nx = mx / CGFloat(maskW), ny = 1 - my / CGFloat(maskH)
+                    let view = CGPoint(x: nx, y: ny).applying(displayTransform)
+                    return CGPoint(x: view.x * size.width, y: view.y * size.height)
+                }
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -936,8 +964,8 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                     }
                     // 锁定证明：轮廓每 0.25 秒跟着当前掩码重画，贴在
                     // 同一个物体上；跳到别的物体上就是没锁住。
-                    if outlineHull.count >= 3, self.lockedCenter3D != nil {
-                        self.model.setLockedOutline(outlineHull)
+                    if outlinePoints.count >= 3, self.lockedCenter3D != nil {
+                        self.model.setLockedOutline(outlinePoints)
                     }
                 } else if let growSeed {
                     self.runRegionGrow(seed: growSeed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform, fromBox: fromBox)
@@ -1112,6 +1140,11 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         // 构建 23 硬约束：黄盒投影不许出绿框。绿框基准 = 锁定时的框
         // 与锁定轮廓外接框取更紧的那个（allowedSelectionRect）；没
         // 框选也没锁定时不约束，走老路。
+        // 构建 24：超框改成截断显示，不再直接不出——先丢框外极端点重算，
+        // 重算还超就把盒子等比缩小到框内、标“估算”；实在截不了（中心
+        // 都在框外、或要缩到 5% 以下）才不出。构建 23 的“压住备用路 1 秒、
+        // 清掉冻住的盒子”已删：那是反光黑杯子“没有尺寸”的直接原因——
+        // 宁可不出也不出一错的，结果深度不可靠的目标直接零尺寸。
         let outlineBox = boundingRect(of: model.lockedOutline)
         let allowedBox = allowedSelectionRect(
             lockedBox: lockedBox ?? model.selectionRect, outlineBox: outlineBox)
@@ -1120,7 +1153,22 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             let projected = cuboid.corners().compactMap { arView.project($0) }
             return projectedBoxFitsWithin(projected, allowed: allowedBox)
         }
-        var suppressCuboid = false
+        /// 过硬约束： fits 就原样；超了就等比截断到框内、标估算；
+        /// 截不了返回 nil（并提示重新框选）。没框选时不约束，原样返回。
+        func fitOrClip(_ cuboid: DetectedCuboid) -> DetectedCuboid? {
+            guard let allowedBox else { return cuboid }
+            let projected = cuboid.corners().compactMap { arView.project($0) }
+            guard let rect = boundingRect(of: projected) else { return nil }
+            if projectedBoxFitsWithin(projected, allowed: allowedBox) { return cuboid }
+            guard let scale = clippedCuboidScale(projectedRect: rect, allowed: allowedBox) else {
+                if now - lastOutOfBoxHintAt > 3.0 {
+                    lastOutOfBoxHintAt = now
+                    model.setHint("黄盒超出框选范围，重新框选或移动手机")
+                }
+                return nil
+            }
+            return clippedCuboid(cuboid, scale: scale)
+        }
         // OBB 主路：每 0.15 秒从累积点云重算一次（目标 5–10 次/秒）。
         if now - lastOBBTime >= 0.15, voxelAccumulator.count >= 4 {
             lastOBBTime = now
@@ -1132,7 +1180,8 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             if let locked = lockedCenter3D {
                 pts = trimOutlierPoints(pts, center: locked)
                 // 截掉四成以上：这实例的深度大概率不可靠（半透明盒体
-                // 激光穿透到桌面之类），提示换角度，不要硬出宽深。
+                // 激光穿透到桌面之类），提示换角度；构建 24 不再只提示
+                // 不给数，下面轮廓兜底会出估算尺寸。
                 if preTrimCount >= 20, preTrimCount - pts.count > preTrimCount * 2 / 5,
                    now - lastTranslucentHintAt > 3.0 {
                     lastTranslucentHintAt = now
@@ -1145,10 +1194,10 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 pts = pts.filter { abs(simd_dot($0 - wall.0, wall.1)) > 0.015 }
             }
             var obb = assembleOBB(points: pts, supportBottomY: planes.bottomY)
-            // 构建 23：算出 OBB 先过硬约束——8 个角点投影的外接矩形
-            // 超出绿框就丢弃导致超出的极端点重算（投影落在绿框外的
-            // 点不要）；重算还超、或剩下的点不够，就不出这个盒子，
-            // 提示重新框选，不要把横跨桌面的大黄盒冻住显示。
+            // 算出 OBB 先过硬约束——8 个角点投影的外接矩形超出绿框
+            // 就丢弃导致超出的极端点重算（投影落在绿框外的点不要）；
+            // 重算还超就截断显示（等比缩小到框内、标估算），不再直接
+            // 把盒子清成空白。
             if let candidate = obb, allowedBox != nil, !boxFits(candidate) {
                 let kept = pts.filter { p in
                     guard let screen = arView.project(p) else { return false }
@@ -1159,34 +1208,20 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                    boxFits(repaired) {
                     obb = repaired
                 } else {
-                    obb = nil
-                    suppressCuboid = true
-                    suppressUntil = now + 1.0
-                    if now - lastOutOfBoxHintAt > 3.0 {
-                        lastOutOfBoxHintAt = now
-                        model.setHint("黄盒超出框选范围，重新框选或移动手机")
-                    }
-                    // 已冻住显示的那个大黄盒本身也超框：立刻清掉，
-                    // 不等稳定器 2 秒保留把它继续挂在桌子上。
-                    if let shown = model.cuboid,
-                       !projectedBoxFitsWithin(
-                        shown.corners().compactMap { arView.project($0) },
-                        allowed: allowedBox!) {
-                        model.clearCuboid()
-                    }
+                    obb = fitOrClip(candidate)
                 }
             }
             obbCandidate = obb
             obbAt = now
         }
         let obb: DetectedCuboid? = (now - obbAt < 0.5) ? obbCandidate : nil
-        // 轮廓线拼备用路：OBB 没出来时才用；硬约束压住的盒子不许
-        // 备用路再从轮廓里拼一个同样超框的盒子顶上来（压住持续 1 秒，
-        // 不只重算那一帧，见 suppressUntil）。
-        let lineCuboid: DetectedCuboid? = (obb == nil && !suppressCuboid && now >= suppressUntil)
+        // 轮廓线拼备用路：OBB 没出来时才用；拼出来的盒子同样过硬约束
+        // （超框就截断显示，截不了才不出），不再压住 1 秒。
+        let lineCuboid: DetectedCuboid? = obb == nil
             ? assembleCuboid(vertical: groups.vertical, axisA: groups.axisA, axisB: groups.axisB, axes: axes)
+                .flatMap { fitOrClip($0) }
             : nil
-        let cuboid = obb ?? lineCuboid
+        var cuboid = obb ?? lineCuboid
 
         // 圆柱（杯子）：没门控时圆心在画面中央附近（1/4 屏内）才认，
         // 避免把背景里的圆当成杯子；有门控时圆心落在门里才认。
@@ -1202,6 +1237,23 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                     cylinder = c
                     break
                 }
+            }
+        }
+
+        // 构建 24 轮廓兜底：锁定后绿轮廓已画出、但 OBB/圆柱都没出来时
+        // （反光黑杯子：二维看到杯口圆、三维圆拿不到，深度不可靠），
+        // 用轮廓外接框＋该处深度反推尺寸，标“估算”，不要零尺寸。
+        // 只在锁定后用；没锁定时走老路（什么都不显示，等实测）。
+        var usedEstimate = false
+        if cylinder == nil, cuboid == nil, lockedCenter3D != nil,
+           model.lockedOutline.count >= 3 {
+            let fallback = outlineFallback(frame: frame, arView: arView, cameraPosition: cameraPosition)
+            if let fallbackCylinder = fallback.cylinder {
+                cylinder = fallbackCylinder
+                usedEstimate = true
+            } else if let fallbackCuboid = fallback.cuboid {
+                cuboid = fallbackCuboid
+                usedEstimate = true
             }
         }
 
@@ -1224,14 +1276,163 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             }
         }
 
+        // 反光面出了估算尺寸：提示保留，但改口径——不是“测不准就不给数”，
+        // 而是“尺寸为估算，换个角度会更准”。只在刚出估算、且确实有反光
+        // 迹象时提示（二秒内看到过杯口圆、或三秒内截掉过四成以上的点）。
+        if usedEstimate,
+           (now - screenCircleSeenAt < 2.0 || now - lastTranslucentHintAt < 3.0),
+           now - lastReflectiveEstimateHintAt > 3.0 {
+            lastReflectiveEstimateHintAt = now
+            model.setHint("这个面反光，尺寸为估算，换个角度会更准")
+        }
+
         // 玻璃杯、亮面杯：屏幕上明明拟出了圆，但 1 秒了都没拿到三维圆，
         // 说明激光雷达测不准，提示一声（最多每 3 秒一次）。
+        // 构建 24：只有连轮廓兜底都没出尺寸时才报这句；兜底出了估算
+        // 尺寸时报上面那句，不重复报。
         if cylinder == nil, cuboid == nil,
            screenCircleSeenAt > 0, now - screenCircleSeenAt > 1.0,
            now - lastGlassHintAt > 3.0 {
             lastGlassHintAt = now
             model.setHint("这个面反光，激光测不准，换个角度试试")
         }
+    }
+
+    /// 屏幕点处的中位深度（米）：3x3 邻域内所有有限深度取中位，不卡置信度——
+    /// 反光面上置信度 ≥ medium 的像素可能一个都没有，卡了就永远拿不到深度；
+    /// 拿不到时返回 nil，调用方退到锁定三维中心的距离。只在轮廓兜底时调
+    /// （0.5 秒节流），深度图全量拷贝每帧算太贵。
+    private func depthAtScreenPoint(
+        _ point: CGPoint, frame: ARFrame, viewSize: CGSize, displayTransform: CGAffineTransform
+    ) -> Float? {
+        guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth,
+              let arrays = depthArrays(depthData) else { return nil }
+        let (depths, _, depthW, depthH) = arrays
+        let depthSize = CGSize(width: depthW, height: depthH)
+        guard let pixel = reticleDepthPixel(
+            screenPoint: point, viewportSize: viewSize, displayTransform: displayTransform, depthSize: depthSize
+        ) else { return nil }
+        let cx = Int(pixel.x.rounded()), cy = Int(pixel.y.rounded())
+        var values: [Float] = []
+        for oy in -1...1 {
+            for ox in -1...1 {
+                let x = cx + ox, y = cy + oy
+                guard x >= 0, x < depthW, y >= 0, y < depthH else { continue }
+                let v = depths[y * depthW + x]
+                guard v.isFinite, v > 0 else { continue }
+                values.append(v)
+            }
+        }
+        guard !values.isEmpty else { return nil }
+        values.sort()
+        return values[values.count / 2]
+    }
+
+    /// 轮廓兜底（构建 24）：锁定后绿轮廓已画出、但 OBB/圆柱都没出来时，
+    /// 用轮廓外接框四个角在该处深度上反投影的世界点，沿正面横向和竖直
+    /// 的跨度当宽和高（深记缺）；杯口二维拟合在时优先按圆柱兜底（直径
+    /// 按拟合圆心与圆周点的三维距离估、高按轮廓竖向跨度估）。都标“估算”。
+    /// 0.5 秒节流：轮廓没怎么动时复用上次的结果。
+    private func outlineFallback(
+        frame: ARFrame, arView: ARView, cameraPosition: ArPoint
+    ) -> (cuboid: DetectedCuboid?, cylinder: DetectedCylinder?) {
+        let now = frame.timestamp
+        let outline = model.lockedOutline
+        guard let lockedCenter = lockedCenter3D, outline.count >= 3,
+              let outlineBox = boundingRect(of: outline) else { return (nil, nil) }
+        // 节流：0.5 秒内、轮廓外接框没动过 4pt，复用上次的结果。
+        if now - lastFallbackAt < 0.5, let cachedBox = lastFallbackOutlineBox,
+           abs(cachedBox.origin.x - outlineBox.origin.x) <= 4,
+           abs(cachedBox.origin.y - outlineBox.origin.y) <= 4,
+           abs(cachedBox.width - outlineBox.width) <= 4,
+           abs(cachedBox.height - outlineBox.height) <= 4 {
+            return (lastFallbackCuboid, lastFallbackCylinder)
+        }
+        lastFallbackAt = now
+        lastFallbackOutlineBox = outlineBox
+        let viewSize = arView.bounds.size
+        let orientation = arView.window?.windowScene?.interfaceOrientation ?? .portrait
+        let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewSize)
+        // 深度：轮廓中心处的中位深度（不卡置信度）；拿不到退到锁定中心
+        // 离相机的距离（锁定中心本身就是掩码点的质心深度，是实测值）。
+        let centerScreen = CGPoint(x: outlineBox.midX, y: outlineBox.midY)
+        let depth = depthAtScreenPoint(centerScreen, frame: frame, viewSize: viewSize, displayTransform: displayTransform)
+            ?? simd_distance(cameraPosition, lockedCenter)
+        guard depth >= 0.3, depth <= 3.0 else {
+            lastFallbackCuboid = nil
+            lastFallbackCylinder = nil
+            return (nil, nil)
+        }
+        guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth else {
+            lastFallbackCuboid = nil
+            lastFallbackCylinder = nil
+            return (nil, nil)
+        }
+        let depthSize = CGSize(width: CVPixelBufferGetWidth(depthData.depthMap), height: CVPixelBufferGetHeight(depthData.depthMap))
+        let intrinsics = scaledDepthIntrinsics(cameraIntrinsics: frame.camera.intrinsics, imageSize: frame.camera.imageResolution, depthSize: depthSize)
+        // 轮廓外接框四个角在该处深度上反投影成世界点。
+        let screenCorners = [
+            CGPoint(x: outlineBox.minX, y: outlineBox.minY),
+            CGPoint(x: outlineBox.maxX, y: outlineBox.minY),
+            CGPoint(x: outlineBox.minX, y: outlineBox.maxY),
+            CGPoint(x: outlineBox.maxX, y: outlineBox.maxY),
+        ]
+        var worldCorners: [ArPoint] = []
+        for corner in screenCorners {
+            guard let pixel = reticleDepthPixel(
+                screenPoint: corner, viewportSize: viewSize, displayTransform: displayTransform, depthSize: depthSize
+            ) else {
+                lastFallbackCuboid = nil
+                lastFallbackCylinder = nil
+                return (nil, nil)
+            }
+            worldCorners.append(unprojectDepthPoint(
+                pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: depth,
+                intrinsics: intrinsics, cameraTransform: frame.camera.transform))
+        }
+        // 轴向：up 是世界竖直，axisA 是相机朝向的水平垂直方向（正面横向）。
+        let forward = SIMD3<Float>(
+            -frame.camera.transform.columns.2.x,
+            -frame.camera.transform.columns.2.y,
+            -frame.camera.transform.columns.2.z)
+        let up = SIMD3<Float>(0, 1, 0)
+        let hForward = SIMD3<Float>(forward.x, 0, forward.z)
+        let axisA: ArPoint
+        if simd_length(hForward) > 1e-6 {
+            axisA = simd_cross(up, hForward).normalized
+        } else {
+            axisA = SIMD3<Float>(1, 0, 0)
+        }
+        let axisB = simd_cross(up, axisA).normalized
+        // 圆柱兜底：二维杯口拟合在（0.5 秒内），直径按拟合圆心与圆周点
+        // 的三维距离估、高按轮廓竖向跨度估。拟合圆是屏幕上的圆，圆周点
+        // 取圆心正右方半径处（与圆心同深度反投影，距离就是半径）。
+        var cylinder: DetectedCylinder?
+        if let fit = screenCircleFit, now - fit.at < kAutoDetectCandidateFreshSeconds,
+           let circleCenterPixel = reticleDepthPixel(
+               screenPoint: fit.center, viewportSize: viewSize, displayTransform: displayTransform, depthSize: depthSize),
+           let rimPixel = reticleDepthPixel(
+               screenPoint: CGPoint(x: fit.center.x + fit.radius, y: fit.center.y),
+               viewportSize: viewSize, displayTransform: displayTransform, depthSize: depthSize) {
+            let circleCenter = unprojectDepthPoint(
+                pixelX: Float(circleCenterPixel.x), pixelY: Float(circleCenterPixel.y), depth: depth,
+                intrinsics: intrinsics, cameraTransform: frame.camera.transform)
+            let rim = unprojectDepthPoint(
+                pixelX: Float(rimPixel.x), pixelY: Float(rimPixel.y), depth: depth,
+                intrinsics: intrinsics, cameraTransform: frame.camera.transform)
+            if let diameter = estimatedCylinderDiameter(center: circleCenter, rim: rim) {
+                let height = worldCorners.map { simd_dot($0 - lockedCenter, up) }
+                if let lo = height.min(), let hi = height.max(), hi - lo >= 0.03 {
+                    cylinder = DetectedCylinder(
+                        center: circleCenter, radius: diameter / 2, heightMeters: hi - lo, up: up, isEstimated: true)
+                }
+            }
+        }
+        let cuboid = estimatedCuboidFromOutline(
+            corners: worldCorners, center: lockedCenter, axisA: axisA, axisB: axisB)
+        lastFallbackCuboid = cuboid
+        lastFallbackCylinder = cylinder
+        return (cuboid, cylinder)
     }
 
     /// 构建 23 门控矩形（屏幕点坐标）：待选时就是用户画的框（放 10%）；
@@ -1334,12 +1535,13 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     private func updateLabelOverlays(arView: ARView) {
         var overlays: [LabelOverlay] = []
         if let cuboid = model.cuboid {
-            // 每条边的长度标在对应面的中心。
+            // 每条边的长度标在对应面的中心；估算盒子标“估算”。
+            let estimateSuffix = cuboid.source == .outlineEstimate ? "（估算）" : ""
             if let h = cuboid.heightMeters, let w = cuboid.widthMeters,
                let point = projectIfVisible(arView: arView, world: cuboid.center + cuboid.up * (h / 2)) {
                 overlays.append(LabelOverlay(
                     id: "cuboid-hw",
-                    text: "高 \(model.unit.format(meters: h)) · 宽 \(model.unit.format(meters: w))",
+                    text: "高 \(model.unit.format(meters: h)) · 宽 \(model.unit.format(meters: w))\(estimateSuffix)",
                     point: point,
                     tint: .white
                 ))
@@ -1348,7 +1550,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                let point = projectIfVisible(arView: arView, world: cuboid.center + cuboid.axisB * (d / 2)) {
                 overlays.append(LabelOverlay(
                     id: "cuboid-d",
-                    text: "深 \(model.unit.format(meters: d))",
+                    text: "深 \(model.unit.format(meters: d))\(estimateSuffix)",
                     point: point,
                     tint: .white
                 ))
@@ -1358,7 +1560,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             if let point = projectIfVisible(arView: arView, world: cylinder.center) {
                 overlays.append(LabelOverlay(
                     id: "cylinder-d",
-                    text: "直径 \(model.unit.format(meters: cylinder.diameterMeters))",
+                    text: "直径 \(model.unit.format(meters: cylinder.diameterMeters))\(cylinder.isEstimated ? "（估算）" : "")",
                     point: point,
                     tint: .white
                 ))

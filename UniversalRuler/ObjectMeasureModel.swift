@@ -40,9 +40,20 @@ import simd
 // 4. 稳定器：尺寸波动 ≤1cm 持续 1.5 秒才变绿（现状不变），变绿后
 //    冻住显示盒子；新候选要持续 1 秒都超过 1cm 才接替冻住的盒子；
 //    显示的尺寸取最近 5 个候选的中值，不再每帧跟最新候选跳。
-// 5. 锁定证明：锁定后把锁定实例的掩码边界（凸包轮廓）画在画面上，
-//    绿线，与测量盒子（黄/绿/红）区分开；轮廓跟着物体走，
-//    重新框选/重测/锁定丢失时清除。
+// 5. 锁定证明：锁定后把锁定实例的掩码边界轮廓画在画面上，绿线，与
+//    测量盒子（黄/绿/红）区分开；轮廓跟着物体走，重新框选/重测/
+//    锁定丢失时清除。构建 24 起画真实边界（Moore-Neighbor 追踪），
+//    不再画凸包——凸包会把把手内侧的凹处拉直桥接。
+// 构建 23 硬规矩：黄盒投影不许出绿框（锁定时的框与锁定轮廓外接框取更紧
+// 的那个）；超了就丢极端点重算，重算还超就不出盒子。锁定那一刻清旧点云、
+// 跳变帧不进累积器、离群截尾（MAD 自适应），门控不再从当前盒子算。
+// 构建 24：有轮廓就得有尺寸，宁可标“估算”，不要零尺寸——
+// 1. 锁定后绿轮廓已画出、但 OBB/圆柱都没出来时（反光黑杯子），用轮廓
+//    外接框＋该处深度反推宽和高（圆柱兜底：二维杯口拟合圆估直径、
+//    轮廓竖向跨度估高），标“估算”；2. 黄盒超框改成截断显示（等比缩小
+//    到框内、标估算），不再直接压住备用路、清掉冻住的盒子；
+// 3. 绿轮廓改画掩码真实边界（Moore-Neighbor 追踪），不再画凸包——
+//    凸包会把把手内侧的凹处、杯底的角拉直桥接。
 
 // MARK: - 物体模块本地单位（不改共享 RulerUnit）
 
@@ -487,11 +498,13 @@ func axisExtent(segments: [ArSegment], axis: ArPoint) -> Float? {
 
 // MARK: 长方体
 
-/// 长方体从哪条路来的：掩码点云 OBB 主路 / 轮廓线拼备用路 / 手动调整。
+/// 长方体从哪条路来的：掩码点云 OBB 主路 / 轮廓线拼备用路 / 手动调整 /
+/// 轮廓兜底估算（构建 24：深度不可靠时用轮廓外接框反推，标“估算”）。
 enum CuboidSource: Equatable {
     case maskOBB
     case lineFallback
     case manual
+    case outlineEstimate
 }
 
 /// 手动调整改哪个维。
@@ -722,6 +735,10 @@ struct DetectedCylinder {
     let radius: Float
     let heightMeters: Float
     let up: ArPoint
+    /// 估算圆柱（构建 24）：直径/高是二维拟合＋轮廓反推的，不是三维圆
+    /// 实测的；界面标“估算”，停留键与实测圆柱区分开（免得估算值
+    /// 顶掉实测值、或实测值顶不掉估算值）。
+    var isEstimated: Bool = false
 
     var diameterMeters: Float { radius * 2 }
     /// 深度按杯口直径算（单视角假设）。
@@ -730,9 +747,9 @@ struct DetectedCylinder {
     /// 外包体积 πr²h（m³）。
     var volumeCubicMeters: Float { Float.pi * radius * radius * heightMeters }
 
-    /// 停留键：圆心 + 半径 + 高取整到厘米。
+    /// 停留键：圆心 + 半径 + 高取整到厘米；估算的后缀 E。
     var dwellKey: String {
-        String(format: "%.2f,%.2f,%.2f|%.2f|%.2f", center.x, center.y, center.z, radius, heightMeters)
+        String(format: "%.2f,%.2f,%.2f|%.2f|%.2f%@", center.x, center.y, center.z, radius, heightMeters, isEstimated ? "E" : "")
     }
 
     func isSameAs(_ other: DetectedCylinder, tolerance: Float = kAutoDetectMatchMeters) -> Bool {
@@ -906,6 +923,157 @@ func allowedSelectionRect(lockedBox: CGRect?, outlineBox: CGRect?) -> CGRect? {
         }
         return inter
     }
+}
+
+// MARK: - 构建 24：轮廓兜底尺寸 + 黄盒截断显示 + 真实边界追踪（纯逻辑，可测试）
+//
+// 构建 23 截图的教训变了：从“黄盒太大”变成“没有尺寸”——反光黑杯子，
+// 绿轮廓正确沿杯身勾了一圈，但黄盒和尺寸数字全没了。原因是构建 23
+// 的硬约束“超框就直接不出”：OBB 修不好就 nil、备用路压住 1 秒、
+// 冻住的盒子清掉，宁可不出也不出一错的，结果深度不可靠的目标直接
+// 零尺寸。构建 24 改成：有轮廓就得有尺寸，宁可标“估算”，不要零尺寸；
+// 黄盒超框改成截断显示，不再直接隐藏。绿轮廓同时改画真实边界：
+// 构建 22/23 的轮廓是掩码边界的凸包，凸包只连最外面的点、直线拉过去，
+// 杯子把手内侧的凹处、杯底的角都被拉直桥接，看起来不是杯子的真外形。
+
+/// 轮廓兜底长方体：锁定后绿轮廓已画出、但 OBB/圆柱都没出来时，用轮廓
+/// 外接框四个角在该处深度上反投影的世界点，沿正面横向（axisA）和竖直
+/// （up）的跨度当宽和高；深看不见，不编数，记缺。来源记 outlineEstimate、
+/// 六面全标估算，界面画虚线边、标“估算”。最大维 <5cm 时不认，返回 nil。
+/// 注意：单视角下轮廓竖向跨度会把深度分量也算进高里（俯视时更明显），
+/// 高是估算、可能偏大，误差来源要向用户说清。纯函数，可测试。
+func estimatedCuboidFromOutline(
+    corners: [ArPoint], center: ArPoint, axisA: ArPoint, axisB: ArPoint
+) -> DetectedCuboid? {
+    guard corners.count >= 4 else { return nil }
+    let a = axisA.normalized, up = SIMD3<Float>(0, 1, 0)
+    // axisB 不参与宽/高换算（深记缺），只留着定盒子的朝向。
+    var minA = Float.greatestFiniteMagnitude, maxA = -Float.greatestFiniteMagnitude
+    var minU = Float.greatestFiniteMagnitude, maxU = -Float.greatestFiniteMagnitude
+    for p in corners {
+        let pa = simd_dot(p - center, a)
+        let pu = simd_dot(p - center, up)
+        minA = min(minA, pa); maxA = max(maxA, pa)
+        minU = min(minU, pu); maxU = max(maxU, pu)
+    }
+    let width = maxA - minA, height = maxU - minU
+    guard width > 0, height > 0, max(width, height) >= kAutoDetectMinSizeMeters else { return nil }
+    return DetectedCuboid(
+        center: center, up: up, axisA: a, axisB: axisB.normalized,
+        heightMeters: height, widthMeters: width, depthMeters: nil,
+        faceConfidence: .empty, estimatedFaces: Set(ObjectFace.allCases), source: .outlineEstimate)
+}
+
+/// 圆柱兜底直径：杯口圆心与圆周点的三维距离就是半径（两点已在该处深度
+/// 上反投影过），直径 = 2×半径；直径 <5cm 不认，返回 nil。纯函数，可测试。
+func estimatedCylinderDiameter(center: ArPoint, rim: ArPoint) -> Float? {
+    let diameter = simd_distance(center, rim) * 2
+    guard diameter >= kAutoDetectMinSizeMeters else { return nil }
+    return diameter
+}
+
+/// 黄盒截断显示的等比缩放：投影外接矩形超绿框时，把盒子按中心等比缩小，
+/// 直到投影框整个落进绿框；中心本身在绿框外、或要缩到 5% 以下时返回 nil
+/// （缩了也没意义，不如不出）。已在框里时返回 1（不用缩）。纯函数，可测试。
+func clippedCuboidScale(projectedRect: CGRect, allowed: CGRect) -> CGFloat? {
+    let cx = projectedRect.midX, cy = projectedRect.midY
+    guard allowed.contains(CGPoint(x: cx, y: cy)) else { return nil }
+    let halfW = projectedRect.width / 2, halfH = projectedRect.height / 2
+    guard halfW > 0, halfH > 0 else { return nil }
+    let scaleX = min(cx - allowed.minX, allowed.maxX - cx) / halfW
+    let scaleY = min(cy - allowed.minY, allowed.maxY - cy) / halfH
+    let scale = min(1, scaleX, scaleY)
+    guard scale > 0.05 else { return nil }
+    return scale
+}
+
+/// 按缩放比把长方体等比缩小（缺失的维仍记缺），来源改记 outlineEstimate、
+/// 六面全标估算——截断后的盒子是估算，不是实测。纯函数，可测试。
+func clippedCuboid(_ cuboid: DetectedCuboid, scale: CGFloat) -> DetectedCuboid {
+    let s = Float(scale)
+    return DetectedCuboid(
+        center: cuboid.center, up: cuboid.up, axisA: cuboid.axisA, axisB: cuboid.axisB,
+        heightMeters: cuboid.heightMeters.map { $0 * s },
+        widthMeters: cuboid.widthMeters.map { $0 * s },
+        depthMeters: cuboid.depthMeters.map { $0 * s },
+        faceConfidence: cuboid.faceConfidence, estimatedFaces: Set(ObjectFace.allCases), source: .outlineEstimate)
+}
+
+/// 最大连通域（8 连通）：掩码里可能有孤立噪点，轮廓只跟最大的那块走，
+/// 不然起点落在噪点上，勾出来的就是噪点的小圈。纯函数，可测试。
+func largestConnectedComponent(_ points: Set<SIMD2<Int>>) -> Set<SIMD2<Int>> {
+    let neighbors = [SIMD2<Int>(1, 0), SIMD2<Int>(-1, 0), SIMD2<Int>(0, 1), SIMD2<Int>(0, -1),
+                     SIMD2<Int>(1, 1), SIMD2<Int>(1, -1), SIMD2<Int>(-1, 1), SIMD2<Int>(-1, -1)]
+    var remaining = points
+    var best: Set<SIMD2<Int>> = []
+    while let seed = remaining.first {
+        var component: Set<SIMD2<Int>> = [seed]
+        var queue = [seed]
+        remaining.remove(seed)
+        var head = 0
+        while head < queue.count {
+            let p = queue[head]
+            head += 1
+            for d in neighbors {
+                let n = p + d
+                if remaining.contains(n) {
+                    remaining.remove(n)
+                    component.insert(n)
+                    queue.append(n)
+                }
+            }
+        }
+        if component.count > best.count { best = component }
+    }
+    return best
+}
+
+/// 有序边界追踪（Moore-Neighbor）：在粗网格上沿前景区域外边界走一圈，
+/// 返回按邻接顺序的网格点（首尾相连画一圈）。凸包只连最外面的点、直线
+/// 拉过去，会把把手内侧的凹处、杯底的角拉直桥接；真实边界跟着凹处走。
+/// 起点是最上面一行里最左边的点（它的西边一定是背景）；每步从回溯方向
+/// 的下一个顺时针方向开始找，第一个前景邻格就是下一个轮廓点；回到起点
+/// 本身不追加、继续走，直到回到起点、且下一步就是轮廓第二个点，才算
+/// 走完一圈。步数有上限，防死循环。纯函数，可测试。
+func traceBoundaryGrid(inside: Set<SIMD2<Int>>) -> [SIMD2<Int>] {
+    let main = largestConnectedComponent(inside)
+    guard !main.isEmpty else { return [] }
+    guard let start = main.min(by: { $0.y < $1.y || ($0.y == $1.y && $0.x < $1.x) }) else { return [] }
+    // 8 个方向，y 朝下，顺时针：北、东北、东、东南、南、西南、西、西北。
+    let dirs = [SIMD2<Int>(0, -1), SIMD2<Int>(1, -1), SIMD2<Int>(1, 0), SIMD2<Int>(1, 1),
+                SIMD2<Int>(0, 1), SIMD2<Int>(-1, 1), SIMD2<Int>(-1, 0), SIMD2<Int>(-1, -1)]
+    func dirIndex(from: SIMD2<Int>, to: SIMD2<Int>) -> Int {
+        dirs.firstIndex(of: to - from) ?? 0
+    }
+    var contour: [SIMD2<Int>] = [start]
+    var current = start
+    // 最初的“上一个点”是起点西边的背景格。
+    var previous = start + SIMD2<Int>(-1, 0)
+    let maxSteps = main.count * 4 + 16
+    var steps = 0
+    while steps < maxSteps {
+        steps += 1
+        let backtrack = dirIndex(from: current, to: previous)
+        var next: SIMD2<Int>?
+        for k in 1...8 {
+            let cand = current + dirs[(backtrack + k) % 8]
+            if main.contains(cand) { next = cand; break }
+        }
+        guard let found = next else { break }
+        // 走完一圈：当前就在起点、且下一步就是轮廓第二个点。
+        if contour.count > 1, current == start, found == contour[1] { break }
+        // 回到起点本身不追加（contour[0] 已是起点），继续走。
+        if found == start {
+            previous = current
+            current = found
+            continue
+        }
+        contour.append(found)
+        previous = current
+        current = found
+    }
+    if contour.count > 1, contour.last == contour.first { contour.removeLast() }
+    return contour
 }
 
 // MARK: - 稳定器：1.5 秒确认 + 丢失保留 2 秒
