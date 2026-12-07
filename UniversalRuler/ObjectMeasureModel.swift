@@ -1015,7 +1015,8 @@ func largestConnectedComponent(_ points: Set<SIMD2<Int>>) -> Set<SIMD2<Int>> {
             let p = queue[head]
             head += 1
             for d in neighbors {
-                let n = p + d
+                // 整数 SIMD 向量没有 +（会报 checked arithmetic 不可用），用 &+。
+                let n = p &+ d
                 if remaining.contains(n) {
                     remaining.remove(n)
                     component.insert(n)
@@ -1043,12 +1044,12 @@ func traceBoundaryGrid(inside: Set<SIMD2<Int>>) -> [SIMD2<Int>] {
     let dirs = [SIMD2<Int>(0, -1), SIMD2<Int>(1, -1), SIMD2<Int>(1, 0), SIMD2<Int>(1, 1),
                 SIMD2<Int>(0, 1), SIMD2<Int>(-1, 1), SIMD2<Int>(-1, 0), SIMD2<Int>(-1, -1)]
     func dirIndex(from: SIMD2<Int>, to: SIMD2<Int>) -> Int {
-        dirs.firstIndex(of: to - from) ?? 0
+        dirs.firstIndex(of: to &- from) ?? 0
     }
     var contour: [SIMD2<Int>] = [start]
     var current = start
     // 最初的“上一个点”是起点西边的背景格。
-    var previous = start + SIMD2<Int>(-1, 0)
+    var previous = start &+ SIMD2<Int>(-1, 0)
     let maxSteps = main.count * 4 + 16
     var steps = 0
     while steps < maxSteps {
@@ -1056,7 +1057,7 @@ func traceBoundaryGrid(inside: Set<SIMD2<Int>>) -> [SIMD2<Int>] {
         let backtrack = dirIndex(from: current, to: previous)
         var next: SIMD2<Int>?
         for k in 1...8 {
-            let cand = current + dirs[(backtrack + k) % 8]
+            let cand = current &+ dirs[(backtrack + k) % 8]
             if main.contains(cand) { next = cand; break }
         }
         guard let found = next else { break }
