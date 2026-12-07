@@ -20,6 +20,9 @@ import simd
 // 框只管认目标（框内实例优先），锁定后量用该实例的完整点云；
 // 锁定后三维中心跟踪、不回落中央，变绿后冻住盒子；锁定后把锁定
 // 实例的掩码边界轮廓（绿线）画出来作锁定证明，跟着物体走。
+// 构建 23 硬规矩：黄盒投影不许出绿框（锁定时的框与锁定轮廓外接框
+// 取更紧的那个）；超了就丢极端点重算，重算还超就不出盒子。锁定那
+// 一刻清旧点云、跳变帧不进累积器、离群截尾，门控不再从当前盒子算。
 // 老实处理看不见的那面：正对着拍只能量到两个数，就只显示两个数，
 // 第三个数写“斜一点拍才能量”，绝不凭空编数。电视这种薄板：正面量
 // 高宽，厚度从侧面边缘量，侧面看不到就写“厚度量不到”。
@@ -396,6 +399,16 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     private var lastBoxHintAt: TimeInterval = 0
     private var lockedCenter3D: ArPoint?
     private var selectionEpochSeen = 0
+    // 构建 23：锁定那一刻的框（用户画的绿框，锁定后淡出但范围还在）；
+    // 黄盒投影不许出这个框（与锁定轮廓外接框取更紧的那个，见
+    // allowedSelectionRect）。黄盒超框 / 半透明穿透的提示各节流一次。
+    private var lockedBox: CGRect?
+    private var lastOutOfBoxHintAt: TimeInterval = 0
+    private var lastTranslucentHintAt: TimeInterval = 0
+    // 构建 23：硬约束压住盒子的截止时间——OBB 每 0.15 秒才重算一次，
+    // 压住不能只在重算那帧生效，否则间隙里轮廓备用路会把同样超框
+    // 的盒子顶上来。压住后 1 秒内备用路也不出盒。
+    private var suppressUntil: TimeInterval = 0
 
     init(model: ObjectMeasureModel) {
         self.model = model
@@ -436,6 +449,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             voxelAccumulator.clear()
             lockedCentroid = nil
             lockedCenter3D = nil
+            lockedBox = nil
             obbCandidate = nil
             pendingBox = model.selectionRect
             boxPendingSince = frame.timestamp
@@ -883,8 +897,24 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 self.maskInFlight = false
                 if !points.isEmpty {
                     let centroid = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count)
+                    // 构建 23：这帧的中心离锁定三维中心跳变 >0.3m，说明
+                    // 认到的已不是锁定目标——整帧点不进累积器，也不更新
+                    // maskPointsAt（连续 3 秒都这样，锁定按老规矩丢失，
+                    // 用同一框重新选）。以前是先插点、只不更新 EMA，
+                    // 跳变帧的背景点照样永久留在累积器里拉大 OBB。
+                    guard frameCentroidAcceptable(frameCentroid: centroid, lockedCenter: self.lockedCenter3D) else {
+                        return
+                    }
                     let dist = cameraPosition.distance(to: centroid)
                     self.voxelAccumulator.voxelSize = VoxelAccumulator.voxelSize(forDistance: dist)
+                    // 构建 23：锁定那一刻清掉旧累积点云——锁定前各帧
+                    // （框刚画好、实例还没认稳时）插进来的桌面/旁边
+                    // 物体的点全部作废，只用锁定后、锁定实例的点重建
+                    // OBB；锁定的这帧点清完再插，不丢。
+                    if self.pendingBox != nil {
+                        self.voxelAccumulator.clear()
+                        self.lockedBox = self.pendingBox
+                    }
                     self.voxelAccumulator.insert(contentsOf: points)
                     self.voxelAccumulator.pruneIsolated()
                     self.maskPointsAt = timestamp
@@ -963,12 +993,21 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             guard !points.isEmpty else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                let centroid = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count)
+                // 构建 23：与掩码路同一条规矩——跳变帧不进累积器；
+                // 框中心长出来的锁定帧先清旧点云再插。
+                guard frameCentroidAcceptable(frameCentroid: centroid, lockedCenter: self.lockedCenter3D) else {
+                    return
+                }
+                if fromBox, self.pendingBox != nil {
+                    self.voxelAccumulator.clear()
+                    self.lockedBox = self.pendingBox
+                }
                 self.voxelAccumulator.insert(contentsOf: points)
                 self.voxelAccumulator.pruneIsolated()
                 self.maskPointsAt = timestamp
                 // 从框中心长出来的区域就是框选目标：同样锁定三维中心。
                 if fromBox, self.pendingBox != nil {
-                    let centroid = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count)
                     self.lockedCenter3D = centroid
                     self.pendingBox = nil
                     self.model.markSelectionLocked()
@@ -1063,27 +1102,88 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             if lockedCenter3D != nil {
                 lockedCenter3D = nil
                 lockedCentroid = nil
+                lockedBox = nil
                 pendingBox = model.selectionRect
                 boxPendingSince = now
                 model.clearLockOnly()
             }
         }
 
+        // 构建 23 硬约束：黄盒投影不许出绿框。绿框基准 = 锁定时的框
+        // 与锁定轮廓外接框取更紧的那个（allowedSelectionRect）；没
+        // 框选也没锁定时不约束，走老路。
+        let outlineBox = boundingRect(of: model.lockedOutline)
+        let allowedBox = allowedSelectionRect(
+            lockedBox: lockedBox ?? model.selectionRect, outlineBox: outlineBox)
+        func boxFits(_ cuboid: DetectedCuboid) -> Bool {
+            guard let allowedBox else { return true }
+            let projected = cuboid.corners().compactMap { arView.project($0) }
+            return projectedBoxFitsWithin(projected, allowed: allowedBox)
+        }
+        var suppressCuboid = false
         // OBB 主路：每 0.15 秒从累积点云重算一次（目标 5–10 次/秒）。
         if now - lastOBBTime >= 0.15, voxelAccumulator.count >= 4 {
             lastOBBTime = now
             var pts = voxelAccumulator.points
+            // 构建 23 离群截尾：以锁定三维中心为基准，删掉离中心过远
+            // 的桌面/背景点（累积器只进不出、凸包极值定尺寸，旧账在
+            // 这里结）。没锁定时不截，免得把自动认的大目标截小。
+            let preTrimCount = pts.count
+            if let locked = lockedCenter3D {
+                pts = trimOutlierPoints(pts, center: locked)
+                // 截掉四成以上：这实例的深度大概率不可靠（半透明盒体
+                // 激光穿透到桌面之类），提示换角度，不要硬出宽深。
+                if preTrimCount >= 20, preTrimCount - pts.count > preTrimCount * 2 / 5,
+                   now - lastTranslucentHintAt > 3.0 {
+                    lastTranslucentHintAt = now
+                    model.setHint("这个面可能半透明或反光，激光可能穿透，换个角度试试")
+                }
+            }
             let planes = supportPlanes(frame: frame, cloud: pts)
             if let wall = planes.wall {
                 // 贴墙的点（离竖直检测平面 <1.5cm）是墙面，不是物体。
                 pts = pts.filter { abs(simd_dot($0 - wall.0, wall.1)) > 0.015 }
             }
-            obbCandidate = assembleOBB(points: pts, supportBottomY: planes.bottomY)
+            var obb = assembleOBB(points: pts, supportBottomY: planes.bottomY)
+            // 构建 23：算出 OBB 先过硬约束——8 个角点投影的外接矩形
+            // 超出绿框就丢弃导致超出的极端点重算（投影落在绿框外的
+            // 点不要）；重算还超、或剩下的点不够，就不出这个盒子，
+            // 提示重新框选，不要把横跨桌面的大黄盒冻住显示。
+            if let candidate = obb, allowedBox != nil, !boxFits(candidate) {
+                let kept = pts.filter { p in
+                    guard let screen = arView.project(p) else { return false }
+                    return allowedBox!.insetBy(dx: -6, dy: -6).contains(screen)
+                }
+                if kept.count >= 4,
+                   let repaired = assembleOBB(points: kept, supportBottomY: planes.bottomY),
+                   boxFits(repaired) {
+                    obb = repaired
+                } else {
+                    obb = nil
+                    suppressCuboid = true
+                    suppressUntil = now + 1.0
+                    if now - lastOutOfBoxHintAt > 3.0 {
+                        lastOutOfBoxHintAt = now
+                        model.setHint("黄盒超出框选范围，重新框选或移动手机")
+                    }
+                    // 已冻住显示的那个大黄盒本身也超框：立刻清掉，
+                    // 不等稳定器 2 秒保留把它继续挂在桌子上。
+                    if let shown = model.cuboid,
+                       !projectedBoxFitsWithin(
+                        shown.corners().compactMap { arView.project($0) },
+                        allowed: allowedBox!) {
+                        model.clearCuboid()
+                    }
+                }
+            }
+            obbCandidate = obb
             obbAt = now
         }
         let obb: DetectedCuboid? = (now - obbAt < 0.5) ? obbCandidate : nil
-        // 轮廓线拼备用路：OBB 没出来时才用。
-        let lineCuboid: DetectedCuboid? = obb == nil
+        // 轮廓线拼备用路：OBB 没出来时才用；硬约束压住的盒子不许
+        // 备用路再从轮廓里拼一个同样超框的盒子顶上来（压住持续 1 秒，
+        // 不只重算那一帧，见 suppressUntil）。
+        let lineCuboid: DetectedCuboid? = (obb == nil && !suppressCuboid && now >= suppressUntil)
             ? assembleCuboid(vertical: groups.vertical, axisA: groups.axisA, axisB: groups.axisB, axes: axes)
             : nil
         let cuboid = obb ?? lineCuboid
@@ -1134,22 +1234,23 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
-    /// 构建 22 门控矩形（屏幕点坐标）：待选时就是用户画的框（放 10%）；
-    /// 锁定后是锁定目标的投影包围——当前盒子 8 个角点投影的外接矩形
-    /// （放 15%），目标伸出原框也不裁；没盒子时以锁定中心为基准，
-    /// 各边放 25% 屏。没框选也没锁定时返回 nil（不门控，走老路）。
+    /// 构建 23 门控矩形（屏幕点坐标）：待选时就是用户画的框（放 10%）；
+    /// 锁定后以锁定时的框与锁定轮廓外接框取更紧的那个（allowedSelectionRect，
+    /// 只放 8pt + 5% 容差）。构建 22 的做法是从当前盒子 8 个角点投影
+    /// 算门，盒子一开始就大了门就一直大，轮廓/圆柱继续从大范围里
+    // 进货，自证循环——构建 23 绝不从当前盒子算门，门只以框和轮廓
+    // 为基准。没框选也没锁定时返回 nil（不门控，走老路）。
     private func gateRectForFrame(arView: ARView, lockedCenterScreen: CGPoint?) -> CGRect? {
         if lockedCenter3D == nil, let box = pendingBox {
             return box.insetBy(dx: -box.width * 0.1, dy: -box.height * 0.1)
         }
         guard lockedCenter3D != nil else { return nil }
         let size = arView.bounds.size
-        if let cuboid = obbCandidate {
-            let projected = cuboid.corners().compactMap { arView.project($0) }
-            guard !projected.isEmpty else { return nil }
-            var rect = CGRect(x: projected[0].x, y: projected[0].y, width: 0, height: 0)
-            for p in projected { rect = rect.union(CGRect(x: p.x, y: p.y, width: 0, height: 0)) }
-            return rect.insetBy(dx: -rect.width * 0.15 - 8, dy: -rect.height * 0.15 - 8)
+        let outlineBox = boundingRect(of: model.lockedOutline)
+        if let allowed = allowedSelectionRect(
+            lockedBox: lockedBox ?? model.selectionRect, outlineBox: outlineBox) {
+            return allowed.insetBy(
+                dx: -allowed.width * 0.05 - 8, dy: -allowed.height * 0.05 - 8)
         }
         guard let c = lockedCenterScreen else { return nil }
         let w = size.width * 0.25, h = size.height * 0.25

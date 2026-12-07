@@ -1434,4 +1434,88 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(shapes.first?.areaSquareMeters ?? 0, 0.15, accuracy: 0.001)
         XCTAssertEqual(shapes.first?.missingEdges.count, 1)
     }
+
+    // MARK: - 构建 23：离群截尾 + 黄盒不出绿框
+
+    func testTrimOutlierPointsDropsFarTablePointsAndOBBShrinksToBox() throws {
+        // 构建 22 截图复现（纯逻辑版）：棉签盒约 9×9×8.7cm，点离中心
+        // ≤0.08m；桌面点在 0.2m 外。没截尾时 OBB 宽 0.40m（横跨桌子），
+        // 截尾后 OBB 回到盒子本身大小。
+        let center = ArPoint(0, 0.0435, 0)
+        var boxPoints: [ArPoint] = []
+        for x in [-0.045, 0, 0.045] as [Float] {
+            for z in [-0.045, 0, 0.045] as [Float] {
+                for y in [0, 0.0435, 0.087] as [Float] {
+                    boxPoints.append(ArPoint(x, y, z))
+                }
+            }
+        }
+        let tablePoints: [ArPoint] = [
+            ArPoint(0.20, 0, 0.16), ArPoint(-0.20, 0, 0.16),
+            ArPoint(0.20, 0, -0.16), ArPoint(-0.20, 0, -0.16),
+            ArPoint(0.20, 0, 0), ArPoint(-0.20, 0, 0),
+            ArPoint(0, 0, 0.16), ArPoint(0, 0, -0.16),
+        ]
+        let all = boxPoints + tablePoints
+        let untrimmed = try XCTUnwrap(assembleOBB(points: all, supportBottomY: nil))
+        XCTAssertGreaterThan(untrimmed.widthMeters ?? 0, 0.3)
+        let trimmed = trimOutlierPoints(all, center: center)
+        XCTAssertEqual(trimmed.count, boxPoints.count)
+        let fixed = try XCTUnwrap(assembleOBB(points: trimmed, supportBottomY: nil))
+        XCTAssertLessThan(fixed.widthMeters ?? 1, 0.15)
+        XCTAssertLessThan(fixed.depthMeters ?? 1, 0.15)
+        XCTAssertEqual(fixed.heightMeters ?? 0, 0.087, accuracy: 0.001)
+    }
+
+    func testTrimOutlierPointsKeepsLegitLongObject() {
+        // 合法长条物体（0.4m 长的杆，点沿杆 spread）：中位距离约
+        // 0.1m，阈值约 0.3m，最远的端点 0.2m，全留，不许截小。
+        let points = stride(from: -0.2, through: 0.2, by: 0.05).map {
+            ArPoint(Float($0), 0, 0)
+        }
+        let kept = trimOutlierPoints(points, center: ArPoint(0, 0, 0))
+        XCTAssertEqual(kept.count, points.count)
+    }
+
+    func testFrameCentroidJumpRejected() {
+        // 锁定后某帧中心跳变 >0.3m：那帧不是锁定目标，不进累积器。
+        XCTAssertFalse(frameCentroidAcceptable(
+            frameCentroid: ArPoint(0.4, 0, 0), lockedCenter: ArPoint(0, 0, 0)))
+        XCTAssertTrue(frameCentroidAcceptable(
+            frameCentroid: ArPoint(0.1, 0, 0), lockedCenter: ArPoint(0, 0, 0)))
+        XCTAssertTrue(frameCentroidAcceptable(
+            frameCentroid: ArPoint(5, 0, 0), lockedCenter: nil))
+    }
+
+    func testAllowedRectTakesTighterIntersection() {
+        // 锁定时的框与锁定轮廓外接框取更紧的那个（交集）。
+        let locked = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let outline = CGRect(x: 50, y: 50, width: 100, height: 100)
+        XCTAssertEqual(allowedSelectionRect(lockedBox: locked, outlineBox: outline), outline)
+        XCTAssertEqual(allowedSelectionRect(lockedBox: locked, outlineBox: nil), locked)
+        XCTAssertEqual(allowedSelectionRect(lockedBox: nil, outlineBox: outline), outline)
+        XCTAssertNil(allowedSelectionRect(lockedBox: nil, outlineBox: nil))
+        // 交集退化（手机动太多、旧框过期）：回落到当前帧的轮廓框，
+        // 不能让过期旧框把跟上来的目标勒死。
+        let far = CGRect(x: 500, y: 500, width: 100, height: 100)
+        XCTAssertEqual(allowedSelectionRect(lockedBox: locked, outlineBox: far), far)
+        let sliver = CGRect(x: 190, y: 190, width: 100, height: 100)
+        XCTAssertEqual(allowedSelectionRect(lockedBox: locked, outlineBox: sliver), sliver)
+    }
+
+    func testYellowBoxMustStayInsideGreenBox() {
+        // 黄盒投影 300×300，绿框 200×200：超了，不许显示。
+        let green = CGRect(x: 50, y: 50, width: 200, height: 200)
+        let outside = [CGPoint(x: 0, y: 0), CGPoint(x: 300, y: 0),
+                       CGPoint(x: 300, y: 300), CGPoint(x: 0, y: 300)]
+        XCTAssertFalse(projectedBoxFitsWithin(outside, allowed: green))
+        // 完全在绿框里：可以显示。
+        let inside = [CGPoint(x: 60, y: 60), CGPoint(x: 240, y: 60),
+                      CGPoint(x: 240, y: 240), CGPoint(x: 60, y: 240)]
+        XCTAssertTrue(projectedBoxFitsWithin(inside, allowed: green))
+        // 只超 4pt，在 6pt 容差内：投影抖动，不算超。
+        let barely = [CGPoint(x: 46, y: 50), CGPoint(x: 246, y: 250)]
+        XCTAssertTrue(projectedBoxFitsWithin(barely, allowed: green))
+        XCTAssertFalse(projectedBoxFitsWithin([], allowed: green))
+    }
 }

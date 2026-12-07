@@ -829,6 +829,80 @@ func medianCuboid(of candidates: [DetectedCuboid]) -> DetectedCuboid? {
         estimatedFaces: latest.estimatedFaces, source: latest.source)
 }
 
+// MARK: - 构建 23：离群截尾 + 黄盒不出绿框（纯逻辑，可测试）
+//
+// 构建 22 截图的教训：绿轮廓（当前帧掩码）基本框住了棉签盒，但黄盒
+// 宽 37.5cm、深 28.0cm，横跨整张桌子。黄盒来自体素累积点云的 OBB，
+// 是多帧累积的最大外包，不是当前帧轮廓。污染已查实三处（见
+// ObjectMeasureView 的 evaluate / gateRectForFrame /
+// runForegroundSegmentation）：①累积器只进不出，背景/桌面点一旦进
+// 来就永久留下，凸包极值点决定尺寸；②锁定后门控从当前盒子 8 个角
+// 点投影算，盒子大了门跟着大，自证循环；③半透明盒体激光穿透到
+// 桌面，中位深度 ±0.5m 的粗筛拦不住。下面三个纯函数就是修这三处
+// 的判断本身，真正的投影/累积动作在 View 里。
+
+/// 离群截尾：以锁定三维中心为基准，删掉离中心过远的点（桌面/背景
+/// 点）。阈值按中位距离自适应：max(3×中位距离, 中位距离+0.12m)。
+/// 合法长条物体（点沿 0.4m 长 spread，中位距离约 0.1m）阈值约
+/// 0.3m，全留；棉签盒（点离中心 ≤0.08m）阈值约 0.17m，0.3m 外
+/// 的桌面点全删。点太少（<8）不截，免得把刚锁定的小目标截没。
+/// 纯函数，可测试。
+func trimOutlierPoints(_ points: [ArPoint], center: ArPoint) -> [ArPoint] {
+    guard points.count >= 8 else { return points }
+    let distances = points.map { simd_distance($0, center) }
+    guard let median = medianFloat(distances), median > 0 else { return points }
+    let threshold = max(3 * median, median + 0.12)
+    return points.filter { simd_distance($0, center) <= threshold }
+}
+
+/// 某帧点云的中心离锁定三维中心跳变过大（>0.3m），说明这帧认到
+/// 的已不是锁定目标，那帧点不进累积器。没锁定时永远接受。
+/// 纯函数，可测试。
+func frameCentroidAcceptable(frameCentroid: ArPoint, lockedCenter: ArPoint?, maxJump: Float = 0.3) -> Bool {
+    guard let lockedCenter else { return true }
+    return simd_distance(frameCentroid, lockedCenter) <= maxJump
+}
+
+/// 一组屏幕点的外接矩形；空数组返回 nil。纯函数，可测试。
+func boundingRect(of points: [CGPoint]) -> CGRect? {
+    guard let first = points.first else { return nil }
+    var rect = CGRect(x: first.x, y: first.y, width: 0, height: 0)
+    for p in points.dropFirst() {
+        rect = rect.union(CGRect(x: p.x, y: p.y, width: 0, height: 0))
+    }
+    return rect
+}
+
+/// 黄盒投影是否落在绿框内：8 个角点投影的外接矩形，须整个落在
+/// 绿框里（留 tolerance 点容差，抵投影抖动）。任一边超了就是错，
+/// 不许显示。纯函数，可测试。
+func projectedBoxFitsWithin(_ projectedCorners: [CGPoint], allowed: CGRect, tolerance: CGFloat = 6) -> Bool {
+    guard let box = boundingRect(of: projectedCorners) else { return false }
+    return allowed.insetBy(dx: -tolerance, dy: -tolerance).contains(box)
+}
+
+/// 绿框范围（构建 23 硬约束的基准）：锁定时的框和锁定轮廓外接框
+/// 取更紧的那个（交集）；两者都没给返回 nil（不约束，走老路）。
+/// 交集退化（空、或任一边 <24pt，说明手机动得太多、旧框已过期）
+/// 时回落到轮廓外接框——轮廓是当前帧的证据，旧框是锁定那一刻的
+/// 证据，不能让过期旧框把跟上来的目标勒死。纯函数，可测试。
+func allowedSelectionRect(lockedBox: CGRect?, outlineBox: CGRect?) -> CGRect? {
+    switch (lockedBox, outlineBox) {
+    case (nil, nil):
+        return nil
+    case (let box?, nil):
+        return box
+    case (nil, let outline?):
+        return outline
+    case (let box?, let outline?):
+        let inter = box.intersection(outline)
+        if inter.isNull || inter.isEmpty || inter.width < 24 || inter.height < 24 {
+            return outline
+        }
+        return inter
+    }
+}
+
 // MARK: - 稳定器：1.5 秒确认 + 丢失保留 2 秒
 
 /// 连续稳定确认 1.5 秒（与锚点比，尺寸波动 ≤1cm 才算稳），目标暂时
