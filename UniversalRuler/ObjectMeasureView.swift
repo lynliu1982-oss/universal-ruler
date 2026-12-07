@@ -16,7 +16,10 @@ import simd
 // 六个面各自算置信度，没扫到的面画虚线估算边、标“估算”，绝不写成
 // 已确认的精确数；尺寸波动 ≤1cm 持续 1.5 秒才变绿，否则黄；目标
 // 丢失保留 2 秒。点一下可指定目标（深度区域生长），底部可手动调
-// 长/宽/高（步进 1cm），体积跟着重算。
+// 长/宽/高（步进 1cm），体积跟着重算。构建 22：拖动可画框选物体，
+// 框只管认目标（框内实例优先），锁定后量用该实例的完整点云；
+// 锁定后三维中心跟踪、不回落中央，变绿后冻住盒子；锁定后把锁定
+// 实例的掩码边界轮廓（绿线）画出来作锁定证明，跟着物体走。
 // 老实处理看不见的那面：正对着拍只能量到两个数，就只显示两个数，
 // 第三个数写“斜一点拍才能量”，绝不凭空编数。电视这种薄板：正面量
 // 高宽，厚度从侧面边缘量，侧面看不到就写“厚度量不到”。
@@ -30,12 +33,60 @@ struct ObjectMeasureView: View {
     var body: some View {
         ZStack {
             ObjectARViewContainer(model: model)
-                .onTapGesture { point in
-                    // 点一下指定目标：协调器清空点云、锁定该处物体
-                    // （掩码优先选中覆盖该点的实例；掩码失败时走深度
-                    // 区域生长）。点空白处不会凭空造出物体。
-                    model.setTapSeed(point)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            // 拖动 ≥8pt 画框；小幅移动不画框，松手时当点按。
+                            let start = value.startLocation
+                            let current = value.location
+                            let rect = CGRect(
+                                x: min(start.x, current.x), y: min(start.y, current.y),
+                                width: abs(current.x - start.x), height: abs(current.y - start.y))
+                            model.updateDragRect(max(rect.width, rect.height) >= 8 ? rect : nil)
+                        }
+                        .onEnded { value in
+                            let start = value.startLocation
+                            let current = value.location
+                            let moved = hypot(current.x - start.x, current.y - start.y)
+                            model.updateDragRect(nil)
+                            if moved < 12 {
+                                // 点一下指定目标（老行为，点空白处不造物体）。
+                                model.setTapSeed(start)
+                                return
+                            }
+                            let rect = CGRect(
+                                x: min(start.x, current.x), y: min(start.y, current.y),
+                                width: abs(current.x - start.x), height: abs(current.y - start.y))
+                            if rect.width >= 24, rect.height >= 24 {
+                                model.confirmSelection(rect)
+                            }
+                        }
+                )
+
+            // 画框中的框 / 已确认的框（锁定后淡出，只作已锁定提示）。
+            // allowsHitTesting(false)：框本身不挡手势和按钮。
+            if let rect = model.dragRect ?? model.selectionRect {
+                Rectangle()
+                    .stroke(Color.green, lineWidth: 2)
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.midX, y: rect.midY)
+                    .opacity(model.dragRect != nil ? 1 : (model.selectionLocked ? 0.35 : 0.8))
+                    .allowsHitTesting(false)
+            }
+
+            // 锁定证明：锁定实例的掩码边界轮廓（绿线，跟着物体走），
+            // 与测量盒子（黄/绿/红三维线框）区分开；只在锁定后显示。
+            if model.lockedOutline.count >= 3 {
+                Path { path in
+                    path.move(to: model.lockedOutline[0])
+                    for p in model.lockedOutline.dropFirst() {
+                        path.addLine(to: p)
+                    }
+                    path.closeSubpath()
                 }
+                .stroke(Color.green, lineWidth: 2.5)
+                .allowsHitTesting(false)
+            }
 
             ForEach(model.labelOverlays) { overlay in
                 Text(overlay.text)
@@ -79,9 +130,31 @@ struct ObjectMeasureView: View {
                     .frame(height: 36)
                     .background(Color.black.opacity(0.55))
                     .clipShape(Capsule())
+                    if model.selectionRect != nil {
+                        Button("重新框选") {
+                            model.clearSelection()
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(Capsule())
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
+
+                if model.selectionRect != nil {
+                    Text(model.selectionLocked ? "已锁定框内物体，量的是它的完整尺寸" : "正在框内找物体…")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .padding(.top, 8)
+                }
 
                 Spacer()
 
@@ -202,6 +275,9 @@ struct ObjectMeasureView: View {
             if !cuboid.estimatedFaces.isEmpty {
                 parts.append("虚线边是估算，不是实测")
             }
+            if model.selectionLocked {
+                parts.append("已框选锁定")
+            }
             if let g = model.scanGuidance {
                 parts.append(g)
             }
@@ -313,6 +389,13 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     private var lastOBBTime: TimeInterval = 0
     private var regionGrowAt: TimeInterval = 0
     private var lastDistanceHintAt: TimeInterval = 0
+    // 构建 22 框选：待选的框（用户刚画的、还没锁定实例）、已锁定的
+    // 三维中心（世界坐标，跟踪用）、框选代次（发现框选变了就清旧数据）。
+    private var pendingBox: CGRect?
+    private var boxPendingSince: TimeInterval = 0
+    private var lastBoxHintAt: TimeInterval = 0
+    private var lockedCenter3D: ArPoint?
+    private var selectionEpochSeen = 0
 
     init(model: ObjectMeasureModel) {
         self.model = model
@@ -347,6 +430,31 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             model.clearTapSeed()
         }
 
+        // 框选代次变了（确认新框 / 重新框选 / 重测）：清旧点云和旧锁定。
+        if model.selectionEpoch != selectionEpochSeen {
+            selectionEpochSeen = model.selectionEpoch
+            voxelAccumulator.clear()
+            lockedCentroid = nil
+            lockedCenter3D = nil
+            obbCandidate = nil
+            pendingBox = model.selectionRect
+            boxPendingSince = frame.timestamp
+        }
+        // 已锁定三维中心投影到屏幕（跟踪用，主线程算好传进去，
+        // 分割在后台队列，不直接调 arView.project）。
+        let lockedCenterScreen: CGPoint? = lockedCenter3D.flatMap { arView.project($0) }
+        // 门控矩形：待选时就是用户画的框；锁定后是锁定目标的投影包围
+        // （从当前盒子 8 个角点投影算，目标伸出原框也不裁；没盒子时
+        // 以锁定中心为基准放 25% 屏）。轮廓线段和圆柱圆心都要过这道门。
+        let gateRect = gateRectForFrame(arView: arView, lockedCenterScreen: lockedCenterScreen)
+        // 框了 2 秒还没认到东西，提示一声（最多每 3 秒一次）。
+        if pendingBox != nil, lockedCenter3D == nil, model.cuboid == nil,
+           frame.timestamp - boxPendingSince > 2.0,
+           frame.timestamp - lastBoxHintAt > 3.0 {
+            lastBoxHintAt = frame.timestamp
+            model.setHint("框里没认到物体，换个位置再框")
+        }
+
         // 正面法线：画面中心像素的激光雷达深度梯度法线（拿不到就 nil，
         // 方向分组退到最长水平线段 / 相机朝向）。
         let frontNormal = frontNormalAtCenter(depthData: depthData, frame: frame, center: center, viewSize: viewSize, displayTransform: displayTransform, cameraPosition: cameraPosition)
@@ -358,16 +466,18 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         runContourDetection(
             frame: frame, arView: arView,
             orientation: orientation, displayTransform: displayTransform, plane: plane,
-            depthData: depthData
+            depthData: depthData, gateRect: gateRect
         )
         runForegroundSegmentation(
             frame: frame, arView: arView,
             orientation: orientation, displayTransform: displayTransform,
-            depthData: depthData, seed: seed
+            depthData: depthData, seed: seed,
+            selectionBox: pendingBox, lockedCenterScreen: lockedCenterScreen
         )
         evaluate(
             frame: frame, arView: arView, center: center,
-            frontNormal: frontNormal, cameraPosition: cameraPosition
+            frontNormal: frontNormal, cameraPosition: cameraPosition,
+            gateRect: gateRect
         )
         updateLabelOverlays(arView: arView)
         rebuildSceneIfNeeded(arView: arView)
@@ -383,10 +493,12 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     /// 极性轮流扫。轮廓点先折线简化成边缘线段，再用激光雷达深度
     /// 反投影成三维线段（深度优先，平面后备；都拿不到就丢掉）。
     /// 同一批轮廓里顺手拟圆（杯口）：拟合在屏幕点数里做。
+    /// 构建 22：gateRect 非空时，圆心和线段中点落在门外的轮廓不要
+    /// （待选时门就是用户画的框，锁定后门是锁定目标的投影包围）。
     private func runContourDetection(
         frame: ARFrame, arView: ARView,
         orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform, plane: HitCandidate?,
-        depthData: ARDepthData?
+        depthData: ARDepthData?, gateRect: CGRect?
     ) {
         guard !detectionInFlight, frame.timestamp >= nextDetectionTime else { return }
         detectionInFlight = true
@@ -415,8 +527,10 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                         return CGPoint(x: view.x * size.width, y: view.y * size.height)
                     }
                     // 拟圆（杯口）：拟合在屏幕点数里做（保长宽比）。
+                    // 门外（框外 / 锁定目标投影包围外）的圆不要。
                     if let fit = fitCircle2D(points: screenPoints),
-                       isValidCircleFit(fit, points: screenPoints) {
+                       isValidCircleFit(fit, points: screenPoints),
+                       gateRect?.contains(fit.center) ?? true {
                         screenCircleSeen = true
                         if let circle = self.circleCandidate(
                             fit: fit, viewSize: size, displayTransform: displayTransform,
@@ -426,8 +540,12 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                             circles.append(circle)
                         }
                     }
-                    // 边缘线：折线简化 + 三维化。
+                    // 边缘线：折线简化 + 三维化。门外的线段不要。
                     for (from2D, to2D) in contourSegments(screenPoints) {
+                        if let gate = gateRect {
+                            let mid = CGPoint(x: (from2D.x + to2D.x) / 2, y: (from2D.y + to2D.y) / 2)
+                            guard gate.contains(mid) else { continue }
+                        }
                         guard let from = resolveSurfacePoint(
                             screenPoint: from2D, viewSize: size, displayTransform: displayTransform,
                             depthData: depthData, camera: camera, plane: plane, orientation: orientation
@@ -522,17 +640,22 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
 
     /// 每 0.25 秒扫一次（目标 3–5 次/秒）：VNGenerateForegroundInstanceMaskRequest
     /// 找前景实例（任意显著物体，不依赖类别）。选哪个实例：
+    /// 框选待选 → 框内像素最多的实例（框外不参与；框里没有时从框中心
+    /// 做深度区域生长）；已锁定 → 离锁定三维中心投影最近的实例；
     /// 点了屏幕 → 覆盖该点的实例；已锁定目标 → 质心最近的实例
     /// （Vision 每帧编号不保证一致，靠质心邻近匹配追踪，锁定后不因
     /// 手机移动自动切换）；都没选中 → 覆盖准星的实例，其次最大实例。
     /// 选中实例的掩码像素（步长 6 采样）经深度反投影成三维点，
     /// 深度 0.3–3m、置信度 ≥ medium 才要；再按与中位深度差 ≤0.5m
     /// 过滤掉掩码边缘漏进来的背景点，进体素累积器跨帧融合。
-    /// 掩码拿不到实例、又点了屏幕时，退到深度区域生长。
+    /// 构建 22：选到实例后取它的完整掩码，不再按框裁点；锁定后
+    /// 三维中心跟踪（投影 + EMA），不回落中央最大。
+    /// 掩码拿不到实例、又点了屏幕或框了范围时，退到深度区域生长。
     private func runForegroundSegmentation(
         frame: ARFrame, arView: ARView,
         orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
-        depthData: ARDepthData?, seed: CGPoint?
+        depthData: ARDepthData?, seed: CGPoint?,
+        selectionBox: CGRect?, lockedCenterScreen: CGPoint?
     ) {
         guard !maskInFlight, frame.timestamp >= nextSegmentTime else { return }
         maskInFlight = true
@@ -544,6 +667,9 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         let cameraPosition = SIMD3<Float>(camera.transform.columns.3.x, camera.transform.columns.3.y, camera.transform.columns.3.z)
         segmentQueue.async { [weak self] in
             guard let self else { return }
+            // 区域生长种子：框中心优先于点按点（框里没实例时从框中心长）。
+            let growSeed = seed ?? selectionBox.map { CGPoint(x: $0.midX, y: $0.midY) }
+            let fromBox = selectionBox != nil
             let request = VNGenerateForegroundInstanceMaskRequest()
             try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
             guard let observation = request.results?.first as? VNInstanceMaskObservation,
@@ -552,8 +678,8 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.maskInFlight = false
-                    if let seed {
-                        self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                    if let growSeed {
+                        self.runRegionGrow(seed: growSeed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform, fromBox: fromBox)
                     }
                 }
                 return
@@ -567,8 +693,8 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.maskInFlight = false
-                    if let seed {
-                        self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                    if let growSeed {
+                        self.runRegionGrow(seed: growSeed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform, fromBox: fromBox)
                     }
                 }
                 return
@@ -597,19 +723,33 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 return values[values.count / 2]
             }
 
-            // 第一遍：每个实例的像素数、质心、中央区域像素数。
-            var stats: [UInt8: (count: Int, sumX: Int, sumY: Int, centerCount: Int)] = [:]
+            // 框在掩码像素里的范围（屏幕框 → 图像归一化 → 掩码像素，
+            // 两角取 min/max，方向翻转也不怕）。
+            var maskBox: (x0: Int, x1: Int, y0: Int, y1: Int)?
+            if let box = selectionBox {
+                let corners = [CGPoint(x: box.minX, y: box.minY), CGPoint(x: box.maxX, y: box.maxY)]
+                    .map { CGPoint(x: $0.x / size.width, y: $0.y / size.height).applying(displayTransform.inverted()) }
+                let xs = corners.map { Int($0.x * CGFloat(maskW)) }
+                let ys = corners.map { Int((1 - $0.y) * CGFloat(maskH)) }
+                maskBox = (min(xs[0], xs[1]), max(xs[0], xs[1]), min(ys[0], ys[1]), max(ys[0], ys[1]))
+            }
+
+            // 第一遍：每个实例的像素数、质心、中央区域像素数、框内像素数。
+            var stats: [UInt8: (count: Int, sumX: Int, sumY: Int, centerCount: Int, insideBox: Int)] = [:]
             for my in stride(from: 0, to: maskH, by: 2) {
                 for mx in stride(from: 0, to: maskW, by: 2) {
                     let id = maskBase.load(fromByteOffset: my * rowBytes + mx, as: UInt8.self)
                     guard id != 0 else { continue }
-                    var s = stats[id] ?? (0, 0, 0, 0)
+                    var s = stats[id] ?? (0, 0, 0, 0, 0)
                     s.count += 1
                     s.sumX += mx
                     s.sumY += my
                     let nx = Float(mx) / Float(maskW), ny = Float(my) / Float(maskH)
                     if nx > 1 / 3, nx < 2 / 3, ny > 1 / 3, ny < 2 / 3 {
                         s.centerCount += 1
+                    }
+                    if let b = maskBox, mx >= b.x0, mx <= b.x1, my >= b.y0, my <= b.y1 {
+                        s.insideBox += 1
                     }
                     stats[id] = s
                 }
@@ -626,9 +766,27 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                     if id != 0 { seedId = id }
                 }
             }
-            // 选实例：种子点优先，已锁定按质心追踪，其次覆盖准星，再其次最大。
+            // 选实例（构建 22 顺序）：框选待选 → 框内像素最多的实例
+            // （框外不参与；框里没有时 chosenId 保持 nil，走框中心区域生长）；
+            // 已锁定 → 离锁定三维中心投影最近的实例；点了屏幕 → 覆盖
+            // 该点的实例；已锁定按质心追踪；都没选中且无框无锁定 →
+            // 覆盖准星的实例，其次最大。框选/锁定状态下绝不回落中央最大。
             var chosenId: UInt8?
-            if let seedId, stats[seedId] != nil {
+            if selectionBox != nil {
+                chosenId = chooseInstanceByBox(stats.map {
+                    BoxInstanceStat(id: $0.key, insideBox: $0.value.insideBox, total: $0.value.count)
+                })
+            } else if let lockedScreen = lockedCenterScreen {
+                let norm = CGPoint(x: lockedScreen.x / size.width, y: lockedScreen.y / size.height)
+                    .applying(displayTransform.inverted())
+                let lockedMask = SIMD2<Float>(
+                    Float(norm.x * CGFloat(maskW)), Float((1 - norm.y) * CGFloat(maskH)))
+                chosenId = chooseInstanceNearLockedCenter(
+                    stats.map { (id: $0.key,
+                                 centerX: Float($0.value.sumX) / Float(max($0.value.count, 1)),
+                                 centerY: Float($0.value.sumY) / Float(max($0.value.count, 1))) },
+                    locked: lockedMask, maxDistance: 60)
+            } else if let seedId, stats[seedId] != nil {
                 chosenId = seedId
             } else if let locked = self.lockedCentroid {
                 var bestId: UInt8?
@@ -644,7 +802,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 }
                 chosenId = bestId
             }
-            if chosenId == nil {
+            if chosenId == nil, selectionBox == nil, lockedCenterScreen == nil {
                 let central = stats.filter { $0.value.centerCount > 0 }
                 chosenId = (central.max(by: { $0.value.centerCount < $1.value.centerCount })
                     ?? stats.max(by: { $0.value.count < $1.value.count }))?.key
@@ -653,13 +811,15 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.maskInFlight = false
-                    if let seed {
-                        self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                    if let growSeed {
+                        self.runRegionGrow(seed: growSeed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform, fromBox: fromBox)
                     }
                 }
                 return
             }
-            // 第二遍：选中实例的掩码像素反投影成三维点（步长 6，最多 2000 点）。
+            // 第二遍：选中实例的完整掩码像素反投影成三维点（步长 6，
+            // 最多 2000 点）。构建 22：取完整掩码，不按框裁点——量的是
+            // 锁定实例的完整尺寸，哪怕它一部分伸出框外。
             var points: [ArPoint] = []
             var pointDepths: [Float] = []
             for my in stride(from: 0, to: maskH, by: 6) {
@@ -686,6 +846,38 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 points = zip(points, pointDepths).filter { abs($0.1 - median) <= 0.5 }.map { $0.0 }
             }
             let chosenStats = stats[chosenId]
+            // 锁定证明：锁定实例的掩码边界 → 凸包轮廓（屏幕点，顺序）。
+            // 只在框选/锁定模式下算；自动模式不画。边界像素：4 个邻格
+            // 里有不属于该实例的（或出界）。凸包对杯子/纸巾包这类大致
+            // 凸的外形就是沿外形勾一圈；椅子这类凹外形会把凹处拉直，
+            // 是已知打折，不当精确轮廓用。
+            var outlineHull: [CGPoint] = []
+            if selectionBox != nil || lockedCenterScreen != nil {
+                var boundary: [SIMD2<Float>] = []
+                outer: for my in stride(from: 0, to: maskH, by: 6) {
+                    for mx in stride(from: 0, to: maskW, by: 6) {
+                        guard maskBase.load(fromByteOffset: my * rowBytes + mx, as: UInt8.self) == chosenId else { continue }
+                        var isBoundary = false
+                        for (ox, oy) in [(6, 0), (-6, 0), (0, 6), (0, -6)] {
+                            let nx2 = mx + ox, ny2 = my + oy
+                            if nx2 < 0 || nx2 >= maskW || ny2 < 0 || ny2 >= maskH {
+                                isBoundary = true
+                                break
+                            }
+                            if maskBase.load(fromByteOffset: ny2 * rowBytes + nx2, as: UInt8.self) != chosenId {
+                                isBoundary = true
+                                break
+                            }
+                        }
+                        guard isBoundary else { continue }
+                        let nx = CGFloat(mx) / CGFloat(maskW), ny = 1 - CGFloat(my) / CGFloat(maskH)
+                        let view = CGPoint(x: nx, y: ny).applying(displayTransform)
+                        boundary.append(SIMD2<Float>(Float(view.x * size.width), Float(view.y * size.height)))
+                        if boundary.count >= 400 { break outer }
+                    }
+                }
+                outlineHull = convexHull2D(boundary).map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.maskInFlight = false
@@ -702,8 +894,23 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                             Float(s.sumY) / Float(max(s.count, 1)))
                         self.lockedSize = s.count
                     }
-                } else if let seed {
-                    self.runRegionGrow(seed: seed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform)
+                    // 构建 22 锁定：框选到实例后记下它的三维中心，框即
+                    // 完成使命（pendingBox 清掉，之后不再按框裁点）；
+                    // 已锁定时三维中心 EMA 跟随（跳变 >0.3m 不跟，防串目标）。
+                    if self.pendingBox != nil {
+                        self.lockedCenter3D = centroid
+                        self.pendingBox = nil
+                        self.model.markSelectionLocked()
+                    } else if let old = self.lockedCenter3D, centroid.distance(to: old) <= 0.3 {
+                        self.lockedCenter3D = old * 0.8 + centroid * 0.2
+                    }
+                    // 锁定证明：轮廓每 0.25 秒跟着当前掩码重画，贴在
+                    // 同一个物体上；跳到别的物体上就是没锁住。
+                    if outlineHull.count >= 3, self.lockedCenter3D != nil {
+                        self.model.setLockedOutline(outlineHull)
+                    }
+                } else if let growSeed {
+                    self.runRegionGrow(seed: growSeed, frame: frame, arView: arView, orientation: orientation, displayTransform: displayTransform, fromBox: fromBox)
                 }
             }
         }
@@ -741,9 +948,9 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         return (depths, confs, width, height)
     }
 
-    // MARK: 深度区域生长（降级路：掩码失败 + 点了屏幕时用）
+    // MARK: 深度区域生长（降级路：掩码失败 + 点了屏幕/框了范围时用）
 
-    private func runRegionGrow(seed: CGPoint, frame: ARFrame, arView: ARView, orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform) {
+    private func runRegionGrow(seed: CGPoint, frame: ARFrame, arView: ARView, orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform, fromBox: Bool = false) {
         guard frame.timestamp - regionGrowAt > 0.5 else { return }
         regionGrowAt = frame.timestamp
         guard let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth else { return }
@@ -759,6 +966,13 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                 self.voxelAccumulator.insert(contentsOf: points)
                 self.voxelAccumulator.pruneIsolated()
                 self.maskPointsAt = timestamp
+                // 从框中心长出来的区域就是框选目标：同样锁定三维中心。
+                if fromBox, self.pendingBox != nil {
+                    let centroid = points.reduce(SIMD3<Float>(0, 0, 0), +) / Float(points.count)
+                    self.lockedCenter3D = centroid
+                    self.pendingBox = nil
+                    self.model.markSelectionLocked()
+                }
             }
         }
     }
@@ -816,13 +1030,23 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
     /// OBB 主路（点云融合）→ 轮廓线拼备用路；圆柱（杯子）优先。
     /// 只用新鲜结果（0.5 秒内）。有效距离 0.3–3m，超出不硬出数。
     /// 目标丢了 3 秒以上，点云过期清掉（稳定器另有 2 秒保留）。
+    /// 构建 22：gateRect 非空时，轮廓线段中点和圆心落在门外的不要
+    /// （待选时门是用户框，锁定后门是锁定目标的投影包围）。
     private func evaluate(
         frame: ARFrame, arView: ARView, center: CGPoint,
-        frontNormal: ArPoint?, cameraPosition: ArPoint
+        frontNormal: ArPoint?, cameraPosition: ArPoint,
+        gateRect: CGRect?
     ) {
         let now = frame.timestamp
         let fresh = now - segmentsAt < kAutoDetectCandidateFreshSeconds
-        let segments = fresh ? segments3D : []
+        var segments = fresh ? segments3D : []
+        if let gate = gateRect {
+            segments = segments.filter { seg in
+                let mid = seg.from.midpoint(seg.to)
+                guard let screen = arView.project(mid) else { return false }
+                return gate.contains(screen)
+            }
+        }
         let forward = SIMD3<Float>(
             -frame.camera.transform.columns.2.x,
             -frame.camera.transform.columns.2.y,
@@ -834,6 +1058,15 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
         if voxelAccumulator.count > 0 && now - maskPointsAt > 3.0 {
             voxelAccumulator.clear()
             obbCandidate = nil
+            // 目标丢了 3 秒以上：锁定丢了，轮廓随锁定一起清掉；
+            // 框本身留着，下一轮用同一框重新选目标。
+            if lockedCenter3D != nil {
+                lockedCenter3D = nil
+                lockedCentroid = nil
+                pendingBox = model.selectionRect
+                boxPendingSince = now
+                model.clearLockOnly()
+            }
         }
 
         // OBB 主路：每 0.15 秒从累积点云重算一次（目标 5–10 次/秒）。
@@ -855,14 +1088,14 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             : nil
         let cuboid = obb ?? lineCuboid
 
-        // 圆柱（杯子）：圆心在画面中央附近（1/4 屏内）才认，避免把
-        // 背景里的圆当成杯子。
+        // 圆柱（杯子）：没门控时圆心在画面中央附近（1/4 屏内）才认，
+        // 避免把背景里的圆当成杯子；有门控时圆心落在门里才认。
         var cylinder: DetectedCylinder?
         if now - circlesAt < kAutoDetectCandidateFreshSeconds {
             let limit = min(arView.bounds.width, arView.bounds.height) * 0.25
             for cand in circleCandidates {
                 guard let centerScreen = arView.project(cand.center),
-                      hypot(centerScreen.x - center.x, centerScreen.y - center.y) <= limit,
+                      gateRect?.contains(centerScreen) ?? (hypot(centerScreen.x - center.x, centerScreen.y - center.y) <= limit),
                       let measured = measureCircle3D(center: cand.center, rimPoints: cand.rimPoints, normal: cand.normal) else { continue }
                 let circle = DetectedCircle(center: cand.center, radius: measured.radius, normal: cand.normal, source: cand.source)
                 if let c = measureCylinder(circle: circle, verticalSegments: groups.vertical, up: axes.up) {
@@ -899,6 +1132,28 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
             lastGlassHintAt = now
             model.setHint("这个面反光，激光测不准，换个角度试试")
         }
+    }
+
+    /// 构建 22 门控矩形（屏幕点坐标）：待选时就是用户画的框（放 10%）；
+    /// 锁定后是锁定目标的投影包围——当前盒子 8 个角点投影的外接矩形
+    /// （放 15%），目标伸出原框也不裁；没盒子时以锁定中心为基准，
+    /// 各边放 25% 屏。没框选也没锁定时返回 nil（不门控，走老路）。
+    private func gateRectForFrame(arView: ARView, lockedCenterScreen: CGPoint?) -> CGRect? {
+        if lockedCenter3D == nil, let box = pendingBox {
+            return box.insetBy(dx: -box.width * 0.1, dy: -box.height * 0.1)
+        }
+        guard lockedCenter3D != nil else { return nil }
+        let size = arView.bounds.size
+        if let cuboid = obbCandidate {
+            let projected = cuboid.corners().compactMap { arView.project($0) }
+            guard !projected.isEmpty else { return nil }
+            var rect = CGRect(x: projected[0].x, y: projected[0].y, width: 0, height: 0)
+            for p in projected { rect = rect.union(CGRect(x: p.x, y: p.y, width: 0, height: 0)) }
+            return rect.insetBy(dx: -rect.width * 0.15 - 8, dy: -rect.height * 0.15 - 8)
+        }
+        guard let c = lockedCenterScreen else { return nil }
+        let w = size.width * 0.25, h = size.height * 0.25
+        return CGRect(x: c.x - w, y: c.y - h, width: w * 2, height: h * 2)
     }
 
     /// 支撑平面：点云下方 15cm 内、且不高于点云底面 5cm 的水平检测

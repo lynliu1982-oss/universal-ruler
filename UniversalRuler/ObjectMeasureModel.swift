@@ -28,6 +28,21 @@ import simd
 //    厘米→米→英寸→英尺，不改共享 RulerUnit。
 // 保留的好规矩：小于 5cm 不认；深度置信度过滤；内参缩放到深度图；
 // 玻璃杯/亮面反光测不准时提示不硬出数；看不见的维不编精确数。
+//
+// 构建 22（画框选物体）：框只管“认物体”，不管“量尺寸”。
+// 1. 拖动在画面上画矩形框，松手确认；框内掩码实例优先，框外实例
+//    不参与选目标；框里没实例时从框中心做深度区域生长。
+// 2. 一旦靠框锁定目标实例，量就用该实例的完整掩码/完整点云算包围盒，
+//    哪怕它有一部分伸出框外、或手机一动它移出框一点，也不裁掉；
+//    框只在选目标那一刻起作用，锁定后框淡出、只留“已锁定”提示。
+// 3. 锁定后用三维中心跟踪（投影到屏幕找最近实例 + 中心 EMA），
+//    不再回落到“中央最大”，不再只靠二维掩码质心。
+// 4. 稳定器：尺寸波动 ≤1cm 持续 1.5 秒才变绿（现状不变），变绿后
+//    冻住显示盒子；新候选要持续 1 秒都超过 1cm 才接替冻住的盒子；
+//    显示的尺寸取最近 5 个候选的中值，不再每帧跟最新候选跳。
+// 5. 锁定证明：锁定后把锁定实例的掩码边界（凸包轮廓）画在画面上，
+//    绿线，与测量盒子（黄/绿/红）区分开；轮廓跟着物体走，
+//    重新框选/重测/锁定丢失时清除。
 
 // MARK: - 物体模块本地单位（不改共享 RulerUnit）
 
@@ -744,14 +759,90 @@ func measureCylinder(
     return DetectedCylinder(center: circle.center, radius: circle.radius, heightMeters: height, up: axis)
 }
 
+// MARK: - 构建 22：框选的纯逻辑（可测试）
+
+/// 框选时每个掩码实例的统计：框内像素数 / 总像素数。
+struct BoxInstanceStat {
+    let id: UInt8
+    let insideBox: Int
+    let total: Int
+}
+
+/// 框内选目标：框内像素最多的实例胜出；平局取总像素多的那个；
+/// 框里一个像素都没有时返回 nil（不回落到中央最大）。
+/// 纯函数，可测试。
+func chooseInstanceByBox(_ stats: [BoxInstanceStat]) -> UInt8? {
+    stats
+        .filter { $0.insideBox > 0 }
+        .max(by: { $0.insideBox < $1.insideBox || ($0.insideBox == $1.insideBox && $0.total < $1.total) })?
+        .id
+}
+
+/// 锁定后跟踪：已锁定三维中心投影到屏幕后，离它最近的实例质心
+/// （掩码像素坐标），在 maxDistance 内才算同一个目标，否则 nil。
+/// 纯函数，可测试。
+func chooseInstanceNearLockedCenter(
+    _ candidates: [(id: UInt8, centerX: Float, centerY: Float)],
+    locked: SIMD2<Float>, maxDistance: Float
+) -> UInt8? {
+    var best: UInt8?
+    var bestDist = maxDistance
+    for c in candidates {
+        let d = hypot(c.centerX - locked.x, c.centerY - locked.y)
+        if d < bestDist {
+            bestDist = d
+            best = c.id
+        }
+    }
+    return best
+}
+
+func medianFloat(_ values: [Float]) -> Float? {
+    guard !values.isEmpty else { return nil }
+    let sorted = values.sorted()
+    let mid = sorted.count / 2
+    if sorted.count % 2 == 1 { return sorted[mid] }
+    return (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+/// 最近几个候选盒子的中值盒：中心各分量取中值，各维取中值；
+/// 轴向/置信度/来源取最新候选的；最新候选缺失的维不编数，仍记缺。
+/// 纯函数，可测试。
+func medianCuboid(of candidates: [DetectedCuboid]) -> DetectedCuboid? {
+    guard let latest = candidates.last else { return nil }
+    func medianCenter() -> ArPoint {
+        ArPoint(
+            medianFloat(candidates.map { $0.center.x }) ?? latest.center.x,
+            medianFloat(candidates.map { $0.center.y }) ?? latest.center.y,
+            medianFloat(candidates.map { $0.center.z }) ?? latest.center.z)
+    }
+    func medianDim(_ keyPath: KeyPath<DetectedCuboid, Float?>) -> Float? {
+        guard latest[keyPath: keyPath] != nil else { return nil }
+        return medianFloat(candidates.compactMap { $0[keyPath: keyPath] })
+    }
+    return DetectedCuboid(
+        center: medianCenter(), up: latest.up, axisA: latest.axisA, axisB: latest.axisB,
+        heightMeters: medianDim(\.heightMeters),
+        widthMeters: medianDim(\.widthMeters),
+        depthMeters: medianDim(\.depthMeters),
+        faceConfidence: latest.faceConfidence,
+        estimatedFaces: latest.estimatedFaces, source: latest.source)
+}
+
 // MARK: - 稳定器：1.5 秒确认 + 丢失保留 2 秒
 
 /// 连续稳定确认 1.5 秒（与锚点比，尺寸波动 ≤1cm 才算稳），目标暂时
-/// 丢失保留 2 秒（2 秒内回来继续显示，不闪）。纯逻辑，可测试。
+/// 丢失保留 2 秒（2 秒内回来继续显示，不闪）。构建 22 加冻住：
+/// 变绿后显示的盒子就冻住，不再跟每帧新候选走；新候选要持续 1 秒
+/// 都超过 1cm 才接替冻住的盒子。显示的盒子取最近 5 个候选的中值。
+/// 纯逻辑，可测试。
 struct ObjectStabilizer {
     static let stableSeconds: TimeInterval = 1.5
     static let lossRetentionSeconds: TimeInterval = 2.0
     static let toleranceMeters: Float = 0.01
+    /// 冻住后，新候选持续超过该秒数都与冻住的盒子差 >1cm，才接替。
+    static let freezeAdoptSeconds: TimeInterval = 1.0
+    static let historyCount = 5
 
     private(set) var shown: DetectedCuboid?
     private(set) var isStable = false
@@ -760,6 +851,9 @@ struct ObjectStabilizer {
     private var stableSince: TimeInterval?
     private var lastSeenAt: TimeInterval = 0
     private var held = false
+    private var frozen: DetectedCuboid?
+    private var pendingSince: TimeInterval?
+    private var history: [DetectedCuboid] = []
 
     /// 返回（当前显示的长方体，是否已稳定）。
     mutating func update(candidate: DetectedCuboid?, now: TimeInterval) -> (DetectedCuboid?, Bool) {
@@ -772,21 +866,54 @@ struct ObjectStabilizer {
             isStable = false
             anchor = nil
             stableSince = nil
+            frozen = nil
+            pendingSince = nil
+            history = []
             return (nil, false)
         }
         held = false
         lastSeenAt = now
-        if let a = anchor, a.isSameAs(candidate, tolerance: Self.toleranceMeters) {
+        history.append(candidate)
+        if history.count > Self.historyCount { history.removeFirst() }
+        // 显示用中值盒，单帧的毛刺抖不动它。
+        let effective = medianCuboid(of: history) ?? candidate
+        if let a = anchor, a.isSameAs(effective, tolerance: Self.toleranceMeters) {
             // 仍在锚点 1cm 内，计时继续。
         } else {
-            anchor = candidate
+            anchor = effective
             stableSince = now
             isStable = false
         }
-        shown = candidate
         if let since = stableSince, now - since >= Self.stableSeconds {
             isStable = true
         }
+        // 冻住的盒子优先：与冻住的差 ≤1cm 就继续显示冻住的；差 >1cm
+        // 持续 1 秒才接替最新候选，单帧跳变不接替。
+        if let f = frozen {
+            if effective.isSameAs(f, tolerance: Self.toleranceMeters) {
+                pendingSince = nil
+                shown = f
+                return (shown, isStable)
+            }
+            if pendingSince == nil {
+                pendingSince = now
+            } else if now - pendingSince! >= Self.freezeAdoptSeconds {
+                frozen = effective
+                anchor = effective
+                stableSince = now
+                pendingSince = nil
+                shown = frozen
+                return (shown, isStable)
+            }
+            shown = f
+            return (shown, isStable)
+        }
+        if !isStable {
+            shown = effective
+            return (shown, isStable)
+        }
+        frozen = effective
+        shown = frozen
         return (shown, isStable)
     }
 
@@ -798,6 +925,9 @@ struct ObjectStabilizer {
         isStable = true
         stableSince = nil
         held = true
+        frozen = cuboid
+        pendingSince = nil
+        history = [cuboid]
     }
 
     mutating func reset() {
@@ -807,6 +937,9 @@ struct ObjectStabilizer {
         stableSince = nil
         lastSeenAt = 0
         held = false
+        frozen = nil
+        pendingSince = nil
+        history = []
     }
 }
 
@@ -836,6 +969,20 @@ final class ObjectMeasureModel: ObservableObject {
     @Published private(set) var scanGuidance: String?
     /// 点一下指定的目标（屏幕坐标，协调器读到后用来做区域生长并锁定）。
     @Published private(set) var tapSeed: CGPoint?
+    /// 画框选目标：用户拖出的矩形（视图点坐标），nil = 没框选。
+    /// 框只在选目标那一刻起作用，锁定后量用锁定实例的完整点云，
+    /// 不再按框裁点。
+    @Published private(set) var selectionRect: CGRect?
+    /// 拖动中的框（还没松手确认）。
+    @Published private(set) var dragRect: CGRect?
+    /// 框已锁定到一个目标实例（协调器在选到实例后置 true）。
+    @Published private(set) var selectionLocked = false
+    /// 锁定证明：锁定实例的掩码边界轮廓（屏幕点坐标，凸包顺序，
+    /// 首尾相连画一圈），只在锁定后显示，绿线。
+    @Published private(set) var lockedOutline: [CGPoint] = []
+    /// 框选代次：确认/清除/重测时 +1，协调器靠它发现框选变了、
+    /// 清掉旧点云和旧锁定（不靠 tapSeed 那种“只生效一帧”）。
+    private(set) var selectionEpoch = 0
 
     private var stabilizer = ObjectStabilizer()
     private var cylinderDwell = AutoDetectDwell()
@@ -888,6 +1035,48 @@ final class ObjectMeasureModel: ObservableObject {
         tapSeed = nil
     }
 
+    /// 拖动中的框（松手前实时显示）。
+    func updateDragRect(_ rect: CGRect?) {
+        dragRect = rect
+    }
+
+    /// 松手确认框选：太小的框不算（当点按处理，由调用方另行判断）。
+    func confirmSelection(_ rect: CGRect) {
+        guard rect.width >= 24, rect.height >= 24 else { return }
+        selectionRect = rect
+        dragRect = nil
+        selectionLocked = false
+        tapSeed = nil
+        selectionEpoch += 1
+    }
+
+    /// “重新框选”：解锁，回到自动认（中央最大）；协调器靠代次
+    /// 变化清掉旧点云和旧锁定。
+    func clearSelection() {
+        selectionRect = nil
+        dragRect = nil
+        selectionLocked = false
+        lockedOutline = []
+        selectionEpoch += 1
+    }
+
+    /// 协调器靠框选到实例后调用：之后只跟踪这个实例，不再回落中央。
+    func markSelectionLocked() {
+        selectionLocked = true
+    }
+
+    /// 锁定轮廓（协调器每 0.25 秒从当前掩码边界重算，跟着物体走）。
+    func setLockedOutline(_ points: [CGPoint]) {
+        lockedOutline = points
+    }
+
+    /// 锁定丢失（目标丢了 3 秒以上）：清锁定和轮廓，框本身留着，
+    /// 协调器会用同一框重新选目标。
+    func clearLockOnly() {
+        selectionLocked = false
+        lockedOutline = []
+    }
+
     /// 手动修正：某维 ±1cm，改完直接锁定显示，体积跟着重算。
     func adjust(dimension: CuboidDimension, delta: Float) {
         guard let current = cuboid else { return }
@@ -913,6 +1102,11 @@ final class ObjectMeasureModel: ObservableObject {
         state = .searching
         scanGuidance = nil
         tapSeed = nil
+        selectionRect = nil
+        dragRect = nil
+        selectionLocked = false
+        lockedOutline = []
+        selectionEpoch += 1
     }
 
     func updateCylinder(_ candidate: DetectedCylinder?, now: TimeInterval) {

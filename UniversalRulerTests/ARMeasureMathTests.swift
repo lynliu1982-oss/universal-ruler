@@ -1216,6 +1216,117 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertFalse(stable)
     }
 
+    // MARK: - 构建 22：画框选物体，框只管认、稳定后冻住盒子
+
+    func testChooseInstanceByBoxPrefersMostPixelsInside() {
+        // 框内像素最多的实例胜出（不是总像素最大的那个）。
+        XCTAssertEqual(chooseInstanceByBox([
+            BoxInstanceStat(id: 1, insideBox: 10, total: 100),
+            BoxInstanceStat(id: 2, insideBox: 80, total: 90),
+            BoxInstanceStat(id: 3, insideBox: 0, total: 500),
+        ]), 2)
+        // 框里谁都没有：不回落中央最大，返回 nil。
+        XCTAssertNil(chooseInstanceByBox([
+            BoxInstanceStat(id: 1, insideBox: 0, total: 500),
+            BoxInstanceStat(id: 2, insideBox: 0, total: 300),
+        ]))
+        XCTAssertNil(chooseInstanceByBox([]))
+    }
+
+    func testChooseInstanceNearLockedCenter() {
+        let chosen = chooseInstanceNearLockedCenter(
+            [(id: 1, centerX: 10, centerY: 10), (id: 2, centerX: 100, centerY: 100)],
+            locked: SIMD2<Float>(12, 12), maxDistance: 60)
+        XCTAssertEqual(chosen, 1)
+        // 都离锁定中心太远：不认，返回 nil（不回落中央最大）。
+        XCTAssertNil(chooseInstanceNearLockedCenter(
+            [(id: 1, centerX: 100, centerY: 100)],
+            locked: SIMD2<Float>(0, 0), maxDistance: 60))
+    }
+
+    func testMedianCuboidSmoothsSingleOutlier() {
+        func box(_ h: Float, _ x: Float) -> DetectedCuboid {
+            DetectedCuboid(center: ArPoint(x, 0, 0), up: SIMD3<Float>(0, 1, 0),
+                axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+                heightMeters: h, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
+        }
+        // 5 个候选里 1 个高 0.9m 的毛刺，中值仍是 0.5m。
+        let median = medianCuboid(of: [box(0.5, 0), box(0.5, 0.01), box(0.9, 0), box(0.5, 0), box(0.5, -0.01)])
+        XCTAssertEqual(median?.heightMeters ?? 0, 0.5, accuracy: 0.001)
+        XCTAssertEqual(median?.center.x ?? 99, 0, accuracy: 0.001)
+        // 最新候选缺失的维不编数。
+        let partial = DetectedCuboid(center: .zero, up: SIMD3<Float>(0, 1, 0),
+            axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+            heightMeters: nil, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
+        XCTAssertNil(medianCuboid(of: [box(0.5, 0), partial])?.heightMeters)
+        XCTAssertNil(medianCuboid(of: []))
+    }
+
+    func testStabilizerFreezesAfterStable() {
+        func box(_ h: Float, _ x: Float) -> DetectedCuboid {
+            DetectedCuboid(center: ArPoint(x, 0, 0), up: SIMD3<Float>(0, 1, 0),
+                axisA: SIMD3<Float>(1, 0, 0), axisB: SIMD3<Float>(0, 0, 1),
+                heightMeters: h, widthMeters: 0.6, depthMeters: 0.4, source: .maskOBB)
+        }
+        var stabilizer = ObjectStabilizer()
+        let base = box(0.5, 0)
+        var (shown, stable) = stabilizer.update(candidate: base, now: 0)
+        XCTAssertFalse(stable)
+        (shown, stable) = stabilizer.update(candidate: base, now: 1.5)
+        XCTAssertTrue(stable)
+        XCTAssertEqual(shown?.heightMeters ?? 0, 0.5, accuracy: 0.001)
+        // 新候选高了 5cm：0.5 秒、1.1 秒内仍显示冻住的旧盒子。
+        let shifted = box(0.55, 0.05)
+        (shown, _) = stabilizer.update(candidate: shifted, now: 2.0)
+        XCTAssertEqual(shown?.heightMeters ?? 0, 0.5, accuracy: 0.001)
+        (shown, _) = stabilizer.update(candidate: shifted, now: 2.6)
+        XCTAssertEqual(shown?.heightMeters ?? 0, 0.5, accuracy: 0.001)
+        (shown, _) = stabilizer.update(candidate: shifted, now: 3.1)
+        XCTAssertEqual(shown?.heightMeters ?? 0, 0.5, accuracy: 0.001)
+        // 差 >1cm 持续满 1 秒（从 2.6 起算）才接替新盒子。
+        (shown, _) = stabilizer.update(candidate: shifted, now: 3.7)
+        XCTAssertEqual(shown?.heightMeters ?? 0, 0.55, accuracy: 0.001)
+    }
+
+    func testLockedOutlineHullOrdersBoundaryPoints() {
+        // 掩码边界的凸包：四个角在包上，中间的点不在包上；
+        // 画出来就是沿外形勾一圈（首尾相连）。
+        let pts: [SIMD2<Float>] = [
+            SIMD2<Float>(0, 0), SIMD2<Float>(10, 0), SIMD2<Float>(10, 10),
+            SIMD2<Float>(0, 10), SIMD2<Float>(5, 5),
+        ]
+        let hull = convexHull2D(pts)
+        XCTAssertEqual(hull.count, 4)
+        XCTAssertFalse(hull.contains(SIMD2<Float>(5, 5)))
+        XCTAssertEqual(Set(hull), Set([SIMD2<Float>(0, 0), SIMD2<Float>(10, 0), SIMD2<Float>(10, 10), SIMD2<Float>(0, 10)]))
+    }
+
+    func testLockedOutlineShownOnlyWhenLockedAndClearedOnReselect() {
+        let model = ObjectMeasureModel()
+        XCTAssertTrue(model.lockedOutline.isEmpty)
+        let outline = [CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 0), CGPoint(x: 10, y: 10)]
+        model.setLockedOutline(outline)
+        XCTAssertEqual(model.lockedOutline, outline)
+        // 锁定丢失：轮廓随锁定一起清。
+        model.clearLockOnly()
+        XCTAssertTrue(model.lockedOutline.isEmpty)
+        XCTAssertFalse(model.selectionLocked)
+        // 重新框选：轮廓和框一起清。
+        model.confirmSelection(CGRect(x: 0, y: 0, width: 100, height: 100))
+        model.markSelectionLocked()
+        model.setLockedOutline(outline)
+        XCTAssertTrue(model.selectionLocked)
+        model.clearSelection()
+        XCTAssertTrue(model.lockedOutline.isEmpty)
+        XCTAssertNil(model.selectionRect)
+        XCTAssertFalse(model.selectionLocked)
+        // 重测：同样清轮廓。
+        model.confirmSelection(CGRect(x: 0, y: 0, width: 100, height: 100))
+        model.setLockedOutline(outline)
+        model.resetScan()
+        XCTAssertTrue(model.lockedOutline.isEmpty)
+    }
+
     // MARK: - 构建 21：同一平面检查开关（默认关）
 
     func testSamePlaneCheckOffAllowsCrossPlaneSegment() throws {
