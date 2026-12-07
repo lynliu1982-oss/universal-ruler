@@ -283,7 +283,7 @@ private final class ObjectCoordinator: NSObject, ARSessionDelegate {
                     let rawPoints = contour.normalizedPoints
                     guard rawPoints.count >= 16 else { continue }
                     let screenPoints = rawPoints.map { np -> CGPoint in
-                        let view = CGPoint(x: np.x, y: 1 - np.y).applying(displayTransform)
+                        let view = CGPoint(x: CGFloat(np.x), y: 1 - CGFloat(np.y)).applying(displayTransform)
                         return CGPoint(x: view.x * size.width, y: view.y * size.height)
                     }
                     // 拟圆（杯口）：拟合在屏幕点数里做（保长宽比）。

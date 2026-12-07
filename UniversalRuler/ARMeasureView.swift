@@ -610,7 +610,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     var index = 0
                     while index < rawPoints.count {
                         let np = rawPoints[index]
-                        let view = CGPoint(x: np.x, y: 1 - np.y).applying(displayTransform)
+                        let view = CGPoint(x: CGFloat(np.x), y: 1 - CGFloat(np.y)).applying(displayTransform)
                         screenPoints.append(CGPoint(x: view.x * size.width, y: view.y * size.height))
                         index += stride
                     }
