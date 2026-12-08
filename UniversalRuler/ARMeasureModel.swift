@@ -568,14 +568,16 @@ func depthSurfaceNormal(
 //
 // 吸附目标只剩用户自己标过的点（已完成线段的端点）：瓷砖顶点识别
 // （视觉直线/交点检测、特征点、画面角点）已删掉，系统不再自动找点。
-// 白圈规则：已标记端点投影进白圈（60pt）就吸上并锁定；锁住后小幅
-// 手抖不掉，只有往外拖出解锁半径（75pt = 白圈 + 15pt 余量）才松开；
-// 松开后挪回圈内重新吸上。拖动准星时每帧重新判定。
+// 白圈规则（构建 32 改弱，用户：吸附太强，圈内离圆心半径 1/3 才能
+// 吸住）：白圈直径 72pt、半径 36pt，已标记端点投影进圆心 1/3 半径
+// （12pt）内才吸上并锁定；锁住后小幅手抖不掉，往外拖出 18pt
+// （半个半径，留一点余量防边界抖动）才松开；松开后挪回 12pt 内
+// 重新吸上。拖动准星时每帧重新判定。
 
-/// 端点吸附吸入半径（屏幕点数）= 白圈半径。
-let kEndpointSnapRadiusPoints: CGFloat = 60
-/// 端点吸附解锁半径（屏幕点数）= 白圈 60pt + 15pt 余量。
-let kEndpointSnapExitRadiusPoints: CGFloat = 75
+/// 端点吸附吸入半径（屏幕点数）= 白圈半径 36pt 的 1/3。
+let kEndpointSnapRadiusPoints: CGFloat = 12
+/// 端点吸附解锁半径（屏幕点数）= 白圈半径的一半，留余量防抖。
+let kEndpointSnapExitRadiusPoints: CGFloat = 18
 
 /// 吸附种类（准星颜色用：端点绿、无吸附白）。
 enum SnapKind: Equatable {
@@ -595,6 +597,45 @@ extension CGPoint {
     func distance(to other: CGPoint) -> CGFloat {
         hypot(x - other.x, y - other.y)
     }
+}
+
+/// 2D 线段裁剪到矩形内（Liang-Barsky，构建 32）：端点出屏幕时贴边
+/// 裁剪，屏幕内那一段照常画（用户：点跑屏幕外也要有线）；整段在
+/// 矩形外返回 nil。纯函数，可测试。
+func clipSegmentToRect(_ p0: CGPoint, _ p1: CGPoint, rect: CGRect) -> (CGPoint, CGPoint)? {
+    var t0: CGFloat = 0
+    var t1: CGFloat = 1
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    // 四条边写成 p * t <= q 的形式：左、右、下、上。
+    let edges: [(CGFloat, CGFloat)] = [
+        (-dx, p0.x - rect.minX),
+        (dx, rect.maxX - p0.x),
+        (-dy, p0.y - rect.minY),
+        (dy, rect.maxY - p0.y),
+    ]
+    for (p, q) in edges {
+        if p == 0 {
+            // 与该边平行且在外侧：整段不可见。
+            if q < 0 { return nil }
+        } else {
+            let r = q / p
+            if p < 0 {
+                // 进入边：t 须 >= r。
+                if r > t1 { return nil }
+                if r > t0 { t0 = r }
+            } else {
+                // 离开边：t 须 <= r。
+                if r < t0 { return nil }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    if t0 > t1 { return nil }
+    return (
+        CGPoint(x: p0.x + dx * t0, y: p0.y + dy * t0),
+        CGPoint(x: p0.x + dx * t1, y: p0.y + dy * t1)
+    )
 }
 
 /// 由放置面上的点 + 法线拼一个平面变换（供 camera.unprojectPoint 用）：

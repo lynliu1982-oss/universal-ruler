@@ -906,42 +906,43 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     // MARK: 标签投影
 
     private func updateLabelOverlays(arView: ARView) {
-        // 屏幕上线段的虚线（黄色细虚线，View 按它画）：每段两个投影端点 + 待定段。
+        // 屏幕上线段的虚线（黄色细虚线，View 按它画）+ 药丸标签。
+        // 构建 32：端点出屏幕/到镜头后面时贴边裁剪，线和标签照常显示
+        // （此前 projectIfVisible 出界就返回 nil，整条线直接消失；
+        // 用户：点跑屏幕外也要有线）。标签贴在裁剪后线段的中点。
         var lines: [SegmentLineOverlay] = []
-        for segment in model.segments {
-            if let from = projectIfVisible(arView: arView, world: segment.from),
-               let to = projectIfVisible(arView: arView, world: segment.to) {
-                lines.append(SegmentLineOverlay(id: "seg-\(segment.id)", from: from, to: to))
-            }
-        }
-        if let pending = model.pendingPoint, let reticle = model.reticle,
-           let from = projectIfVisible(arView: arView, world: pending) {
-            lines.append(SegmentLineOverlay(id: "pending", from: from, to: reticle.screenPoint))
-        }
-        model.setSegmentLines(lines)
-
         var overlays: [LabelOverlay] = []
         for segment in model.segments {
-            if let point = projectIfVisible(arView: arView, world: segment.midpoint) {
+            if let (from, to) = clippedScreenSegment(arView: arView, from: segment.from, to: segment.to) {
+                lines.append(SegmentLineOverlay(id: "seg-\(segment.id)", from: from, to: to))
                 overlays.append(LabelOverlay(
                     id: "seg-\(segment.id)",
                     text: formatArDistance(segment.meters, unit: model.unit),
-                    point: point,
+                    point: clampedLabelPoint(
+                        CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2),
+                        in: arView.bounds
+                    ),
                     tint: .white
                 ))
             }
         }
-        if let pending = model.pendingPoint, let reticle = model.reticle {
-            let mid = pending.midpoint(reticle.position)
-            if let point = projectIfVisible(arView: arView, world: mid) {
-                overlays.append(LabelOverlay(
-                    id: "pending",
-                    text: formatArDistance(Double(pending.distance(to: reticle.position)), unit: model.unit),
-                    point: point,
-                    tint: .white
-                ))
-            }
+        if let pending = model.pendingPoint, let reticle = model.reticle,
+           let (from, to) = clippedScreenSegment(
+               arView: arView, from: pending, to: reticle.position,
+               toScreenPoint: reticle.screenPoint
+           ) {
+            lines.append(SegmentLineOverlay(id: "pending", from: from, to: to))
+            overlays.append(LabelOverlay(
+                id: "pending",
+                text: formatArDistance(Double(pending.distance(to: reticle.position)), unit: model.unit),
+                point: clampedLabelPoint(
+                    CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2),
+                    in: arView.bounds
+                ),
+                tint: .white
+            ))
         }
+        model.setSegmentLines(lines)
         for shape in model.activeShapes {
             if let point = projectIfVisible(arView: arView, world: shape.center) {
                 overlays.append(LabelOverlay(
@@ -992,6 +993,51 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let bounds = arView.bounds
         guard bounds.contains(point) else { return nil }
         return point
+    }
+
+    /// 3D 线段裁剪到屏幕内（构建 32）：端点出屏幕或到镜头后面时贴边
+    /// 裁剪，屏幕内那一段照常画；整段在镜头后面/屏幕外返回 nil。
+    /// toScreenPoint 非 nil 时（待定段连到准星），末端固定用它，
+    /// 不投影 to，沿用原画法（线连到准星点）。
+    private func clippedScreenSegment(
+        arView: ARView, from: ArPoint, to: ArPoint, toScreenPoint: CGPoint? = nil
+    ) -> (CGPoint, CGPoint)? {
+        let bounds = arView.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        var a = from
+        var b = to
+        // 端点到镜头后面时，先在 3D 里裁到相机前方一小段处，
+        // 否则投影会翻到对面或直接失败，整条线就没了。
+        if let cameraTransform = arView.session.currentFrame?.camera.transform {
+            let nearDepth: Float = 0.05
+            let da = forwardDepth(a, cameraTransform: cameraTransform)
+            let db = forwardDepth(b, cameraTransform: cameraTransform)
+            if da < nearDepth, db < nearDepth { return nil }
+            if da < nearDepth {
+                a = a + (b - a) * ((nearDepth - da) / (db - da))
+            } else if db < nearDepth {
+                b = b + (a - b) * ((nearDepth - db) / (da - db))
+            }
+        }
+        guard let pa = arView.project(a) else { return nil }
+        let pb: CGPoint
+        if let toScreenPoint {
+            pb = toScreenPoint
+        } else {
+            guard let projected = arView.project(b) else { return nil }
+            pb = projected
+        }
+        return clipSegmentToRect(pa, pb, rect: bounds)
+    }
+
+    /// 药丸标签位置钳制在屏幕内（留出药丸半宽/半高），贴边时不被裁掉。
+    private func clampedLabelPoint(_ point: CGPoint, in bounds: CGRect) -> CGPoint {
+        let inset = bounds.insetBy(dx: 44, dy: 18)
+        guard !inset.isEmpty else { return point }
+        return CGPoint(
+            x: min(max(point.x, inset.minX), inset.maxX),
+            y: min(max(point.y, inset.minY), inset.maxY)
+        )
     }
 
     // MARK: 量角器圆盘（构建 28）

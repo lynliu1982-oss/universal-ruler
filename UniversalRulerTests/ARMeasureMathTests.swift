@@ -1593,8 +1593,11 @@ final class ARMeasureMathTests: XCTestCase {
 
     func testEndpointSnapEntersCircleAndLocks() {
         let (model, b) = makeEndpointSnapModel()
-        // B 投到 30pt 外（白圈 60pt 内）→ 吸上，落点就是 B 的精确坐标。
+        // 构建 32 吸附改弱：B 投到 30pt 外（白圈内但超 1/3 半径 12pt）
+        // → 不吸；挪进 10pt（12pt 内）→ 吸上，落点就是 B 的精确坐标。
         resolveNearEndpoint(model, b, CGPoint(x: 230, y: 400))
+        XCTAssertEqual(model.reticle?.snapKind, SnapKind.none)
+        resolveNearEndpoint(model, b, CGPoint(x: 210, y: 400))
         XCTAssertEqual(model.reticle?.snapKind, SnapKind.endpoint)
         XCTAssertEqual(model.reticle?.position.x ?? 1, 0.3, accuracy: 0.0001)
         XCTAssertEqual(model.reticle?.position.y ?? 1, 0, accuracy: 0.0001)
@@ -1603,25 +1606,68 @@ final class ARMeasureMathTests: XCTestCase {
 
     func testEndpointSnapHoldsWithinExitRadius() {
         let (model, b) = makeEndpointSnapModel()
-        resolveNearEndpoint(model, b, CGPoint(x: 230, y: 400))
+        resolveNearEndpoint(model, b, CGPoint(x: 210, y: 400))
         XCTAssertEqual(model.reticle?.snapKind, SnapKind.endpoint)
-        // 手抖：B 的投影漂到 60pt 外（仍在 75pt 解锁半径内）→ 锁还在。
-        resolveNearEndpoint(model, b, CGPoint(x: 260, y: 400))
+        // 手抖：B 的投影漂到 16pt 外（仍在 18pt 解锁半径内）→ 锁还在。
+        resolveNearEndpoint(model, b, CGPoint(x: 216, y: 400))
         XCTAssertEqual(model.reticle?.snapKind, SnapKind.endpoint)
         XCTAssertEqual(model.reticle?.position.x ?? 1, 0.3, accuracy: 0.0001)
     }
 
     func testEndpointSnapReleasesBeyondExitRadiusAndResnaps() {
         let (model, b) = makeEndpointSnapModel()
-        resolveNearEndpoint(model, b, CGPoint(x: 230, y: 400))
+        resolveNearEndpoint(model, b, CGPoint(x: 210, y: 400))
         XCTAssertEqual(model.reticle?.snapKind, SnapKind.endpoint)
-        // 往外拽：B 的投影到 80pt 外（超 75pt 解锁半径）→ 松开。
-        resolveNearEndpoint(model, b, CGPoint(x: 280, y: 400))
+        // 往外拽：B 的投影到 25pt 外（超 18pt 解锁半径）→ 松开。
+        resolveNearEndpoint(model, b, CGPoint(x: 225, y: 400))
         XCTAssertEqual(model.reticle?.snapKind, SnapKind.none)
-        // 往里挪回圈内 → 重新吸上。
-        resolveNearEndpoint(model, b, CGPoint(x: 230, y: 400))
+        // 往里挪回 12pt 内 → 重新吸上。
+        resolveNearEndpoint(model, b, CGPoint(x: 210, y: 400))
         XCTAssertEqual(model.reticle?.snapKind, SnapKind.endpoint)
         XCTAssertEqual(model.reticle?.position.x ?? 1, 0.3, accuracy: 0.0001)
+    }
+
+    // MARK: 线段屏幕裁剪（构建 32：点跑屏幕外也要有线）
+
+    func testClipSegmentFullyInside() throws {
+        let rect = CGRect(x: 0, y: 0, width: 400, height: 800)
+        let clipped = try XCTUnwrap(
+            clipSegmentToRect(CGPoint(x: 100, y: 200), CGPoint(x: 300, y: 600), rect: rect)
+        )
+        XCTAssertEqual(clipped.0.x, 100, accuracy: 0.001)
+        XCTAssertEqual(clipped.0.y, 200, accuracy: 0.001)
+        XCTAssertEqual(clipped.1.x, 300, accuracy: 0.001)
+        XCTAssertEqual(clipped.1.y, 600, accuracy: 0.001)
+    }
+
+    func testClipSegmentOneEndOutside() throws {
+        // 一端出左界：裁到左边缘，屏幕内那段保留。
+        let rect = CGRect(x: 0, y: 0, width: 400, height: 800)
+        let clipped = try XCTUnwrap(
+            clipSegmentToRect(CGPoint(x: -100, y: 400), CGPoint(x: 300, y: 400), rect: rect)
+        )
+        XCTAssertEqual(clipped.0.x, 0, accuracy: 0.001)
+        XCTAssertEqual(clipped.0.y, 400, accuracy: 0.001)
+        XCTAssertEqual(clipped.1.x, 300, accuracy: 0.001)
+        XCTAssertEqual(clipped.1.y, 400, accuracy: 0.001)
+    }
+
+    func testClipSegmentCrossingThrough() throws {
+        // 两端都在外、线段穿过屏幕：裁出屏幕内整段。
+        let rect = CGRect(x: 0, y: 0, width: 400, height: 800)
+        let clipped = try XCTUnwrap(
+            clipSegmentToRect(CGPoint(x: -200, y: 400), CGPoint(x: 600, y: 400), rect: rect)
+        )
+        XCTAssertEqual(clipped.0.x, 0, accuracy: 0.001)
+        XCTAssertEqual(clipped.0.y, 400, accuracy: 0.001)
+        XCTAssertEqual(clipped.1.x, 400, accuracy: 0.001)
+        XCTAssertEqual(clipped.1.y, 400, accuracy: 0.001)
+    }
+
+    func testClipSegmentFullyOutside() {
+        let rect = CGRect(x: 0, y: 0, width: 400, height: 800)
+        XCTAssertNil(clipSegmentToRect(CGPoint(x: -100, y: 400), CGPoint(x: -50, y: 500), rect: rect))
+        XCTAssertNil(clipSegmentToRect(CGPoint(x: 100, y: -100), CGPoint(x: 300, y: -50), rect: rect))
     }
 
     func testEndpointSnapPlacesExactEndpoint() {
