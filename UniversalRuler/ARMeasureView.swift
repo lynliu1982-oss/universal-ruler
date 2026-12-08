@@ -65,7 +65,7 @@ struct ARMeasureView: View {
                             path.move(to: line.from)
                             path.addLine(to: line.to)
                         }
-                        .stroke(.yellow, style: StrokeStyle(lineWidth: 2, dash: [7, 5], lineCap: .round))
+                        .stroke(.yellow, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [7, 5]))
                     }
 
                     // 距离 / 面积标签：用户线段用白底黑字药丸贴在线上，
@@ -366,10 +366,12 @@ private struct ARMeasureMenuView: View {
                         set: { newValue in if newValue != model.isEraseMode { model.toggleEraseMode() } }
                     ))
                 }
-                Section("设置") {
+                Section {
                     Toggle("自动吸附端点", isOn: $model.autoSnapEndpoints)
                     Toggle("自动识别线段", isOn: $model.autoDetectSegments)
                     Toggle("同一平面检查", isOn: $model.samePlaneCheck)
+                } header: {
+                    Text("设置")
                 } footer: {
                     Text("开关立即生效，重启 App 后设置还在。")
                 }
@@ -1181,17 +1183,24 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// 快门：把当前带测量的 AR 画面存到相册。ARView 快照只含相机画面
     /// 与 3D 实体（端点小球），屏幕上的黄色虚线与药丸标签是 SwiftUI
     /// 覆盖层，不在快照里——按同一份屏幕坐标用 CoreGraphics 补画上去。
-    private func capturePhoto() {
-        guard let arView, let image = arView.snapshot() else {
+    /// snapshot 是异步回调（iOS 17 的 RealityKit 没有同步返回 UIImage 的版本）。
+    func capturePhoto() {
+        guard let arView else {
             model.setMessage("拍照失败，再试一次")
             return
         }
-        let finalImage = drawMeasurementOverlay(on: image)
-        PHPhotoLibrary.shared().performChanges({
-            PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
-        }) { [weak self] success, _ in
-            DispatchQueue.main.async {
-                self?.model.setMessage(success ? "已保存到相册" : "保存失败")
+        arView.snapshot { [weak self] image in
+            guard let self, let image else {
+                self?.model.setMessage("拍照失败，再试一次")
+                return
+            }
+            let finalImage = self.drawMeasurementOverlay(on: image)
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
+            }) { [weak self] success, _ in
+                DispatchQueue.main.async {
+                    self?.model.setMessage(success ? "已保存到相册" : "保存失败")
+                }
             }
         }
     }
