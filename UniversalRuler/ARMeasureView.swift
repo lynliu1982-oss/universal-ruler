@@ -1189,7 +1189,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             model.setMessage("拍照失败，再试一次")
             return
         }
-        arView.snapshot { [weak self] image in
+        arView.snapshot(saveToHDR: false) { [weak self] image in
             guard let self, let image else {
                 self?.model.setMessage("拍照失败，再试一次")
                 return
