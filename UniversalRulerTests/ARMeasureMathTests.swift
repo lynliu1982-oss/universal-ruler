@@ -717,7 +717,10 @@ final class ARMeasureMathTests: XCTestCase {
     func testPlacePointProjectsSecondPointOntoPendingPlane() throws {
         // 相机在平面上方 1 米处（不在平面上，否则射线平行平面无交点）。
         // 构建 21：同一平面检查默认关，测投影先把开关打开。
-        let model = ARMeasureModel()
+        // 构建 31：用专用 suite，别把开关写进标准 defaults 污染后面的测试。
+        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        let model = ARMeasureModel(defaults: defaults)
         model.samePlaneCheck = true
         model.viewSize = CGSize(width: 400, height: 800)
         let cameraPosition = ArPoint(0, 1, 0)
@@ -1549,9 +1552,13 @@ final class ARMeasureMathTests: XCTestCase {
 
     /// 白圈吸附测试共用搭台：先量出 A(0,0,-1) → B(0.3,0,-1) 一段，
     /// 再用可变的 B 投影点模拟准星在白圈内外的移动。
+    /// 专用 suite + 显式关同平面检查：别被别的测试留在标准 defaults 里的开关影响。
     private func makeEndpointSnapModel() -> (ARMeasureModel, ArPoint) {
-        let model = ARMeasureModel()
+        let defaults = UserDefaults(suiteName: "UniversalRulerBuild31Tests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerBuild31Tests")
+        let model = ARMeasureModel(defaults: defaults)
         model.autoSnapEndpoints = true
+        model.samePlaneCheck = false
         model.viewSize = CGSize(width: 400, height: 800)
         let cameraPosition = ArPoint(0, 1, 0)
         func place(_ point: ArPoint) {
@@ -1629,6 +1636,16 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(model.pendingPoint?.z ?? 1, -1, accuracy: 0.0001)
     }
 
+    /// 构建 31 测试共用建模：专用 suite + 显式关同平面检查，
+    /// 别被别的测试留在标准 defaults 里的开关影响。
+    private func makeBuild31Model(mode: ARMeasureMode = .length) -> ARMeasureModel {
+        let defaults = UserDefaults(suiteName: "UniversalRulerBuild31Tests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerBuild31Tests")
+        let model = ARMeasureModel(mode: mode, defaults: defaults)
+        model.samePlaneCheck = false
+        return model
+    }
+
     /// 量角/长度共用搭台：按给定点列依次放点（project 一律 nil，不触发吸附）。
     private func placePoints(_ model: ARMeasureModel, _ points: [ArPoint]) {
         let cameraPosition = ArPoint(0, 1, 0)
@@ -1648,7 +1665,7 @@ final class ARMeasureMathTests: XCTestCase {
     func testAngleModeChainContinuous() throws {
         // 量角模式：A → B → C 一气呵成，上一段终点就是下一段起点，
         // 每个拐点出角度；断开后 D → E 另起一段，不续上。
-        let model = ARMeasureModel(mode: .angle)
+        let model = makeBuild31Model(mode: .angle)
         model.viewSize = CGSize(width: 400, height: 800)
         let a = ArPoint(0, 0, -1)
         let b = ArPoint(0.3, 0, -1)
@@ -1672,7 +1689,7 @@ final class ARMeasureMathTests: XCTestCase {
     func testLengthModeShowsNoAngles() {
         // 长度模式走同一条共享端点流程：B → C 续在 A → B 的终点上，
         // 也不出角度、不出圆盘（角度数组为空）。
-        let model = ARMeasureModel(mode: .length)
+        let model = makeBuild31Model(mode: .length)
         model.viewSize = CGSize(width: 400, height: 800)
         let a = ArPoint(0, 0, -1)
         let b = ArPoint(0.3, 0, -1)
@@ -1689,7 +1706,7 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
     func testUndoStepsBack() {
-        let model = ARMeasureModel()
+        let model = makeBuild31Model()
         model.viewSize = CGSize(width: 400, height: 800)
         let a = ArPoint(0, 0, -1)
         let b = ArPoint(0.3, 0, -1)
@@ -1721,7 +1738,7 @@ final class ARMeasureMathTests: XCTestCase {
     func testUndoInAngleModeReanchorsChain() {
         // 量角模式：A → B → C 两段成链，锚点在 C；撤销先删 B → C，
         // 锚点退回 B；再撤销删 A → B，锚点没了。
-        let model = ARMeasureModel(mode: .angle)
+        let model = makeBuild31Model(mode: .angle)
         model.viewSize = CGSize(width: 400, height: 800)
         placePoints(model, [ArPoint(0, 0, -1), ArPoint(0.3, 0, -1), ArPoint(0.3, 0.3, -1)])
         XCTAssertEqual(model.segments.count, 2)
