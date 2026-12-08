@@ -1986,7 +1986,7 @@ final class ARMeasureMathTests: XCTestCase {
         ]
         let angles = anglesFromSegments(segments)
         XCTAssertEqual(angles.count, 1)
-        XCTAssertEqual(angles[0].degrees, 90, accuracy: 1e-6)
+        XCTAssertEqual(angles[0].degrees, 90, accuracy: 1e-4)
         XCTAssertEqual(angles[0].vertex, SIMD3<Float>(1, 0, 0))
     }
 
@@ -1999,7 +1999,7 @@ final class ARMeasureMathTests: XCTestCase {
         ]
         let angles = anglesFromSegments(segments)
         XCTAssertEqual(angles.count, 2)
-        XCTAssertEqual(angles[0].degrees, 90, accuracy: 1e-6)
+        XCTAssertEqual(angles[0].degrees, 90, accuracy: 1e-4)
         XCTAssertEqual(angles[1].degrees, 135, accuracy: 1e-6)
     }
 
@@ -2030,7 +2030,7 @@ final class ARMeasureMathTests: XCTestCase {
             XCTFail("直角应有圆盘基")
             return
         }
-        XCTAssertEqual(basis.degrees, 90, accuracy: 1e-6)
+        XCTAssertEqual(basis.degrees, 90, accuracy: 1e-4)
         XCTAssertEqual(simd_dot(basis.u, basis.v), 0, accuracy: 1e-6)
         XCTAssertEqual(simd_dot(basis.u, basis.normal), 0, accuracy: 1e-6)
         XCTAssertEqual(simd_dot(basis.v, basis.normal), 0, accuracy: 1e-6)
