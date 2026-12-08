@@ -1124,28 +1124,79 @@ final class ARMeasureMathTests: XCTestCase {
         }
     }
 
-    func testAngleModeChainContinuous() throws {
-        // 量角模式：A → B → C 一气呵成，上一段终点就是下一段起点，
-        // 每个拐点出角度；断开后 D → E 另起一段，不续上。
+    func testAngleModeStopsAfterOneAngle() throws {
+        // 量角模式（构建 33，用户定）：A → B → C 量完一个角自动停，
+        // 不再续链（没有待定点，虚线消失）；下一个角重新选三个点。
         let model = makeBuild31Model(mode: .angle)
         model.viewSize = CGSize(width: 400, height: 800)
         let a = ArPoint(0, 0, -1)
         let b = ArPoint(0.3, 0, -1)
         let c = ArPoint(0.3, 0.3, -1)
-        placePoints(model, [a, b, c])
+        placePoints(model, [a, b])
+        // 第一段完成：锚点在 B，等第二边。
+        XCTAssertEqual(model.segments.count, 1)
+        XCTAssertTrue(model.isChainActive)
+        placePoints(model, [c])
+        // 第二段完成、角度出来：自动停。
         XCTAssertEqual(model.segments.count, 2)
         XCTAssertEqual(model.angles.count, 1)
         XCTAssertEqual(try XCTUnwrap(model.angles.first).degrees, 90, accuracy: 0.5)
-        XCTAssertEqual(model.pendingPoint?.x ?? 1, 0.3, accuracy: 0.0001)
-        XCTAssertEqual(model.pendingPoint?.y ?? 1, 0.3, accuracy: 0.0001)
+        XCTAssertNil(model.pendingPoint)
+        XCTAssertFalse(model.isChainActive)
+        // 下一个角重新选三个点 D → E → F。
+        placePoints(model, [ArPoint(0.6, 0, -1), ArPoint(0.9, 0, -1), ArPoint(0.9, 0.3, -1)])
+        XCTAssertEqual(model.segments.count, 4)
+        XCTAssertEqual(model.angles.count, 2)
+        XCTAssertNil(model.pendingPoint)
+        XCTAssertFalse(model.isChainActive)
+    }
+
+    func testAngleModeBreakChainMidAngle() {
+        // 量角中途断开：第一段保留，待定锚点清掉，下一段另起。
+        let model = makeBuild31Model(mode: .angle)
+        model.viewSize = CGSize(width: 400, height: 800)
+        placePoints(model, [ArPoint(0, 0, -1), ArPoint(0.3, 0, -1)])
         XCTAssertTrue(model.isChainActive)
         model.breakChain()
         XCTAssertNil(model.pendingPoint)
         XCTAssertFalse(model.isChainActive)
-        placePoints(model, [ArPoint(0.6, 0.3, -1), ArPoint(0.9, 0.3, -1)])
+        XCTAssertEqual(model.segments.count, 1)
+    }
+
+    func testAngleModeNoAutoDetectedPoints() {
+        // 量角模式不自动识别（构建 33，用户：选点时还有别的点自动
+        // 出现）：U 形补边、矩形/圆形识别都不发布，只显示用户选的点。
+        let model = makeBuild31Model(mode: .angle)
+        model.viewSize = CGSize(width: 400, height: 800)
+        placePoints(model, [ArPoint(0, 0, -1), ArPoint(0.5, 0, -1)])
+        model.breakChain()
+        placePoints(model, [ArPoint(0.5, 0, -1), ArPoint(0.5, 0.3, -1)])
+        model.breakChain()
+        placePoints(model, [ArPoint(0.5, 0.3, -1), ArPoint(0, 0.3, -1)])
         XCTAssertEqual(model.segments.count, 3)
-        XCTAssertEqual(model.angles.count, 1)
-        XCTAssertTrue(model.isChainActive)
+        // 这三段本身是能认出的 U 形，但量角模式不发布补边。
+        XCTAssertEqual(recognizeShapes(model.segments).count, 1)
+        model.updateActiveShapes(nearSegment: model.segments.first)
+        XCTAssertTrue(model.activeShapes.isEmpty)
+        // 矩形 / 圆形候选送进来也不发布。
+        let rect = AutoRectangleCandidate(
+            corners: [ArPoint(0, 0, -1), ArPoint(0.5, 0, -1),
+                      ArPoint(0.5, 0.3, -1), ArPoint(0, 0.3, -1)],
+            source: .depth
+        )
+        model.updateAutoRectangle(rect, now: 100)
+        model.updateAutoRectangle(rect, now: 101)
+        XCTAssertNil(model.detectedRectangle)
+        let circle = AutoCircleCandidate(
+            center: ArPoint(0.25, 0.15, -1),
+            rimPoints: [ArPoint(0.4, 0.15, -1), ArPoint(0.1, 0.15, -1),
+                        ArPoint(0.25, 0.3, -1), ArPoint(0.25, 0, -1)],
+            normal: ArPoint(0, 0, 1),
+            source: .depth
+        )
+        model.updateAutoCircle(circle, now: 100)
+        model.updateAutoCircle(circle, now: 101)
+        XCTAssertNil(model.detectedCircle)
     }
 
     func testLengthModeShowsNoAngles() {
@@ -1198,8 +1249,8 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
     func testUndoInAngleModeReanchorsChain() {
-        // 量角模式：A → B → C 两段成链，锚点在 C；撤销先删 B → C，
-        // 锚点退回 B；再撤销删 A → B，锚点没了。
+        // 量角模式：A → B → C 量完一个角自动停（无待定点）；撤销删
+        // B → C，锚点退回 B 可重选第二边；再撤销删 A → B，锚点没了。
         let model = makeBuild31Model(mode: .angle)
         model.viewSize = CGSize(width: 400, height: 800)
         placePoints(model, [ArPoint(0, 0, -1), ArPoint(0.3, 0, -1), ArPoint(0.3, 0.3, -1)])

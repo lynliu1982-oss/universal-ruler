@@ -662,7 +662,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
         plane: HitCandidate?
     ) {
-        guard model.autoDetectSegments, !model.isEraseMode,
+        // 量角模式不跑自动识别（构建 33）：选点时不自动出现别的点。
+        guard model.mode == .length, model.autoDetectSegments, !model.isEraseMode,
               !rectangleDetectionInFlight,
               frame.timestamp >= nextRectangleDetectionTime else { return }
         rectangleDetectionInFlight = true
@@ -718,7 +719,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
         plane: HitCandidate?
     ) {
-        guard model.autoDetectSegments, !model.isEraseMode,
+        guard model.mode == .length, model.autoDetectSegments, !model.isEraseMode,
               !circleDetectionInFlight,
               frame.timestamp >= nextCircleDetectionTime else { return }
         circleDetectionInFlight = true
@@ -829,7 +830,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// （多个时取屏幕上最小的，即最里面的）；橡皮擦模式、准星附近
     /// 有已量线段（补边门控开着）、或准星没了时，全部隐藏。
     private func evaluateAutoDetection(arView: ARView, now: TimeInterval, shapesActive: Bool) {
-        guard model.autoDetectSegments, !model.isEraseMode, !shapesActive, let reticle = model.reticle else {
+        guard model.mode == .length, model.autoDetectSegments, !model.isEraseMode, !shapesActive, let reticle = model.reticle else {
             model.updateAutoRectangle(nil, now: now)
             model.updateAutoCircle(nil, now: now)
             return

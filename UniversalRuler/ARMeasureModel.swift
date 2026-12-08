@@ -1452,6 +1452,9 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var segmentLines: [SegmentLineOverlay] = []
     @Published private(set) var segments: [ArSegment] = []
     @Published private(set) var pendingPoint: ArPoint?
+    /// 量角模式当前这个角已完成的段数（构建 33）：满 2 段（一个角）
+    /// 就自动停、不再续链；撤销 / 擦除 / 断开 / 清空时归零重数。
+    private var angleChainSegmentCount = 0
     /// 正在量的本段实时长度（有待定点时 = 待定点到准星的距离；否则为最后一段）。
     @Published private(set) var liveCurrentMeters: Double?
     @Published private(set) var activeShapes: [ArShape] = []
@@ -1761,12 +1764,18 @@ final class ARMeasureModel: ObservableObject {
         liveAngle = nil
         recomputeAngles()
         recomputeActiveShapes(force: true)
-        // 量角模式连续选点：上一段的终点就是下一段的起点，
-        // 点一下就接上（断开前一直续着）。
+        // 量角模式选点：第一段完成后续链（顶点就是第二段起点）；
+        // 第二段完成、量完一个角就自动停（构建 33，用户定），
+        // 不再续链，虚线消失，下一个角重新选三个点。
         if mode == .angle {
-            measurement.addPoint(segment.to)
-            pendingPoint = segment.to
-            pendingPlaced = endPlaced
+            angleChainSegmentCount += 1
+            if angleChainSegmentCount >= 2 {
+                angleChainSegmentCount = 0
+            } else {
+                measurement.addPoint(segment.to)
+                pendingPoint = segment.to
+                pendingPlaced = endPlaced
+            }
         }
     }
 
@@ -1857,6 +1866,7 @@ final class ARMeasureModel: ObservableObject {
     /// 量角模式链条锚点（待定点 = 上一段终点）时，撤销删掉锚点所属的
     /// 最后一段，锚点退到上一段终点；量完一段后按撤销必须有反应。
     func undo() {
+        angleChainSegmentCount = 0
         if measurement.hasPendingPoint {
             // 链条锚点（仅量角模式）：删掉锚点所属的最后一段，
             // 锚点退到上一段终点。
@@ -1908,6 +1918,7 @@ final class ARMeasureModel: ObservableObject {
     /// 只清待定的链条起点，不删已完成线段。
     func breakChain() {
         guard mode == .angle else { return }
+        angleChainSegmentCount = 0
         measurement.undo()
         pendingPoint = nil
         pendingPlaced = nil
@@ -1943,6 +1954,7 @@ final class ARMeasureModel: ObservableObject {
         if mode == .angle, let pending = pendingPoint {
             anchorWasOnErasedEnd = pending.distance(to: target.to) <= kSharedEndpointToleranceMeters
         }
+        angleChainSegmentCount = 0
         measurement.removeSegment(id: target.id)
         segments = measurement.completed
         segmentsVersion += 1
@@ -1966,6 +1978,7 @@ final class ARMeasureModel: ObservableObject {
 
     /// 清除：全清，并退出擦除模式。
     func clearAll() {
+        angleChainSegmentCount = 0
         measurement.clear()
         clearEndpointLock()
         pendingPoint = nil
@@ -2006,6 +2019,15 @@ final class ARMeasureModel: ObservableObject {
     }
 
     private func recomputeActiveShapes(force: Bool) {
+        // 量角模式不做图形补边（构建 33，用户：选点时还有别的点
+        // 自动出现）：量角器只显示用户选的点，不自动补边/出面积。
+        guard mode == .length else {
+            if !activeShapes.isEmpty {
+                activeShapes = []
+                sceneVersion += 1
+            }
+            return
+        }
         let all = recognizeShapes(measurement.completed)
         let filtered: [ArShape]
         if let nearId = lastNearSegmentId {
@@ -2024,7 +2046,8 @@ final class ARMeasureModel: ObservableObject {
     /// 矩形候选（coordinator 每帧送来；nil 表示本帧没检到，或被门控拦住）。
     /// 校验 + 同一矩形停留满 0.5 秒后才发布；准星挪开、矩形换了就隐藏重计。
     func updateAutoRectangle(_ candidate: AutoRectangleCandidate?, now: TimeInterval) {
-        guard !isEraseMode, let candidate,
+        // 量角模式不自动识别矩形（构建 33）：不自动出现角点。
+        guard mode == .length, !isEraseMode, let candidate,
               let measured = measureRectangleCorners(candidate.corners) else {
             rectangleDwell.reset()
             hideAutoRectangle()
@@ -2063,7 +2086,8 @@ final class ARMeasureModel: ObservableObject {
     /// 圆形候选（coordinator 每帧送来；nil 表示本帧没检到，或被门控拦住）。
     /// 校验 + 同一个圆停留满 0.5 秒后才发布；准星挪开、圆换了就隐藏重计。
     func updateAutoCircle(_ candidate: AutoCircleCandidate?, now: TimeInterval) {
-        guard !isEraseMode, let candidate,
+        // 量角模式不自动识别圆形（构建 33）：不自动出现圆心点。
+        guard mode == .length, !isEraseMode, let candidate,
               let measured = measureCircle3D(center: candidate.center, rimPoints: candidate.rimPoints, normal: candidate.normal) else {
             circleDwell.reset()
             hideAutoCircle()
