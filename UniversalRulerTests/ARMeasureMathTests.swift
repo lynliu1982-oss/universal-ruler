@@ -1812,15 +1812,16 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
     func testSobelEdgePointsFindsLine() {
-        // 40x40 亮度图：x=20、21 两列白条，其余黑。Sobel 只在 x=19、22
-        // 处出边缘点（白条内侧两边梯度为 0，平坦区也没有）。
+        // 40x40 亮度图：x=20、21 两列白条，其余黑。Sobel 核宽 3 列，梯度
+        // 在 x=19、20、21、22 四列上都非零（白条每侧出两列边缘点），
+        // 上下各去一行边界，共 38 行 × 4 列 = 152 个点。
         var bytes = [UInt8](repeating: 0, count: 40 * 40)
         for y in 0..<40 {
             bytes[y * 40 + 20] = 255
             bytes[y * 40 + 21] = 255
         }
         let points = sobelEdgePoints(width: 40, height: 40, bytes: bytes, bytesPerRow: 40)
-        XCTAssertEqual(points.count, 76)
-        XCTAssertTrue(points.allSatisfy { $0.x == 19 || $0.x == 22 })
+        XCTAssertEqual(points.count, 152)
+        XCTAssertTrue(points.allSatisfy { $0.x >= 19 && $0.x <= 22 })
     }
 }
