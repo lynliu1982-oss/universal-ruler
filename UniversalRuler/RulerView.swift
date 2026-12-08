@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 直尺沿竖屏右侧长边显示。
 struct RulerView: View {
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var model = RulerModel()
     @State private var unit: RulerUnit = .cm
     @State private var previewPxPerMm: Double?
@@ -15,6 +16,13 @@ struct RulerView: View {
             HStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        // 全屏后导航栏已藏，返回按钮放设置区顶部。
+                        Button(action: { dismiss() }) {
+                            Label("返回", systemImage: "chevron.left")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .padding(.top, 8)
+
                         Text("把实物贴到屏幕右沿，对着刻度读数。")
                             .font(.system(size: 14))
                             .padding(.horizontal, 12)
@@ -87,9 +95,11 @@ struct RulerView: View {
                     .border(Color.black, width: 1)
             }
         }
-        .navigationTitle("手机尺")
-        .navigationBarTitleDisplayMode(.inline)
-        .ignoresSafeArea(.container, edges: .trailing)
+        // 全屏尺（构建 29）：藏导航栏 + 藏状态栏 + 忽略全部安全区，
+        // 刻度从屏幕最顶用到最底；返回按钮在设置区顶部。
+        .toolbar(.hidden, for: .navigationBar)
+        .statusBar(hidden: true)
+        .ignoresSafeArea()
         .environment(\.layoutDirection, .leftToRight)
     }
 }
