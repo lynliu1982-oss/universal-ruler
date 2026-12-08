@@ -1668,7 +1668,7 @@ final class ARMeasureMathTests: XCTestCase {
         let parallel = DetectedLine2D(point: CGPoint(x: 100, y: 120), direction: CGVector(dx: 1, dy: 0), inliers: 90, tMin: -80, tMax: 80)
         XCTAssertNil(lineIntersection(horizontal, parallel))
         // 夹角 10°（<20°）无交点。
-        let shallow = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: cos(10 * .pi / 180), dy: sin(10 * .pi / 180)), inliers: 90, tMin: -80, tMax: 80)
+        let shallow = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: cos(10 * CGFloat.pi / 180), dy: sin(10 * CGFloat.pi / 180)), inliers: 90, tMin: -80, tMax: 80)
         XCTAssertNil(lineIntersection(horizontal, shallow))
         // 交点在线段范围外（外延）不算。
         let far = DetectedLine2D(point: CGPoint(x: 300, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)

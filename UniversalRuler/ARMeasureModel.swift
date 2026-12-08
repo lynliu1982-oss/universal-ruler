@@ -887,7 +887,7 @@ func ransacLines(edgePoints: [EdgePixel], seed: UInt64, maxLines: Int = kSnapHou
         var bestInliers: [Int] = []
         for _ in 0..<iterations {
             let i = nextRandom(remaining.count)
-            var j = nextRandom(remaining.count)
+            let j = nextRandom(remaining.count)
             guard j != i else { continue }
             let a = remaining[i], b = remaining[j]
             let dx = b.x - a.x, dy = b.y - a.y
