@@ -766,11 +766,15 @@ private func centerline(of a: ArSegment, and b: ArSegment) -> ArSegment {
 
 /// 吸附搜索区 = 白色瞄准圈（屏幕点数，提案口径）：交点进白圈（60pt）
 // 就参与吸附；顶点 40pt 内吸、线上点 25pt 内吸；锁定后 55pt 才脱开；
-// 视觉 15Hz、光标 60Hz；连续 3 帧确认才锁定。
+// 视觉 15Hz、光标 60Hz；连续 3 帧确认才锁定（构建 27：交点例外——
+// 一出现就锁定，不等 3 帧；交点锁的脱开半径是白圈 60pt + 15pt 余量）。
 let kSnapVisualSearchRadiusPoints: CGFloat = 60
 let kSnapVertexRadiusPoints: CGFloat = 40
 let kSnapLineRadiusPoints: CGFloat = 25
 let kSnapVertexExitRadiusPoints: CGFloat = 55
+/// 交点锁定脱开半径（构建 27）：60pt 白圈 + 15pt 余量。锁定后交点
+/// 离开白圈、但还在 75pt 内时先保住锁，别在圈边上来回跳；超出才脱开。
+let kSnapIntersectionExitRadiusPoints: CGFloat = 75
 let kSnapConfirmFrames = 3
 let kSnapVisualIntervalSeconds: TimeInterval = 1.0 / 15.0
 let kSnapCandidateFreshSeconds: TimeInterval = 0.5
@@ -791,9 +795,9 @@ let kSnapHoughMaxEdgePoints = 3000
 /// 区域外的线根本不检——远处的线对吸附没用，名额和算力都省给白圈里。
 /// 裁剪半边长（下采样图像像素）。
 let kSnapHoughROIImageHalfSize: CGFloat = 170
-/// 交点外推容差（构建 26）：交点可超出线段跨度 40pt，只要交点在准星
-/// 搜索半径内、两条线都从准星附近经过（交点在线上 ⇒ 线必过准星附近）。
-let kSnapIntersectionExtrapolationPoints: CGFloat = 40
+/// （构建 26 的交点外推容差已废弃：构建 27 起圈内交点改用无限直线
+/// 求交，不再设跨度/外推限制；线段版 lineIntersection 仍保留
+/// extrapolation 参数供旧测试与跨度内求交使用。）
 
 extension CGPoint {
     /// 到另一点的屏幕距离（pt）。
@@ -955,17 +959,28 @@ func lineIntersection(_ a: DetectedLine2D, _ b: DetectedLine2D, minAngleDegrees:
     return p
 }
 
-/// 全部两两交点（带置信度：两条线支持度较小者 / 60）：只取搜索半径内、
-// 6pt 内去重的。交点允许沿直线方向外推 40pt（构建 26）：砖缝交点处两条
-// 线可能是短片段，交点落在片段跨度外就被拒；交点在准星搜索半径内、
-// 两条线都从准星附近经过就成立。纯函数，可测试。
+/// 两条无限直线的交点（构建 27，用户定）：只拦近似平行
+/// （夹角 <10° 不算交点），不设线段跨度/外推限制——圈内两条直线
+/// 交汇就成立，哪怕交点落在检测到的片段跨度外。纯函数，可测试。
+func lineIntersectionInfinite(_ a: DetectedLine2D, _ b: DetectedLine2D, minAngleDegrees: Double = 10) -> CGPoint? {
+    let cross = a.direction.dx * b.direction.dy - a.direction.dy * b.direction.dx
+    let angle = asin(min(1, abs(cross))) * 180 / .pi
+    guard angle >= minAngleDegrees else { return nil }
+    let rx = b.point.x - a.point.x, ry = b.point.y - a.point.y
+    let t = (rx * b.direction.dy - ry * b.direction.dx) / cross
+    return CGPoint(x: a.point.x + a.direction.dx * t, y: a.point.y + a.direction.dy * t)
+}
+
+/// 全部两两交点（带置信度：两条线支持度较小者 / 60）：只取搜索半径内
+/// 的。构建 27：无限直线求交（不要跨度/外推限制），不去重——
+/// 同一十字由两条缝的双侧边可交出多个近重点，都算有效候选，
+/// 选最优时按优先级 + 离准星最近取。纯函数，可测试。
 func lineIntersections(lines: [DetectedLine2D], center: CGPoint, radius: CGFloat) -> [(point: CGPoint, confidence: Double)] {
     var out: [(point: CGPoint, confidence: Double)] = []
     for i in lines.indices {
         for j in (i + 1)..<lines.count {
-            guard let p = lineIntersection(lines[i], lines[j], extrapolation: kSnapIntersectionExtrapolationPoints),
-                  p.distance(to: center) <= radius,
-                  !out.contains(where: { $0.point.distance(to: p) <= 6 }) else { continue }
+            guard let p = lineIntersectionInfinite(lines[i], lines[j]),
+                  p.distance(to: center) <= radius else { continue }
             let confidence = min(1, Double(min(lines[i].inliers, lines[j].inliers)) / 60)
             out.append((point: p, confidence: confidence))
         }
@@ -1052,27 +1067,38 @@ struct SnapCandidate: Equatable {
     }
 }
 
-/// 吸附半径（屏幕点数）：交点/顶点/端点 40pt、线上点 25pt。
+/// 吸附半径（屏幕点数）：交点 60pt（构建 27：交点进白圈就成立，
+// 半径与搜索半径一致）、顶点/端点 40pt、线上点 25pt。
 func snapCandidateRadius(for kind: SnapCandidateKind) -> CGFloat {
     switch kind {
-    case .intersection, .featureCorner, .lineEndpoint: return kSnapVertexRadiusPoints
+    case .intersection: return kSnapVisualSearchRadiusPoints
+    case .featureCorner, .lineEndpoint: return kSnapVertexRadiusPoints
     case .nearestOnLine: return kSnapLineRadiusPoints
     }
 }
 
-/// 吸附置信度门：交点 0.4、其余 0.3。低质量交点不许强制覆盖正常测量点。
+/// 吸附置信度门：交点不设门（构建 27：圈内有交点就吸）、其余 0.3。
 func snapCandidateMinConfidence(for kind: SnapCandidateKind) -> Double {
     switch kind {
-    case .intersection: return 0.4
+    case .intersection: return 0.0
     case .featureCorner: return 0.3
     case .lineEndpoint: return 0.3
     case .nearestOnLine: return 0.3
     }
 }
 
+/// 锁定脱开半径（屏幕点数）：交点 75pt（白圈 60pt + 15pt 余量，
+// 构建 27 解锁迟滞）、其余 55pt。
+func snapExitRadius(for kind: SnapCandidateKind) -> CGFloat {
+    switch kind {
+    case .intersection: return kSnapIntersectionExitRadiusPoints
+    case .featureCorner, .lineEndpoint, .nearestOnLine: return kSnapVertexExitRadiusPoints
+    }
+}
+
 /// 从候选里选最优：锁定保持优先（同类候选仍在 1cm 内、且锁定点屏幕距
-/// ≤ 55pt 时继续锁定）；否则按优先级、再按屏幕距离取最近；半径与置信度
-// 门按种类区分。纯函数，可测试。
+/// ≤ 脱开半径时继续锁定——交点 75pt、其余 55pt，构建 27）；否则按
+/// 优先级、再按屏幕距离取最近；半径与置信度门按种类区分。纯函数，可测试。
 func selectSnapCandidate(
     _ candidates: [SnapCandidate],
     locked: SnapCandidate?,
@@ -1080,7 +1106,7 @@ func selectSnapCandidate(
     target: CGPoint
 ) -> SnapCandidate? {
     if let locked, let lockedScreenPoint,
-       lockedScreenPoint.distance(to: target) <= kSnapVertexExitRadiusPoints,
+       lockedScreenPoint.distance(to: target) <= snapExitRadius(for: locked.kind),
        candidates.contains(where: { $0.kind == locked.kind && $0.position.distance(to: locked.position) <= 0.01 }) {
         return locked
     }
@@ -1898,7 +1924,8 @@ final class ARMeasureModel: ObservableObject {
     /// 调试图叠加：检出的直线（屏幕坐标）、候选交点。
     @Published private(set) var debugLines: [DebugLine] = []
     @Published private(set) var debugIntersections: [CGPoint] = []
-    /// 调试行圈内直线数（构建 26）：白圈（60pt）里有几条线；全局数放后面当次要信息。
+    /// 调试行圈内直线数（构建 26）：白圈（60pt）里有几条线；检出数放后面
+    /// 当次要信息（构建 27：后面那个数是裁剪区里检出的线数，不是全局数）。
     @Published private(set) var debugLinesInCircle: Int = 0
     private static let autoSnapEndpointsKey = "ar.autoSnapEndpoints"
     private static let autoDetectSegmentsKey = "ar.autoDetectSegments"
@@ -1970,7 +1997,7 @@ final class ARMeasureModel: ObservableObject {
     func updateDebugOverlay(lines: [DebugLine], intersections: [CGPoint]) {
         debugLines = Array(lines.prefix(12))
         debugIntersections = intersections
-        // 圈内直线数（构建 26）：调试行只看白圈里有几条线，全局数放后面。
+        // 圈内直线数（构建 26）：调试行只看白圈里有几条线，检出数放后面。
         if let center = reticle?.screenPoint {
             debugLinesInCircle = linesInCircle(debugLines, center: center)
         } else {
@@ -2071,9 +2098,10 @@ final class ARMeasureModel: ObservableObject {
             }
         }
         // 吸附（构建 25 统一选）：视觉候选按优先级——P1 直线交点 >
-        // P2 特征点角 > P3 线段端点 > P4 线上最近点；3 帧确认后锁定，
-        // 锁定后落点就是锁定坐标。端点靠拢（已有端点）优先覆盖一切
-        // 视觉吸附（现有行为），靠上时视觉锁定作废。
+        // P2 特征点角 > P3 线段端点 > P4 线上最近点；3 帧确认后锁定
+        // （构建 27：交点一出现就锁定，不等 3 帧），锁定后落点就是
+        // 锁定坐标。端点靠拢（已有端点）优先覆盖一切视觉吸附（现有行为），
+        // 靠上时视觉锁定作废。
         // 设置开关（构建 19）：关掉自动吸附端点后，落点就是准星当前
         // 位置，不吸棱角也不吸端点；迟滞状态与视觉锁定清掉，重开不带旧状态。
         var point = position
@@ -2108,8 +2136,14 @@ final class ARMeasureModel: ObservableObject {
                    best.kind == locked.kind,
                    best.position.distance(to: locked.position) <= 0.01 {
                     // 已锁定，保持。
+                } else if best.kind == .intersection {
+                    // 构建 27（用户定）：圈内交点一出现就锁定，不用等 3 帧确认。
+                    lockedSnap = best
+                    lockedSnapScreenPoint = best.screenPoint
+                    snapConfirmKey = nil
+                    snapConfirmCount = 0
                 } else {
-                    // 新候选：连续 3 帧最优才锁定。
+                    // 新候选：连续 3 帧最优才锁定（非交点种类不变）。
                     let key = "\(best.kind)-\(Int((best.position.x * 100).rounded()))-\(Int((best.position.y * 100).rounded()))-\(Int((best.position.z * 100).rounded()))"
                     if key == snapConfirmKey { snapConfirmCount += 1 } else { snapConfirmKey = key; snapConfirmCount = 1 }
                     if snapConfirmCount >= kSnapConfirmFrames {
@@ -2122,7 +2156,17 @@ final class ARMeasureModel: ObservableObject {
             } else {
                 snapConfirmKey = nil
                 snapConfirmCount = 0
-                lockedSnap = nil
+                // 构建 27：无候选时丢锁，必须连 lockedSnapScreenPoint 一起清——
+                // 旧代码只清 lockedSnap，绿圈残留在上一帧位置，状态写“锁定 否”
+                // 却还画着绿圈。解锁迟滞：交点锁在 75pt 脱开半径内时（检测丢帧、
+                // 准星微挪），先保住锁，别在圈边上来回跳；超出才脱开。
+                if let locked = lockedSnap, locked.kind == .intersection,
+                   let lockedScreen = lockedSnapScreenPoint,
+                   lockedScreen.distance(to: target) <= kSnapIntersectionExitRadiusPoints {
+                    // 保住锁：锁定点仍在脱开半径内，不清除。
+                } else {
+                    clearSnapLock()
+                }
             }
             if let locked = lockedSnap {
                 point = locked.position

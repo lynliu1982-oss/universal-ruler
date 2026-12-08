@@ -1709,18 +1709,40 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
     func testLineIntersectionsFindsCrossPoint() {
-        // 三条线都过 (100, 100)：只出一个交点（6pt 内去重），置信度取
-        // 两条线支持度较小者 / 60 = min(90, 85)/60 = 1。
+        // 三条线都过 (100, 100)：两两相交得 3 个交点，都在同一点，
+        // 置信度取两条线支持度较小者 / 60 = min(90, 85)/60 = 1。
+        // 构建 27：无限直线求交，不去重——同一十字的多个近重点都算。
         let horizontal = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 1, dy: 0), inliers: 90, tMin: -80, tMax: 80)
         let vertical = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
         let diagonal = DetectedLine2D(point: CGPoint(x: 0, y: 0), direction: CGVector(dx: 0.7071, dy: 0.7071), inliers: 40, tMin: 0, tMax: 200)
         let found = lineIntersections(lines: [horizontal, vertical, diagonal], center: CGPoint(x: 100, y: 100), radius: 60)
-        XCTAssertEqual(found.count, 1)
-        XCTAssertEqual(found.first?.point.x ?? -1, 100, accuracy: 0.001)
-        XCTAssertEqual(found.first?.point.y ?? -1, 100, accuracy: 0.001)
+        XCTAssertEqual(found.count, 3)
+        XCTAssertTrue(found.allSatisfy { abs($0.point.x - 100) < 0.001 && abs($0.point.y - 100) < 0.001 })
         XCTAssertEqual(found.first?.confidence ?? 0, 1.0, accuracy: 0.001)
         // 搜索半径外：交点离中心 141pt > 60pt，不出。
         XCTAssertTrue(lineIntersections(lines: [horizontal, vertical, diagonal], center: CGPoint(x: 0, y: 0), radius: 60).isEmpty)
+    }
+
+    func testLineIntersectionsUsesInfiniteLines() {
+        // 构建 27：横线跨度 x∈[20,100]、竖线 x=130——交点 (130,100)
+        // 超出横线跨度 30pt，无限直线求交照样算（旧 40pt 外推也算，
+        // 但超出 200pt 的现在也算）；夹角 <10° 的平行线不算。
+        let horizontal = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 1, dy: 0), inliers: 90, tMin: -80, tMax: 0)
+        let vertical = DetectedLine2D(point: CGPoint(x: 130, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
+        let found = lineIntersections(lines: [horizontal, vertical], center: CGPoint(x: 130, y: 100), radius: 60)
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.point.x ?? -1, 130, accuracy: 0.001)
+        XCTAssertEqual(found.first?.point.y ?? -1, 100, accuracy: 0.001)
+        // 交点超出跨度 200pt 也算（无限直线）。
+        let far = DetectedLine2D(point: CGPoint(x: 300, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
+        let foundFar = lineIntersections(lines: [horizontal, far], center: CGPoint(x: 300, y: 100), radius: 60)
+        XCTAssertEqual(foundFar.count, 1)
+        XCTAssertEqual(foundFar.first?.point.x ?? -1, 300, accuracy: 0.001)
+        // 夹角 9°（<10°）不算；夹角 11° 算（10° 整是边界，浮点起见用 11°）。
+        let shallow9 = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: cos(9 * CGFloat.pi / 180), dy: sin(9 * CGFloat.pi / 180)), inliers: 90, tMin: -80, tMax: 80)
+        XCTAssertTrue(lineIntersections(lines: [horizontal, shallow9], center: CGPoint(x: 100, y: 100), radius: 60).isEmpty)
+        let shallow11 = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: cos(11 * CGFloat.pi / 180), dy: sin(11 * CGFloat.pi / 180)), inliers: 90, tMin: -80, tMax: 80)
+        XCTAssertEqual(lineIntersections(lines: [horizontal, shallow11], center: CGPoint(x: 100, y: 100), radius: 60).count, 1)
     }
 
     func testSelectSnapCandidatePrefersIntersection() {
@@ -1730,17 +1752,20 @@ final class ARMeasureMathTests: XCTestCase {
         let endpoint = SnapCandidate(kind: .lineEndpoint, position: ArPoint(0.02, 0, -1), screenPoint: CGPoint(x: 205, y: 400), confidence: 0.6)
         // 交点 30pt 远仍优先于 10pt 外的特征点角。
         XCTAssertEqual(selectSnapCandidate([feature, endpoint, intersection], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .intersection)
-        // 交点 50pt 外（超 40pt 半径）→ 特征点角赢。
-        let farIntersection = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 250, y: 400), confidence: 0.9)
+        // 交点 50pt 外仍在 60pt 白圈内（构建 27：交点半径与搜索半径一致），
+        // 仍优先；70pt 外（超 60pt 半径）→ 特征点角赢。
+        let midIntersection = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 250, y: 400), confidence: 0.9)
+        XCTAssertEqual(selectSnapCandidate([feature, endpoint, midIntersection], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .intersection)
+        let farIntersection = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 270, y: 400), confidence: 0.9)
         XCTAssertEqual(selectSnapCandidate([feature, endpoint, farIntersection], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .featureCorner)
         // 线上点 30pt 外（超 25pt 半径）→ 不入选；20pt 内 → 入选。
         let farLine = SnapCandidate(kind: .nearestOnLine, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 230, y: 400), confidence: 0.5)
         XCTAssertNil(selectSnapCandidate([farLine], locked: nil, lockedScreenPoint: nil, target: target))
         let nearLine = SnapCandidate(kind: .nearestOnLine, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 220, y: 400), confidence: 0.5)
         XCTAssertEqual(selectSnapCandidate([nearLine], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .nearestOnLine)
-        // 交点置信度 0.2（<0.4 门）→ 不入选。
+        // 交点不设置信度门（构建 27：圈内有交点就吸）——置信度 0.2 也入选。
         let weakIntersection = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 210, y: 400), confidence: 0.2)
-        XCTAssertNil(selectSnapCandidate([weakIntersection], locked: nil, lockedScreenPoint: nil, target: target))
+        XCTAssertEqual(selectSnapCandidate([weakIntersection], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .intersection)
     }
 
     func testSelectSnapCandidateLockedHoldsWithinExitRadius() {
@@ -1759,9 +1784,84 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(selectSnapCandidate([sameKind, better], locked: locked, lockedScreenPoint: farScreen, target: target)?.kind, .intersection)
     }
 
+    func testSelectSnapCandidateIntersectionExitRadius() {
+        // 构建 27：交点锁的脱开半径是 75pt（白圈 60pt + 15pt 余量），
+        // 其余种类仍是 55pt。
+        let target = CGPoint(x: 200, y: 400)
+        let locked = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 210, y: 400), confidence: 0.9)
+        let sameKind = SnapCandidate(kind: .intersection, position: ArPoint(0.005, 0, -1), screenPoint: CGPoint(x: 270, y: 400), confidence: 0.9)
+        let better = SnapCandidate(kind: .featureCorner, position: ArPoint(0.01, 0, -1), screenPoint: CGPoint(x: 205, y: 400), confidence: 0.7)
+        // 锁定点屏幕距 70pt（<75pt）、同类候选仍在 1cm 内，继续锁定。
+        let heldScreen = CGPoint(x: 270, y: 400)
+        let held = selectSnapCandidate([sameKind, better], locked: locked, lockedScreenPoint: heldScreen, target: target)
+        XCTAssertEqual(held?.kind, .intersection)
+        XCTAssertEqual(held?.position.x ?? 1, 0, accuracy: 0.001)
+        // 锁定点屏幕距 80pt（>75pt）→ 脱开，特征点角赢。
+        let farScreen = CGPoint(x: 280, y: 400)
+        XCTAssertEqual(selectSnapCandidate([sameKind, better], locked: locked, lockedScreenPoint: farScreen, target: target)?.kind, .featureCorner)
+    }
+
+    func testIntersectionLockHoldsWithoutCandidateInsideExitRadius() {
+        // 构建 27 解锁迟滞：检测丢一帧（无候选），但锁定点仍在 75pt 内
+        // → 保住锁，别在圈边上来回跳。
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let candidate = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 200, y: 400), confidence: 0.9)
+        model.updateSnapCandidates([candidate])
+        model.resolveReticle(
+            depthPoint: SIMD3<Float>(0.05, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 0, 1),
+            geometryHits: [], estimatedHits: [],
+            cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+            featurePoints: [], imageCorners: [],
+            project: { _ in CGPoint(x: 200, y: 400) }
+        )
+        XCTAssertNotNil(model.lockedSnap)
+        // 无候选，锁定点投影到 60pt 外（仍在 75pt 脱开半径内）→ 锁还在。
+        model.updateSnapCandidates([])
+        model.resolveReticle(
+            depthPoint: SIMD3<Float>(0.05, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 0, 1),
+            geometryHits: [], estimatedHits: [],
+            cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+            featurePoints: [], imageCorners: [],
+            project: { _ in CGPoint(x: 260, y: 400) }
+        )
+        XCTAssertNotNil(model.lockedSnap)
+        XCTAssertNotNil(model.lockedSnapScreenPoint)
+    }
+
+    func testLockedSnapScreenPointClearedWhenLockDrops() {
+        // 构建 27：绿圈 stale 修复——锁丢了，lockedSnapScreenPoint 必须
+        // 一起清，否则调试层一直画绿圈，状态却写“锁定 否”。
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let candidate = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 200, y: 400), confidence: 0.9)
+        model.updateSnapCandidates([candidate])
+        model.resolveReticle(
+            depthPoint: SIMD3<Float>(0.05, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 0, 1),
+            geometryHits: [], estimatedHits: [],
+            cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+            featurePoints: [], imageCorners: [],
+            project: { _ in CGPoint(x: 200, y: 400) }
+        )
+        XCTAssertNotNil(model.lockedSnap)
+        XCTAssertNotNil(model.lockedSnapScreenPoint)
+        // 无候选，且锁定点投影到 100pt 外（>75pt 脱开半径）→ 锁丢，绿圈清掉。
+        model.updateSnapCandidates([])
+        model.resolveReticle(
+            depthPoint: SIMD3<Float>(0.05, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 0, 1),
+            geometryHits: [], estimatedHits: [],
+            cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+            featurePoints: [], imageCorners: [],
+            project: { _ in CGPoint(x: 300, y: 400) }
+        )
+        XCTAssertNil(model.lockedSnap)
+        XCTAssertNil(model.lockedSnapScreenPoint)
+    }
+
     func testPlacePointUsesLockedSnapCoordinate() {
-        // 端到端：P1 交点候选在准星目标上，3 帧后锁定；按加号放的点
-        // 必须是锁定坐标（0, 0, -1），不是屏幕中心的深度点（0.05, 0, -1）。
+        // 端到端：P1 交点候选在准星目标上，构建 27 起一出现就锁定
+        // （不用等 3 帧）；按加号放的点必须是锁定坐标（0, 0, -1），
+        // 不是屏幕中心的深度点（0.05, 0, -1）。
         let model = ARMeasureModel()
         model.viewSize = CGSize(width: 400, height: 800)
         let candidate = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 200, y: 400), confidence: 0.9)
@@ -1835,10 +1935,11 @@ final class ARMeasureMathTests: XCTestCase {
         let crossed = lineIntersection(horizontal, vertical, extrapolation: 40)
         XCTAssertEqual(crossed?.x ?? -1, 130, accuracy: 0.001)
         XCTAssertEqual(crossed?.y ?? -1, 100, accuracy: 0.001)
-        // lineIntersections 默认走 40pt 外推：准星在交点上就找得到。
+        // lineIntersections（构建 27：无限直线求交，不再走外推）：准星在
+        // 交点上就找得到。
         let found = lineIntersections(lines: [horizontal, vertical], center: CGPoint(x: 130, y: 100), radius: 60)
         XCTAssertEqual(found.count, 1)
-        // 交点超出跨度 200pt（>40pt 外推）仍不算。
+        // 线段版 lineIntersection：交点超出跨度 200pt（>40pt 外推）仍不算。
         let far = DetectedLine2D(point: CGPoint(x: 300, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
         XCTAssertNil(lineIntersection(horizontal, far, extrapolation: 40))
     }

@@ -128,7 +128,7 @@ struct ARMeasureView: View {
                             .foregroundStyle(.white.opacity(0.7))
                     }
                     if model.visualDebugEnabled {
-                        Text("圈内直线 \(model.debugLinesInCircle) · 交点 \(model.debugIntersections.count) · 锁定 \(model.lockedSnap == nil ? "否" : "是")（全局 \(model.debugLines.count) 条）")
+                        Text("圈内直线 \(model.debugLinesInCircle) · 交点 \(model.debugIntersections.count) · 锁定 \(model.lockedSnap == nil ? "否" : "是")（检出 \(model.debugLines.count) 条）")
                             .font(.system(size: 11))
                             .foregroundStyle(.cyan)
                     }
