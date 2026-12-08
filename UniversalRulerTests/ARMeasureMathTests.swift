@@ -1654,4 +1654,173 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertNotEqual(measured.dwellKey, estimated.dwellKey)
         XCTAssertTrue(estimated.dwellKey.hasSuffix("E"))
     }
+
+    // MARK: - 构建 25：视觉直线吸附
+
+    func testLineIntersectionCross() {
+        // 十字：横线与竖线交于 (100, 100)。
+        let horizontal = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 1, dy: 0), inliers: 90, tMin: -80, tMax: 80)
+        let vertical = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
+        let cross = lineIntersection(horizontal, vertical)
+        XCTAssertEqual(cross?.x ?? -1, 100, accuracy: 0.001)
+        XCTAssertEqual(cross?.y ?? -1, 100, accuracy: 0.001)
+        // 平行线无交点。
+        let parallel = DetectedLine2D(point: CGPoint(x: 100, y: 120), direction: CGVector(dx: 1, dy: 0), inliers: 90, tMin: -80, tMax: 80)
+        XCTAssertNil(lineIntersection(horizontal, parallel))
+        // 夹角 10°（<20°）无交点。
+        let shallow = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: cos(10 * .pi / 180), dy: sin(10 * .pi / 180)), inliers: 90, tMin: -80, tMax: 80)
+        XCTAssertNil(lineIntersection(horizontal, shallow))
+        // 交点在线段范围外（外延）不算。
+        let far = DetectedLine2D(point: CGPoint(x: 300, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
+        XCTAssertNil(lineIntersection(horizontal, far))
+    }
+
+    func testRansacLinesFindsCross() {
+        // 合成十字：横线 y=100、竖线 x=100，各 101 个边缘点，梯度 ⊥ 线方向；
+        // 再加 120 个随机噪声点。固定种子，结果可复现。
+        var points: [EdgePixel] = []
+        for x in stride(from: 20, through: 220, by: 2) {
+            points.append(EdgePixel(x: CGFloat(x), y: 100, gx: 0, gy: 100))
+        }
+        for y in stride(from: 20, through: 220, by: 2) {
+            points.append(EdgePixel(x: 100, y: CGFloat(y), gx: 100, gy: 0))
+        }
+        var state: UInt64 = 999
+        func nextUniform() -> CGFloat {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat((state >> 33) & 0xFFFF) / CGFloat(0xFFFF)
+        }
+        for _ in 0..<120 {
+            let x = 20 + nextUniform() * 200
+            let y = 20 + nextUniform() * 200
+            let angle = nextUniform() * 2 * CGFloat.pi
+            points.append(EdgePixel(x: x, y: y, gx: cos(angle) * 100, gy: sin(angle) * 100))
+        }
+        let lines = ransacLines(edgePoints: points, seed: 12345)
+        XCTAssertEqual(lines.count, 2)
+        // 一条横、一条竖（方向符号不定，只看绝对值）。
+        let horizontal = lines.first { abs($0.direction.dy) < 0.05 }
+        let vertical = lines.first { abs($0.direction.dx) < 0.05 }
+        XCTAssertNotNil(horizontal)
+        XCTAssertNotNil(vertical)
+        XCTAssertGreaterThanOrEqual(horizontal?.length ?? 0, 150)
+        XCTAssertGreaterThanOrEqual(vertical?.length ?? 0, 150)
+        XCTAssertGreaterThanOrEqual(horizontal?.inliers ?? 0, 80)
+    }
+
+    func testLineIntersectionsFindsCrossPoint() {
+        // 三条线都过 (100, 100)：只出一个交点（6pt 内去重），置信度取
+        // 两条线支持度较小者 / 60 = min(90, 85)/60 = 1。
+        let horizontal = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 1, dy: 0), inliers: 90, tMin: -80, tMax: 80)
+        let vertical = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
+        let diagonal = DetectedLine2D(point: CGPoint(x: 0, y: 0), direction: CGVector(dx: 0.7071, dy: 0.7071), inliers: 40, tMin: 0, tMax: 200)
+        let found = lineIntersections(lines: [horizontal, vertical, diagonal], center: CGPoint(x: 100, y: 100), radius: 60)
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.point.x ?? -1, 100, accuracy: 0.001)
+        XCTAssertEqual(found.first?.point.y ?? -1, 100, accuracy: 0.001)
+        XCTAssertEqual(found.first?.confidence ?? 0, 1.0, accuracy: 0.001)
+        // 搜索半径外：交点离中心 141pt > 60pt，不出。
+        XCTAssertTrue(lineIntersections(lines: [horizontal, vertical, diagonal], center: CGPoint(x: 0, y: 0), radius: 60).isEmpty)
+    }
+
+    func testSelectSnapCandidatePrefersIntersection() {
+        let target = CGPoint(x: 200, y: 400)
+        let intersection = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 230, y: 400), confidence: 0.9)
+        let feature = SnapCandidate(kind: .featureCorner, position: ArPoint(0.01, 0, -1), screenPoint: CGPoint(x: 210, y: 400), confidence: 0.7)
+        let endpoint = SnapCandidate(kind: .lineEndpoint, position: ArPoint(0.02, 0, -1), screenPoint: CGPoint(x: 205, y: 400), confidence: 0.6)
+        // 交点 30pt 远仍优先于 10pt 外的特征点角。
+        XCTAssertEqual(selectSnapCandidate([feature, endpoint, intersection], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .intersection)
+        // 交点 50pt 外（超 40pt 半径）→ 特征点角赢。
+        let farIntersection = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 250, y: 400), confidence: 0.9)
+        XCTAssertEqual(selectSnapCandidate([feature, endpoint, farIntersection], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .featureCorner)
+        // 线上点 30pt 外（超 25pt 半径）→ 不入选；20pt 内 → 入选。
+        let farLine = SnapCandidate(kind: .nearestOnLine, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 230, y: 400), confidence: 0.5)
+        XCTAssertNil(selectSnapCandidate([farLine], locked: nil, lockedScreenPoint: nil, target: target))
+        let nearLine = SnapCandidate(kind: .nearestOnLine, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 220, y: 400), confidence: 0.5)
+        XCTAssertEqual(selectSnapCandidate([nearLine], locked: nil, lockedScreenPoint: nil, target: target)?.kind, .nearestOnLine)
+        // 交点置信度 0.2（<0.4 门）→ 不入选。
+        let weakIntersection = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 210, y: 400), confidence: 0.2)
+        XCTAssertNil(selectSnapCandidate([weakIntersection], locked: nil, lockedScreenPoint: nil, target: target))
+    }
+
+    func testSelectSnapCandidateLockedHoldsWithinExitRadius() {
+        let target = CGPoint(x: 200, y: 400)
+        let locked = SnapCandidate(kind: .featureCorner, position: ArPoint(0.01, 0, -1), screenPoint: CGPoint(x: 210, y: 400), confidence: 0.7)
+        // 锁定点屏幕距 50pt（<55pt 脱开半径）、同类候选仍在 1cm 内，
+        // 即使有个更近的 P1 交点，也继续锁定。
+        let lockedScreen = CGPoint(x: 250, y: 400)
+        let sameKind = SnapCandidate(kind: .featureCorner, position: ArPoint(0.012, 0, -1), screenPoint: CGPoint(x: 250, y: 400), confidence: 0.7)
+        let better = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 205, y: 400), confidence: 0.9)
+        let held = selectSnapCandidate([sameKind, better], locked: locked, lockedScreenPoint: lockedScreen, target: target)
+        XCTAssertEqual(held?.kind, .featureCorner)
+        XCTAssertEqual(held?.position.x ?? 1, 0.01, accuracy: 0.001)
+        // 锁定点屏幕距 60pt（>55pt）→ 脱开，P1 赢。
+        let farScreen = CGPoint(x: 260, y: 400)
+        XCTAssertEqual(selectSnapCandidate([sameKind, better], locked: locked, lockedScreenPoint: farScreen, target: target)?.kind, .intersection)
+    }
+
+    func testPlacePointUsesLockedSnapCoordinate() {
+        // 端到端：P1 交点候选在准星目标上，3 帧后锁定；按加号放的点
+        // 必须是锁定坐标（0, 0, -1），不是屏幕中心的深度点（0.05, 0, -1）。
+        let model = ARMeasureModel()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let candidate = SnapCandidate(kind: .intersection, position: ArPoint(0, 0, -1), screenPoint: CGPoint(x: 200, y: 400), confidence: 0.9)
+        model.updateSnapCandidates([candidate])
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: SIMD3<Float>(0.05, 0, -1), depthZ: 1, depthNormal: SIMD3<Float>(0, 0, 1),
+                geometryHits: [], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                featurePoints: [], imageCorners: [],
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertNotNil(model.lockedSnap)
+        XCTAssertEqual(model.reticle?.position.x ?? 1, 0, accuracy: 0.005)
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint?.x ?? 1, 0, accuracy: 0.005)
+    }
+
+    func testVisualDebugTogglePersists() {
+        // 视觉识别调试开关：默认关，存 UserDefaults，重启还在。
+        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
+        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        let model = ARMeasureModel(defaults: defaults)
+        XCTAssertFalse(model.visualDebugEnabled)
+        model.visualDebugEnabled = true
+        let reloaded = ARMeasureModel(defaults: defaults)
+        XCTAssertTrue(reloaded.visualDebugEnabled)
+    }
+
+    func testPlaneTransformBuildsOrthonormalBasis() {
+        // 平面变换：旋转列 (t, b, n) 两两正交、单位长、右手系；平移为 position。
+        let m = planeTransform(position: ArPoint(1, 2, 3), normal: ArPoint(0, 0, 1))
+        let t = SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z)
+        let b = SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z)
+        let n = SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z)
+        XCTAssertEqual(simd_dot(t, b), 0, accuracy: 0.001)
+        XCTAssertEqual(simd_dot(t, n), 0, accuracy: 0.001)
+        XCTAssertEqual(simd_dot(b, n), 0, accuracy: 0.001)
+        XCTAssertEqual(simd_length(t), 1, accuracy: 0.001)
+        XCTAssertEqual(simd_length(n), 1, accuracy: 0.001)
+        XCTAssertEqual(m.columns.3.x, 1, accuracy: 0.001)
+        XCTAssertEqual(m.columns.3.y, 2, accuracy: 0.001)
+        XCTAssertEqual(m.columns.3.z, 3, accuracy: 0.001)
+        XCTAssertEqual(simd_cross(t, b).x, n.x, accuracy: 0.001)
+        XCTAssertEqual(simd_cross(t, b).y, n.y, accuracy: 0.001)
+        XCTAssertEqual(simd_cross(t, b).z, n.z, accuracy: 0.001)
+    }
+
+    func testSobelEdgePointsFindsLine() {
+        // 40x40 亮度图：x=20、21 两列白条，其余黑。Sobel 只在 x=19、22
+        // 处出边缘点（白条内侧两边梯度为 0，平坦区也没有）。
+        var bytes = [UInt8](repeating: 0, count: 40 * 40)
+        for y in 0..<40 {
+            bytes[y * 40 + 20] = 255
+            bytes[y * 40 + 21] = 255
+        }
+        let points = sobelEdgePoints(width: 40, height: 40, bytes: bytes, bytesPerRow: 40)
+        XCTAssertEqual(points.count, 76)
+        XCTAssertTrue(points.allSatisfy { $0.x == 19 || $0.x == 22 })
+    }
 }

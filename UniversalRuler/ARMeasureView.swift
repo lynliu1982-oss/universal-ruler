@@ -1,3 +1,4 @@
+import Accelerate
 import ARKit
 import CoreVideo
 import RealityKit
@@ -25,16 +26,51 @@ struct ARMeasureView: View {
             ZStack {
                 ARViewContainer(model: model)
 
-                // 圆盘准星（2D 椭圆覆盖层），画在准星屏幕位置上。
+                // 圆盘准星（2D 椭圆覆盖层）：白色圈始终画在瞄准目标
+                // （屏幕中心 + 拖动偏移）上，不动；吸附点另画绿点。
+                // 构建 25：以前圆盘会跟着吸附点跑、还变黄，用户分不清
+                // 瞄的是哪、吸的是哪；现在白圈是瞄准位置，绿点是吸附位置。
                 if let reticle = model.reticle {
                     Ellipse()
-                        .stroke(discColor(for: reticle.snapKind), lineWidth: 3)
+                        .stroke(.white, lineWidth: 3)
                         .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
-                        .position(reticle.screenPoint)
-                    Circle()
-                        .fill(discColor(for: reticle.snapKind))
-                        .frame(width: 6, height: 6)
-                        .position(reticle.screenPoint)
+                        .position(model.currentReticleScreenPoint())
+                    if reticle.snapKind != .none {
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 10, height: 10)
+                            .position(reticle.screenPoint)
+                    } else {
+                        Circle()
+                            .fill(.white)
+                            .frame(width: 6, height: 6)
+                            .position(reticle.screenPoint)
+                    }
+                }
+
+                // 视觉识别调试（设置里开）：检出的直线青色、候选交点黄色、
+                // 已锁定点绿色圈。哪一环出问题一眼能看出来。
+                if model.visualDebugEnabled {
+                    ForEach(model.debugLines.indices, id: \.self) { index in
+                        let line = model.debugLines[index]
+                        Path { path in
+                            path.move(to: line.from)
+                            path.addLine(to: line.to)
+                        }
+                        .stroke(.cyan, lineWidth: 2)
+                    }
+                    ForEach(model.debugIntersections.indices, id: \.self) { index in
+                        Circle()
+                            .fill(.yellow)
+                            .frame(width: 8, height: 8)
+                            .position(model.debugIntersections[index])
+                    }
+                    if let locked = model.lockedSnapScreenPoint {
+                        Circle()
+                            .stroke(.green, lineWidth: 2)
+                            .frame(width: 18, height: 18)
+                            .position(locked)
+                    }
                 }
 
                 if let edge = model.detectedEdge {
@@ -81,6 +117,11 @@ struct ARMeasureView: View {
                         Text(reticle.source.label)
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.7))
+                    }
+                    if model.visualDebugEnabled {
+                        Text("直线 \(model.debugLines.count) · 交点 \(model.debugIntersections.count) · 锁定 \(model.lockedSnap == nil ? "否" : "是")")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.cyan)
                     }
                 }
                 .padding(.top, 8)
@@ -215,14 +256,6 @@ struct ARMeasureView: View {
         return "—"
     }
 
-    private func discColor(for snapKind: SnapKind) -> Color {
-        switch snapKind {
-        case .corner: return .yellow
-        case .endpoint: return .green
-        case .none: return .white
-        }
-    }
-
     /// 标签颜色：白（用户线段）、琥珀（补边/图形）、青（自动识别的矩形）、紫（自动识别的圆形）。
     private func labelColor(for tint: LabelTint) -> Color {
         switch tint {
@@ -255,6 +288,7 @@ private struct ARMeasureSettingsView: View {
                     Toggle("自动吸附端点", isOn: $model.autoSnapEndpoints)
                     Toggle("自动识别线段", isOn: $model.autoDetectSegments)
                     Toggle("同一平面检查", isOn: $model.samePlaneCheck)
+                    Toggle("视觉识别调试", isOn: $model.visualDebugEnabled)
                 } footer: {
                     Text("开关立即生效，重启 App 后设置还在。")
                 }
@@ -304,6 +338,29 @@ private struct ARViewContainer: UIViewRepresentable {
     }
 }
 
+/// 亮度图下采样（Accelerate vImage）：取 capturedImage 的亮度面，缩到
+/// 目标宽（保长宽比），返回像素数组。失败返回 nil。
+/// 注意：调用方须在后台队列跑；像素缓冲只在函数内加锁，用完即解锁。
+private func downscaledLuma(_ pixelBuffer: CVPixelBuffer, targetWidth: Int) -> (width: Int, height: Int, bytesPerRow: Int, bytes: [UInt8])? {
+    guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+    let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+    let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+    let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+    guard width > 0, height > 0 else { return nil }
+    let dstWidth = targetWidth
+    let dstHeight = max(1, Int((CGFloat(height) * CGFloat(targetWidth) / CGFloat(width)).rounded()))
+    var src = vImage_Buffer(data: base, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: bytesPerRow)
+    var dstBytes = [UInt8](repeating: 0, count: dstWidth * dstHeight)
+    let result = dstBytes.withUnsafeMutableBytes { dstPtr in
+        var dst = vImage_Buffer(data: dstPtr.baseAddress!, height: vImagePixelCount(dstHeight), width: vImagePixelCount(dstWidth), rowBytes: dstWidth)
+        return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+    }
+    guard result == kvImageNoError else { return nil }
+    return (dstWidth, dstHeight, dstWidth, dstBytes)
+}
+
 // MARK: - AR 会话协调器：每帧管线 + RealityKit 实体同步
 
 private final class ARCoordinator: NSObject, ARSessionDelegate {
@@ -316,7 +373,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var edgeDetectionInFlight = false
     private var nextEdgeDetectionTime: TimeInterval = 0
     private var edgeFrameTime: TimeInterval = 0
-    private var edgePlaneID: UUID?
     private var detectedEdges: [ArSegment] = []
     /// 画面角点（构建 17）：Vision 检出的边的端点与交点，与
     /// detectedEdges 同一批次、同 0.5 秒新鲜度。
@@ -404,14 +460,15 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
 
         // Resolve the measured point and project it in the shared camera viewport.
-        // 棱角吸附（构建 17 恢复）：ARKit 特征点 + 画面角点（Vision 边的
-        // 端点与交点，0.5 秒内新鲜、且与准星当前所在平面同一平面才用）。
-        // 05d857e 把特征点接线删了，棱角吸附一直是死代码——截图里
-        // 地砖缝交叉点不吸就是这个原因。
+        // 棱角吸附（构建 25）：ARKit 特征点 + 画面角点（Hough 检出的边的
+        // 端点与交点，0.5 秒内新鲜）。构建 17 的画面角点曾要求与准星
+        // 当前平面同一平面锚点——截图那面墙可能根本没有平面锚点，
+        // 角点永远喂不进来；构建 25 起角点只认新鲜度，平面由反投影时
+        // 准星所在放置面保证。
         let plane = selectPlaceableHit(geometryHits)
         let featurePoints = frame.rawFeaturePoints?.points ?? []
         let imageCornersFresh: [ArPoint] =
-            (plane?.planeId == edgePlaneID && edgePlaneID != nil && frame.timestamp - edgeFrameTime < 0.5) ? detectedCorners : []
+            frame.timestamp - edgeFrameTime < 0.5 ? detectedCorners : []
         model.resolveReticle(
             depthPoint: depthPoint,
             depthZ: depthZ,
@@ -425,11 +482,11 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             project: { arView.project($0) }
         )
 
-        updateEdgeSelection(
+        updateLineDetection(
             frame: frame, arView: arView, target: screenPoint,
-            orientation: orientation, displayTransform: displayTransform,
-            plane: plane
+            orientation: orientation, displayTransform: displayTransform
         )
+        updateDetectedEdgeSelection(frame: frame, arView: arView, target: screenPoint)
 
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---
         // nearSegment 在下面自动识别的门控里复用：准星附近有已量线段时，
@@ -477,75 +534,130 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         model.clearMessage()
     }
 
-    private func updateEdgeSelection(
+    /// 直线检测（构建 25）：霍夫/RANSAC 检直线，替代矩形识别做吸附主力。
+    /// 每 1/15 秒扫一次画面（in-flight 标志防重叠，处理跟不上时自动降速，
+    /// 不堵主线程）。流程：亮度图下采样（vImage）→ Sobel 边缘 →
+    /// RANSAC 拟合直线 → 2D 交点；反投影到准星所在放置面（准星位置 +
+    /// 法线拼平面变换，不依赖 ARKit 平面锚点——截图那面墙可能根本没有
+    /// 平面锚点，旧版要求准星与平面锚点 id 一致才跑检测，角点永远喂不进来）。
+    /// 结果：3D 线段（砖缝中心线合并后）进 detectedEdges（“选取此线段”
+    /// 与画面角点共用）；交点/端点/线上点进视觉候选；直线与交点进调试叠加。
+    /// 检测只负责识别，不管显示——“选取此线段”药丸仍由 canDetectEdge 门控。
+    private func updateLineDetection(
         frame: ARFrame, arView: ARView, target: CGPoint,
-        orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
-        plane: HitCandidate?
+        orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform
     ) {
-        guard model.canDetectEdge, let plane, let planeID = plane.planeId,
-              let planeTransform = plane.planeTransform,
-              let center = plane.planeCenter, let extent = plane.planeExtent,
-              let reticle = model.reticle, reticle.planeId == planeID else {
-            model.updateDetectedEdge(nil)
-            return
-        }
+        guard !model.isEraseMode,
+              (model.autoSnapEndpoints || model.autoDetectSegments),
+              let reticle = model.reticle,
+              !edgeDetectionInFlight, frame.timestamp >= nextEdgeDetectionTime else { return }
+        edgeDetectionInFlight = true
+        nextEdgeDetectionTime = frame.timestamp + kSnapVisualIntervalSeconds
+        let pixels = frame.capturedImage
+        let camera = frame.camera
+        let timestamp = frame.timestamp
         let size = arView.bounds.size
-        if !edgeDetectionInFlight, frame.timestamp >= nextEdgeDetectionTime {
-            edgeDetectionInFlight = true
-            // 构建 18：目标 10Hz；in-flight 标志防重叠，处理跟不上时
-            // 自动降速（跳过当次），不堵主线程。
-            nextEdgeDetectionTime = frame.timestamp + 0.10
-            let pixels = frame.capturedImage
-            let camera = frame.camera
-            let timestamp = frame.timestamp
-            edgeDetectionQueue.async { [weak self] in
-                let request = VNDetectRectanglesRequest()
-                request.minimumConfidence = 0.65
-                request.maximumObservations = 16
-                request.minimumSize = 0.08
-                try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
-                let rectangles = (request.results ?? []).map {
-                    [$0.topLeft, $0.topRight, $0.bottomRight, $0.bottomLeft]
+        let surfacePosition = reticle.position
+        let surfaceNormal = reticle.normal
+        edgeDetectionQueue.async { [weak self] in
+            guard let gray = downscaledLuma(pixels, targetWidth: kSnapHoughDownscaleWidth) else {
+                DispatchQueue.main.async { [weak self] in self?.edgeDetectionInFlight = false }
+                return
+            }
+            let edgePoints = sobelEdgePoints(width: gray.width, height: gray.height, bytes: gray.bytes, bytesPerRow: gray.bytesPerRow)
+            let seed = UInt64(Date().timeIntervalSince1970 * 1000) &+ 0x9E3779B97F4A7C15
+            let lines = ransacLines(edgePoints: edgePoints, seed: seed)
+            // 下采样像素坐标 → 视图坐标：先归一化（左上原点），再经
+            // displayTransform（与矩形角点同一条转换链）→ 乘视图尺寸。
+            // 方向经 displayTransform 的线性部分会转——起点终点都转过去
+            // 再重建直线，方向自然就对了。
+            func toView(_ p: CGPoint) -> CGPoint {
+                let n = CGPoint(x: p.x / CGFloat(gray.width), y: p.y / CGFloat(gray.height)).applying(displayTransform)
+                return CGPoint(x: n.x * size.width, y: n.y * size.height)
+            }
+            let viewLines: [DetectedLine2D] = lines.compactMap { line in
+                let from = toView(line.start)
+                let to = toView(line.end)
+                let dx = to.x - from.x, dy = to.y - from.y
+                let len = hypot(dx, dy)
+                guard len > 1 else { return nil }
+                return DetectedLine2D(point: from, direction: CGVector(dx: dx / len, dy: dy), inliers: line.inliers, tMin: 0, tMax: len)
+            }
+            let viewIntersections = lineIntersections(lines: viewLines, center: target, radius: kSnapVisualSearchRadiusPoints)
+            let debugLines = viewLines.map { DebugLine(from: $0.start, to: $0.end) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let arView = self.arView else { return }
+                self.edgeDetectionInFlight = false
+                self.edgeFrameTime = timestamp
+                let transform = planeTransform(position: surfacePosition, normal: surfaceNormal)
+                // 交点反投影到放置面：交点是两条连续直线的交叉点，不是轮廓端点。
+                var candidates: [SnapCandidate] = []
+                for (point, confidence) in viewIntersections {
+                    guard let world = camera.unprojectPoint(
+                        point, ontoPlane: transform,
+                        orientation: orientation, viewportSize: size
+                    ),
+                    forwardDepth(world, cameraTransform: camera.transform) > 0,
+                    world.distance(to: surfacePosition) <= 0.5 else { continue }
+                    candidates.append(SnapCandidate(kind: .intersection, position: world, screenPoint: point, confidence: confidence))
                 }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.edgeDetectionInFlight = false
-                    self.edgeFrameTime = timestamp
-                    self.edgePlaneID = planeID
-                    // 砖缝中心线（构建 18）：同一条缝的两侧边合并成
-                    // 一条中心线，吸附和量长度都用中心线；单侧边保留。
-                    self.detectedEdges = mergeGroutCenterlines(rectangles.flatMap { corners -> [ArSegment] in
-                        let points = corners.map { corner -> ArPoint? in
-                            let view = CGPoint(x: corner.x, y: 1 - corner.y).applying(displayTransform)
-                            let point = CGPoint(x: view.x * size.width, y: view.y * size.height)
-                            guard CGRect(origin: .zero, size: size).insetBy(dx: 4, dy: 4).contains(point),
-                                  let world = camera.unprojectPoint(
-                                    point, ontoPlane: planeTransform,
-                                    orientation: orientation, viewportSize: size
-                                  ),
-                                  forwardDepth(world, cameraTransform: camera.transform) > 0,
-                                  isHitWithinPlaneExtent(
-                                    hit: world, planeCenter: center, planeExtent: extent,
-                                    planeTransform: planeTransform
-                                  ) else { return nil }
-                            return world
-                        }
-                        return points.indices.compactMap { index in
-                            guard let from = points[index], let to = points[(index + 1) % points.count],
-                                  from.distance(to: to) >= 0.025 else { return nil }
-                            return ArSegment(id: 0, from: from, to: to)
-                        }
-                    })
-                    // 画面角点：边的端点（矩形角点）+ 两条边的交点
-                    // （地砖缝十字交叉就是这种交点）。边已反投影到
-                    // 放置面上，角点天然在面上；吸附时仍走同一套
-                    // 贴面校验（≤2cm、投影到面上）。
-                    self.detectedCorners = imageCorners(from: self.detectedEdges)
+                // 线段反投影到放置面（≥2.5cm 才算一段）→ 砖缝中心线合并。
+                let segments3D: [ArSegment] = viewLines.compactMap { line in
+                    guard let from = camera.unprojectPoint(
+                        line.start, ontoPlane: transform,
+                        orientation: orientation, viewportSize: size
+                    ),
+                    let to = camera.unprojectPoint(
+                        line.end, ontoPlane: transform,
+                        orientation: orientation, viewportSize: size
+                    ),
+                    forwardDepth(from, cameraTransform: camera.transform) > 0,
+                    forwardDepth(to, cameraTransform: camera.transform) > 0,
+                    from.distance(to: to) >= 0.025,
+                    from.distance(to: surfacePosition) <= 0.5,
+                    to.distance(to: surfacePosition) <= 0.5 else { return nil }
+                    return ArSegment(id: 0, from: from, to: to)
                 }
+                // 砖缝中心线（构建 18 保留）：同一条缝的两侧边合并成
+                // 一条中心线，吸附和量长度都用中心线；单侧边保留。
+                self.detectedEdges = mergeGroutCenterlines(segments3D)
+                // 画面角点（P3）：边的端点 + 两条边的 3D 交点。边已反投影
+                // 到放置面上，角点天然在面上；吸附时仍走同一套贴面校验。
+                self.detectedCorners = imageCorners(from: self.detectedEdges)
+                for corner in self.detectedCorners {
+                    guard let screen = arView.project(corner) else { continue }
+                    candidates.append(SnapCandidate(kind: .lineEndpoint, position: corner, screenPoint: screen, confidence: 0.6))
+                }
+                // 线上最近点（P4）：准星 3D 位置离哪条线最近、就取线上那点。
+                if let reticle = self.model.reticle,
+                   let nearest = self.detectedEdges.min(by: {
+                       pointToSegmentDistance(reticle.position, $0) < pointToSegmentDistance(reticle.position, $1)
+                   }) {
+                    let d = pointToSegmentDistance(reticle.position, nearest)
+                    if d <= 0.05 {
+                        let from = nearest.from, to = nearest.to
+                        let dir = to - from
+                        let lenSq = simd_dot(dir, dir)
+                        let t = lenSq > 1e-12 ? max(0, min(1, simd_dot(reticle.position - from, dir) / lenSq)) : 0
+                        let nearestPoint = from + t * dir
+                        if let screen = arView.project(nearestPoint) {
+                            candidates.append(SnapCandidate(kind: .nearestOnLine, position: nearestPoint, screenPoint: screen, confidence: 0.5))
+                        }
+                    }
+                }
+                self.model.updateSnapCandidates(candidates)
+                self.model.updateDebugOverlay(lines: debugLines, intersections: viewIntersections.map { $0.point })
             }
         }
+    }
 
-        guard edgePlaneID == planeID, frame.timestamp - edgeFrameTime < 0.5 else {
+    /// “选取此线段”药丸选择（构建 25 从旧 updateEdgeSelection 拆出）：
+    /// 新鲜的检出边里，准星 3D 位置 5cm 内、屏幕上 ≥24pt 的最近一段。
+    private func updateDetectedEdgeSelection(
+        frame: ARFrame, arView: ARView, target: CGPoint
+    ) {
+        guard model.canDetectEdge, let reticle = model.reticle,
+              frame.timestamp - edgeFrameTime < 0.5 else {
             model.updateDetectedEdge(nil)
             return
         }

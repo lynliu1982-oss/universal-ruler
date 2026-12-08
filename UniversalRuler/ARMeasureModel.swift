@@ -749,6 +749,302 @@ private func centerline(of a: ArSegment, and b: ArSegment) -> ArSegment {
     return ArSegment(id: a.id, from: a.from.midpoint(bStart), to: a.to.midpoint(bEnd))
 }
 
+// MARK: - 视觉直线吸附（构建 25）
+//
+// 背景：用户截图实测——瓷砖缝十字交点非常清晰、已进白圈，圆盘还是白
+// 色，没吸附。根因定位（读码确认）：画面角点（imageCorners）完全依赖
+// VNDetectRectanglesRequest——瓷砖只进半屏就检不出完整矩形 → 没有边
+// → 没有角点 → 棱角吸附只剩平墙上本来就稀疏的 ARKit 特征点；交点上
+// 正好没特征点就不吸。激光雷达也帮不上忙：同一平面上的砖缝和砖面
+// 深度一样，分不清。
+// 新方案：局部视觉扫描 + 直线交点计算 + AR 空间定位。
+// 主力改成自己实现的概率霍夫（RANSAC）直线检测：原始画面 → Sobel
+// 边缘 → RANSAC 拟合直线 → 算交点 → 反投影到放置面。矩形识别不再
+// 是吸附主力（自动识别矩形/圆形的展示功能不动）。
+// 关键区别：瓷砖交点是两条连续直线的交叉点，不是图像轮廓的端点；
+// 只找线段端点的话，即使砖缝识别成功也找不到交点。
+
+/// 吸附搜索区 = 白色瞄准圈（屏幕点数，提案口径）：交点进白圈（60pt）
+// 就参与吸附；顶点 40pt 内吸、线上点 25pt 内吸；锁定后 55pt 才脱开；
+// 视觉 15Hz、光标 60Hz；连续 3 帧确认才锁定。
+let kSnapVisualSearchRadiusPoints: CGFloat = 60
+let kSnapVertexRadiusPoints: CGFloat = 40
+let kSnapLineRadiusPoints: CGFloat = 25
+let kSnapVertexExitRadiusPoints: CGFloat = 55
+let kSnapConfirmFrames = 3
+let kSnapVisualIntervalSeconds: TimeInterval = 1.0 / 15.0
+let kSnapCandidateFreshSeconds: TimeInterval = 0.5
+
+/// 霍夫直线检测参数：最多 6 条线、每条 120 次采样、内点容差 1.5px、
+// 最少 25 个内点、最短 40px；Sobel 幅值阈值 160；下采样宽 480px；
+// 边缘点上限 3000（多了按步长抽稀）。
+let kSnapHoughMaxLines = 6
+let kSnapHoughIterations = 120
+let kSnapHoughMinInliers = 25
+let kSnapHoughMinLengthPoints: CGFloat = 40
+let kSnapHoughInlierTolerancePoints: CGFloat = 1.5
+let kSnapHoughEdgeMagnitudeThreshold = 160
+let kSnapHoughDownscaleWidth = 480
+let kSnapHoughMaxEdgePoints = 3000
+
+extension CGPoint {
+    /// 到另一点的屏幕距离（pt）。
+    func distance(to other: CGPoint) -> CGFloat {
+        hypot(x - other.x, y - other.y)
+    }
+}
+
+/// Sobel 边缘像素：位置 + 梯度（梯度方向 ⊥ 边缘线方向）。
+struct EdgePixel {
+    let x: CGFloat
+    let y: CGFloat
+    let gx: CGFloat
+    let gy: CGFloat
+}
+
+/// 2D 直线：过 point、方向 direction（单位向量，屏幕/像素坐标）。
+/// tMin/tMax 是内点沿方向的参数范围（端点 = point + direction * t）。
+struct DetectedLine2D: Equatable {
+    let point: CGPoint
+    let direction: CGVector
+    let inliers: Int
+    let tMin: CGFloat
+    let tMax: CGFloat
+
+    var start: CGPoint { CGPoint(x: point.x + direction.dx * tMin, y: point.y + direction.dy * tMin) }
+    var end: CGPoint { CGPoint(x: point.x + direction.dx * tMax, y: point.y + direction.dy * tMax) }
+    var length: CGFloat { tMax - tMin }
+
+    /// 点是否在线段范围内（沿向在 [tMin, tMax]、横向 ≤ tolerance）。
+    func contains(_ p: CGPoint, tolerance: CGFloat = 4) -> Bool {
+        let t = (p.x - point.x) * direction.dx + (p.y - point.y) * direction.dy
+        guard t >= tMin - tolerance, t <= tMax + tolerance else { return false }
+        let dist = abs((p.x - point.x) * direction.dy - (p.y - point.y) * direction.dx)
+        return dist <= tolerance
+    }
+}
+
+/// Sobel 边缘点提取（下采样亮度图上跑）：幅值 |gx|+|gy| ≥ 阈值才算边缘点，
+// 梯度方向一并存下（RANSAC 用它滤掉纹理噪声：边缘梯度 ⊥ 边缘线）。
+// 超过上限按步长抽稀。纯函数，可测试。
+func sobelEdgePoints(width: Int, height: Int, bytes: [UInt8], bytesPerRow: Int, threshold: Int = kSnapHoughEdgeMagnitudeThreshold, maxPoints: Int = kSnapHoughMaxEdgePoints) -> [EdgePixel] {
+    guard width >= 3, height >= 3, bytes.count >= bytesPerRow * height else { return [] }
+    var points: [EdgePixel] = []
+    points.reserveCapacity(1024)
+    for y in 1..<(height - 1) {
+        for x in 1..<(width - 1) {
+            let i = y * bytesPerRow + x
+            let gx = Int(bytes[i - bytesPerRow + 1]) + 2 * Int(bytes[i + 1]) + Int(bytes[i + bytesPerRow + 1])
+                - Int(bytes[i - bytesPerRow - 1]) - 2 * Int(bytes[i - 1]) - Int(bytes[i + bytesPerRow - 1])
+            let gy = Int(bytes[i + bytesPerRow - 1]) + 2 * Int(bytes[i + bytesPerRow]) + Int(bytes[i + bytesPerRow + 1])
+                - Int(bytes[i - bytesPerRow - 1]) - 2 * Int(bytes[i - bytesPerRow]) - Int(bytes[i - bytesPerRow + 1])
+            guard abs(gx) + abs(gy) >= threshold else { continue }
+            points.append(EdgePixel(x: CGFloat(x), y: CGFloat(y), gx: CGFloat(gx), gy: CGFloat(gy)))
+        }
+    }
+    if points.count > maxPoints {
+        let stride = (points.count + maxPoints - 1) / maxPoints
+        points = points.enumerated().filter { $0.offset % stride == 0 }.map { $0.element }
+    }
+    return points
+}
+
+/// 最小二乘拟合直线（主成分方向）：质心 + 协方差最大特征向量方向。
+/// 纯函数，可测试。
+func fitLineLeastSquares(_ points: [CGPoint]) -> DetectedLine2D? {
+    guard points.count >= 2 else { return nil }
+    let n = CGFloat(points.count)
+    let cx = points.reduce(0) { $0 + $1.x } / n
+    let cy = points.reduce(0) { $0 + $1.y } / n
+    var sxx: CGFloat = 0, sxy: CGFloat = 0, syy: CGFloat = 0
+    for p in points {
+        let dx = p.x - cx, dy = p.y - cy
+        sxx += dx * dx; sxy += dx * dy; syy += dy * dy
+    }
+    let angle = 0.5 * atan2(2 * sxy, sxx - syy)
+    let dir = CGVector(dx: cos(angle), dy: sin(angle))
+    var tMin = CGFloat.greatestFiniteMagnitude, tMax = -CGFloat.greatestFiniteMagnitude
+    for p in points {
+        let t = (p.x - cx) * dir.dx + (p.y - cy) * dir.dy
+        tMin = min(tMin, t); tMax = max(tMax, t)
+    }
+    return DetectedLine2D(point: CGPoint(x: cx, y: cy), direction: dir, inliers: points.count, tMin: tMin, tMax: tMax)
+}
+
+/// 概率霍夫直线检测（RANSAC）：随机取两点定直线、数内点（横向 ≤ 容差
+/// 且梯度方向与直线近似垂直，滤掉纹理噪声），取内点最多的那条，
+/// 最小二乘重拟合、去掉内点、再找下一条。种子确定时结果可复现
+/// （测试用固定种子，真机用时间种子）。纯函数，可测试。
+func ransacLines(edgePoints: [EdgePixel], seed: UInt64, maxLines: Int = kSnapHoughMaxLines, iterations: Int = kSnapHoughIterations, inlierTolerance: CGFloat = kSnapHoughInlierTolerancePoints, minInliers: Int = kSnapHoughMinInliers, minLength: CGFloat = kSnapHoughMinLengthPoints) -> [DetectedLine2D] {
+    var remaining = edgePoints
+    var lines: [DetectedLine2D] = []
+    var state = seed
+    func nextRandom(_ n: Int) -> Int {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return Int((state >> 33) % UInt64(max(1, n)))
+    }
+    while lines.count < maxLines, remaining.count >= minInliers {
+        var bestInliers: [Int] = []
+        for _ in 0..<iterations {
+            let i = nextRandom(remaining.count)
+            var j = nextRandom(remaining.count)
+            guard j != i else { continue }
+            let a = remaining[i], b = remaining[j]
+            let dx = b.x - a.x, dy = b.y - a.y
+            let len = hypot(dx, dy)
+            guard len >= 12 else { continue }
+            let dir = CGVector(dx: dx / len, dy: dy / len)
+            var inliers: [Int] = []
+            for (idx, p) in remaining.enumerated() {
+                let rx = p.x - a.x, ry = p.y - a.y
+                let dist = abs(rx * dir.dy - ry * dir.dx)
+                guard dist <= inlierTolerance else { continue }
+                let gLen = hypot(p.gx, p.gy)
+                guard gLen > 1e-6 else { continue }
+                // 边缘梯度应 ⊥ 直线方向；纹理点的梯度方向乱，借此滤掉。
+                guard abs((p.gx * dir.dx + p.gy * dir.dy) / gLen) <= 0.6 else { continue }
+                inliers.append(idx)
+            }
+            if inliers.count > bestInliers.count {
+                bestInliers = inliers
+            }
+            if bestInliers.count >= 300 { break }
+        }
+        guard bestInliers.count >= minInliers else { break }
+        let pts = bestInliers.map { CGPoint(x: remaining[$0].x, y: remaining[$0].y) }
+        guard let fitted = fitLineLeastSquares(pts) else { break }
+        let inlierSet = Set(bestInliers)
+        remaining = remaining.enumerated().filter { !inlierSet.contains($0.offset) }.map { $0.element }
+        guard fitted.length >= minLength else { continue }
+        lines.append(fitted)
+    }
+    return lines
+}
+
+/// 两条直线的交点：夹角 <20° 视为平行不算交点；交点必须落在两条
+/// 线段范围内（不外延——外延会把没量到的缝凭空拼成角）。纯函数，可测试。
+func lineIntersection(_ a: DetectedLine2D, _ b: DetectedLine2D, minAngleDegrees: Double = 20) -> CGPoint? {
+    let cross = a.direction.dx * b.direction.dy - a.direction.dy * b.direction.dx
+    let angle = asin(min(1, abs(cross))) * 180 / .pi
+    guard angle >= minAngleDegrees else { return nil }
+    let rx = b.point.x - a.point.x, ry = b.point.y - a.point.y
+    let t = (rx * b.direction.dy - ry * b.direction.dx) / cross
+    let p = CGPoint(x: a.point.x + a.direction.dx * t, y: a.point.y + a.direction.dy * t)
+    guard a.contains(p), b.contains(p) else { return nil }
+    return p
+}
+
+/// 全部两两交点（带置信度：两条线支持度较小者 / 60）：只取搜索半径内、
+// 6pt 内去重的。纯函数，可测试。
+func lineIntersections(lines: [DetectedLine2D], center: CGPoint, radius: CGFloat) -> [(point: CGPoint, confidence: Double)] {
+    var out: [(point: CGPoint, confidence: Double)] = []
+    for i in lines.indices {
+        for j in (i + 1)..<lines.count {
+            guard let p = lineIntersection(lines[i], lines[j]),
+                  p.distance(to: center) <= radius,
+                  !out.contains(where: { $0.point.distance(to: p) <= 6 }) else { continue }
+            let confidence = min(1, Double(min(lines[i].inliers, lines[j].inliers)) / 60)
+            out.append((point: p, confidence: confidence))
+        }
+    }
+    return out
+}
+
+/// 由放置面上的点 + 法线拼一个平面变换（供 camera.unprojectPoint 用）：
+// 旋转列为 (t, b, n)，t、b 是面内一对正交切向量，平移为 position。
+// 右手系：t × b = n。纯函数，可测试。
+func planeTransform(position: ArPoint, normal: ArPoint) -> simd_float4x4 {
+    let n = normal.normalized
+    let up: ArPoint = abs(n.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+    let t = simd_cross(n, up).normalized
+    let b = simd_cross(n, t)
+    var m = simd_float4x4()
+    m.columns.0 = SIMD4<Float>(t, 0)
+    m.columns.1 = SIMD4<Float>(b, 0)
+    m.columns.2 = SIMD4<Float>(n, 0)
+    m.columns.3 = SIMD4<Float>(position, 1)
+    return m
+}
+
+/// 吸附候选：按优先级排序（提案口径）——
+// ① 两条直线的有效交点 ② 特征点/轮廓顶点 ③ 线段端点 ④ 线段上离光标
+// 最近的点；⑤ 普通平面定位、⑥ 激光雷达深度定位是落点后备，不是候选。
+enum SnapCandidateKind: Equatable {
+    case intersection
+    case featureCorner
+    case lineEndpoint
+    case nearestOnLine
+}
+
+struct SnapCandidate: Equatable {
+    let kind: SnapCandidateKind
+    let position: ArPoint
+    let screenPoint: CGPoint
+    /// 0...1：交点取两条线支持度较小者归一化，其余固定值。
+    let confidence: Double
+
+    var priority: Int {
+        switch kind {
+        case .intersection: return 1
+        case .featureCorner: return 2
+        case .lineEndpoint: return 3
+        case .nearestOnLine: return 4
+        }
+    }
+
+    static func == (lhs: SnapCandidate, rhs: SnapCandidate) -> Bool {
+        lhs.kind == rhs.kind && lhs.position == rhs.position
+    }
+}
+
+/// 吸附半径（屏幕点数）：交点/顶点/端点 40pt、线上点 25pt。
+func snapCandidateRadius(for kind: SnapCandidateKind) -> CGFloat {
+    switch kind {
+    case .intersection, .featureCorner, .lineEndpoint: return kSnapVertexRadiusPoints
+    case .nearestOnLine: return kSnapLineRadiusPoints
+    }
+}
+
+/// 吸附置信度门：交点 0.4、其余 0.3。低质量交点不许强制覆盖正常测量点。
+func snapCandidateMinConfidence(for kind: SnapCandidateKind) -> Double {
+    switch kind {
+    case .intersection: return 0.4
+    case .featureCorner: return 0.3
+    case .lineEndpoint: return 0.3
+    case .nearestOnLine: return 0.3
+    }
+}
+
+/// 从候选里选最优：锁定保持优先（同类候选仍在 1cm 内、且锁定点屏幕距
+/// ≤ 55pt 时继续锁定）；否则按优先级、再按屏幕距离取最近；半径与置信度
+// 门按种类区分。纯函数，可测试。
+func selectSnapCandidate(
+    _ candidates: [SnapCandidate],
+    locked: SnapCandidate?,
+    lockedScreenPoint: CGPoint?,
+    target: CGPoint
+) -> SnapCandidate? {
+    if let locked, let lockedScreenPoint,
+       lockedScreenPoint.distance(to: target) <= kSnapVertexExitRadiusPoints,
+       candidates.contains(where: { $0.kind == locked.kind && $0.position.distance(to: locked.position) <= 0.01 }) {
+        return locked
+    }
+    let gated = candidates.filter { candidate in
+        candidate.screenPoint.distance(to: target) <= snapCandidateRadius(for: candidate.kind)
+            && candidate.confidence >= snapCandidateMinConfidence(for: candidate.kind)
+    }
+    return gated.sorted { a, b in
+        if a.priority != b.priority { return a.priority < b.priority }
+        return a.screenPoint.distance(to: target) < b.screenPoint.distance(to: target)
+    }.first
+}
+
+/// 调试图叠加的一条直线（屏幕坐标，调试开关开时才画）。
+struct DebugLine: Equatable {
+    let from: CGPoint
+    let to: CGPoint
+}
+
 // MARK: 落点平滑与放点稳定
 
 /// 准星落点平滑：指数滑动平均系数；原始落点一次跳动超过
@@ -1526,9 +1822,25 @@ final class ARMeasureModel: ObservableObject {
             defaults.set(samePlaneCheck, forKey: Self.samePlaneCheckKey)
         }
     }
+    /// 视觉识别调试（构建 25）：默认关，存 UserDefaults，重启 App 后还在。
+    /// 开时画面上叠加显示检出的直线、候选交点、已锁定点，一眼能判断
+    /// 是没识别到砖缝、没算出交点、坐标转换错，还是吸附后没用吸附坐标。
+    @Published var visualDebugEnabled: Bool = false {
+        didSet {
+            defaults.set(visualDebugEnabled, forKey: Self.visualDebugKey)
+        }
+    }
+    /// 已锁定的吸附候选：三维坐标锁定（手机挪动时只重投影，不重新算）。
+    @Published private(set) var lockedSnap: SnapCandidate?
+    /// 锁定点的当前屏幕位置（每帧由 resolveReticle 重投影）。
+    @Published private(set) var lockedSnapScreenPoint: CGPoint?
+    /// 调试图叠加：检出的直线（屏幕坐标）、候选交点。
+    @Published private(set) var debugLines: [DebugLine] = []
+    @Published private(set) var debugIntersections: [CGPoint] = []
     private static let autoSnapEndpointsKey = "ar.autoSnapEndpoints"
     private static let autoDetectSegmentsKey = "ar.autoDetectSegments"
     private static let samePlaneCheckKey = "ar.samePlaneCheck"
+    private static let visualDebugKey = "ar.visualDebug"
     private let defaults: UserDefaults
     @Published var dragOffset: CGSize = .zero
     @Published var viewSize: CGSize = .zero
@@ -1563,18 +1875,56 @@ final class ARMeasureModel: ObservableObject {
     /// 自动识别的停留计时（矩形 / 圆形各一个）。
     private var rectangleDwell = AutoDetectDwell()
     private var circleDwell = AutoDetectDwell()
+    /// 直线检测最新一批视觉候选（P1 交点 / P3 端点 / P4 线上点）+ 到达时间。
+    private var visualCandidates: [SnapCandidate] = []
+    private var visualCandidatesAt: TimeInterval = 0
+    /// 3 帧确认：同一候选（同类、3D 位置 1cm 内）连续最优的帧数。
+    private var snapConfirmKey: String?
+    private var snapConfirmCount = 0
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         autoSnapEndpoints = defaults.object(forKey: Self.autoSnapEndpointsKey) as? Bool ?? true
         autoDetectSegments = defaults.object(forKey: Self.autoDetectSegmentsKey) as? Bool ?? true
         samePlaneCheck = defaults.object(forKey: Self.samePlaneCheckKey) as? Bool ?? false
+        visualDebugEnabled = defaults.object(forKey: Self.visualDebugKey) as? Bool ?? false
     }
 
     // MARK: 会话配置
 
     func setDepthSupported(_ supported: Bool) {
         depthSupported = supported
+    }
+
+    /// 直线检测完成时由 coordinator 调：存下最新一批视觉候选；
+    /// resolveReticle 每帧取 0.5 秒内的新鲜候选参与吸附。
+    func updateSnapCandidates(_ candidates: [SnapCandidate]) {
+        visualCandidates = candidates
+        visualCandidatesAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// 调试图叠加数据：检出的直线 + 候选交点（均为屏幕坐标）。
+    func updateDebugOverlay(lines: [DebugLine], intersections: [CGPoint]) {
+        debugLines = Array(lines.prefix(12))
+        debugIntersections = intersections
+    }
+
+    /// 清掉视觉锁定（放点完成 / 撤销 / 全清 / 准星丢失 / 关吸附时调）。
+    private func clearSnapLock() {
+        lockedSnap = nil
+        lockedSnapScreenPoint = nil
+        snapConfirmKey = nil
+        snapConfirmCount = 0
+    }
+
+    /// 新鲜视觉候选（0.5 秒内）：每帧把三维坐标重投影成当前屏幕位置，
+    /// 投不出去的丢掉。resolveReticle 内调。
+    private func freshVisualCandidates(project: (ArPoint) -> CGPoint?) -> [SnapCandidate] {
+        guard ProcessInfo.processInfo.systemUptime - visualCandidatesAt < kSnapCandidateFreshSeconds else { return [] }
+        return visualCandidates.compactMap { candidate in
+            guard let screen = project(candidate.position) else { return nil }
+            return SnapCandidate(kind: candidate.kind, position: candidate.position, screenPoint: screen, confidence: candidate.confidence)
+        }
     }
 
     // MARK: 准星解析（每帧由 coordinator 调用）
@@ -1643,34 +1993,87 @@ final class ARMeasureModel: ObservableObject {
                   let projected = project(endpoint) else { return false }
             return screenDistance(projected, target) <= 8 && endpoint.distance(to: position) <= 0.02
         }
-        // 吸附（构建 17 恢复，构建 11 顺序）：先棱角（ARKit 特征点 +
-        // 画面角点，8/10cm 迟滞），再端点（5/7cm 迟滞，优先覆盖）。
-        // 05d857e 删掉特征点接线后棱角吸附彻底死了，截图里地砖缝
-        // 交叉点不吸就是这个原因——不是特征点少，是根本没去查。
+        // 锁定点屏幕位置：每帧重投影（锁定的是三维坐标，屏幕位置跟着相机走）。
+        if let locked = lockedSnap {
+            lockedSnapScreenPoint = project(locked.position)
+            if lockedSnapScreenPoint == nil {
+                // 锁定点已出屏：脱开。
+                clearSnapLock()
+            }
+        }
+        // 吸附（构建 25 统一选）：视觉候选按优先级——P1 直线交点 >
+        // P2 特征点角 > P3 线段端点 > P4 线上最近点；3 帧确认后锁定，
+        // 锁定后落点就是锁定坐标。端点靠拢（已有端点）优先覆盖一切
+        // 视觉吸附（现有行为），靠上时视觉锁定作废。
         // 设置开关（构建 19）：关掉自动吸附端点后，落点就是准星当前
-        // 位置，不吸棱角也不吸端点；迟滞状态清掉，重开不带旧状态。
+        // 位置，不吸棱角也不吸端点；迟滞状态与视觉锁定清掉，重开不带旧状态。
         var point = position
         var snapKind: SnapKind = .none
         var endpoint: ArPoint?
         if autoSnapEndpoints {
+            // 视觉候选：新鲜的直线检测结果（P1/P3/P4）+ 特征点角（P2）。
+            var candidates = freshVisualCandidates(project: project)
             let cornerSnap = snapToFeaturePoint(
                 base: position, normal: normal, planeId: planeID,
-                featurePoints: featurePoints, imageCorners: imageCorners,
+                featurePoints: featurePoints, imageCorners: [],
                 wasCornerSnapped: wasCornerSnapped
             )
-            point = cornerSnap.position
-            snapKind = cornerSnap.snapped ? .corner : .none
+            if cornerSnap.snapped, let screen = project(cornerSnap.position) {
+                candidates.append(SnapCandidate(kind: .featureCorner, position: cornerSnap.position, screenPoint: screen, confidence: 0.7))
+            }
             wasCornerSnapped = cornerSnap.snapped
+            // 画面角点（P3）：矩形/Hough 边的端点与 3D 交点；仍走同一套
+            // 贴面校验（≤2cm、投影到面上）。
+            let n = normal.normalized
+            for corner in imageCorners {
+                let offset = corner - position
+                let perpendicular = simd_dot(offset, n)
+                guard abs(perpendicular) <= kSnapPerpendicularToleranceMeters else { continue }
+                let projectedCorner = corner - perpendicular * n
+                guard let screen = project(projectedCorner) else { continue }
+                candidates.append(SnapCandidate(kind: .lineEndpoint, position: projectedCorner, screenPoint: screen, confidence: 0.6))
+            }
+            let best = selectSnapCandidate(candidates, locked: lockedSnap, lockedScreenPoint: lockedSnapScreenPoint, target: target)
+            if let best {
+                if let locked = lockedSnap,
+                   best.kind == locked.kind,
+                   best.position.distance(to: locked.position) <= 0.01 {
+                    // 已锁定，保持。
+                } else {
+                    // 新候选：连续 3 帧最优才锁定。
+                    let key = "\(best.kind)-\(Int((best.position.x * 100).rounded()))-\(Int((best.position.y * 100).rounded()))-\(Int((best.position.z * 100).rounded()))"
+                    if key == snapConfirmKey { snapConfirmCount += 1 } else { snapConfirmKey = key; snapConfirmCount = 1 }
+                    if snapConfirmCount >= kSnapConfirmFrames {
+                        lockedSnap = best
+                        lockedSnapScreenPoint = best.screenPoint
+                        snapConfirmKey = nil
+                        snapConfirmCount = 0
+                    }
+                }
+            } else {
+                snapConfirmKey = nil
+                snapConfirmCount = 0
+                lockedSnap = nil
+            }
+            if let locked = lockedSnap {
+                point = locked.position
+                snapKind = .corner
+            } else if let best {
+                point = best.position
+                snapKind = .corner
+            }
             endpoint = findEndpointSnapTarget(
                 point: point, existing: eligibleEndpoints, wasEndpointSnapped: wasEndpointSnapped
             )
             if let endpoint {
                 point = endpoint
                 snapKind = .endpoint
+                clearSnapLock()
             }
         } else {
             wasCornerSnapped = false
             wasEndpointSnapped = false
+            clearSnapLock()
         }
         if let previous = reticle, let lastTarget,
            previous.source != source || previous.planeId != planeID ||
@@ -1679,7 +2082,8 @@ final class ARMeasureModel: ObservableObject {
             smoother.reset()
         }
         stability.add(point)
-        let displayed = endpoint ?? smoother.smooth(point)
+        // 锁定后落点就是锁定坐标，不再经过平滑（锁定点在世界坐标里不动）。
+        let displayed = endpoint ?? (lockedSnap != nil ? point : smoother.smooth(point))
         let projected = project(displayed) ?? target
         lastTarget = target
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
@@ -1717,6 +2121,7 @@ final class ARMeasureModel: ObservableObject {
         smoother.reset()
         stability.reset()
         updateDetectedEdge(nil)
+        clearSnapLock()
         lastTarget = nil
         wasCornerSnapped = false
         wasEndpointSnapped = false
@@ -1795,6 +2200,7 @@ final class ARMeasureModel: ObservableObject {
     private func didComplete(_ segment: ArSegment) {
         pendingPoint = nil
         pendingPlaced = nil
+        clearSnapLock()
         updateDetectedEdge(nil, force: true)
         segments = measurement.completed
         segmentsVersion += 1
@@ -1812,7 +2218,11 @@ final class ARMeasureModel: ObservableObject {
             setMessage("落点还在漂移，稍等一下")
             return
         }
-        let position = current.position
+        // 加号取点（构建 25）：测量点 = 已锁定的吸附世界坐标 ?? 手动世界坐标。
+        // 吸附成功后，实际测量坐标、绿色光标位置和最终添加的测量点完全一致；
+        // 锁定时 reticle.position 本来就是锁定坐标，这里再显式取一次，
+        // 防止以后改动 resolveReticle 时悄悄用回屏幕中心坐标。
+        let position = lockedSnap?.position ?? current.position
         if measurement.hasPendingPoint {
             // 同平面门（构建 12 恢复，构建 21 加开关：默认关）：
             // 开时第二点必须和待定点在同一平面上，否则不成段。
@@ -1875,6 +2285,7 @@ final class ARMeasureModel: ObservableObject {
             measurement.addPoint(position)
             pendingPoint = position
             pendingPlaced = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal, normalReliable: current.normalReliable)
+            clearSnapLock()
             updateDetectedEdge(nil, force: true)
             sceneVersion += 1
         }
@@ -1886,6 +2297,7 @@ final class ARMeasureModel: ObservableObject {
         measurement.undo()
         pendingPoint = nil
         pendingPlaced = nil
+        clearSnapLock()
         sceneVersion += 1
     }
 
@@ -1912,6 +2324,7 @@ final class ARMeasureModel: ObservableObject {
         measurement.clear()
         automaticSegmentIDs.removeAll()
         updateDetectedEdge(nil, force: true)
+        clearSnapLock()
         pendingPoint = nil
         pendingPlaced = nil
         segments = []
