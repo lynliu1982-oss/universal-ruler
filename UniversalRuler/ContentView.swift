@@ -5,7 +5,7 @@ struct ContentView: View {
         NavigationStack {
             VStack(spacing: 16) {
                 NavigationLink {
-                    ARMeasureView()
+                    ARMeasureView(mode: .length)
                 } label: {
                     EntryCard(
                         systemImage: "view.in.ar",
@@ -16,7 +16,7 @@ struct ContentView: View {
                 .buttonStyle(.plain)
 
                 NavigationLink {
-                    ARMeasureView()
+                    ARMeasureView(mode: .angle)
                 } label: {
                     EntryCard(
                         systemImage: "angle",

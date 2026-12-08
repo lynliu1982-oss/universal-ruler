@@ -24,6 +24,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>AR 尺和激光测距需要使用后置摄像头来定位测量目标。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>保存测量照片到相册需要访问照片图库。</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

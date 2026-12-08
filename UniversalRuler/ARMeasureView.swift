@@ -1,6 +1,7 @@
-import Accelerate
 import ARKit
+import CoreMotion
 import CoreVideo
+import Photos
 import RealityKit
 import SwiftUI
 import UIKit
@@ -18,280 +19,296 @@ import simd
 // 绝不用手机陀螺仪：圆盘只反映被测表面的状态，不是手机水平仪。
 
 struct ARMeasureView: View {
-    @StateObject private var model = ARMeasureModel()
-    @State private var showSettings = false
+    @StateObject private var model: ARMeasureModel
+    @State private var showMenu = false
+    /// 底部药丸切换：false = 测量（测距仪 / 量角器），true = 水平仪。
+    @State private var showLevel = false
+
+    init(mode: ARMeasureMode = .length) {
+        _model = StateObject(wrappedValue: ARMeasureModel(mode: mode))
+    }
 
     var body: some View {
         ZStack {
-            ZStack {
-                ARViewContainer(model: model)
+            ARViewContainer(model: model)
 
-                // 圆盘准星（2D 椭圆覆盖层）：白色圈始终画在瞄准目标
-                // （屏幕中心 + 拖动偏移）上，不动；吸附点另画绿点。
-                // 构建 25：以前圆盘会跟着吸附点跑、还变黄，用户分不清
-                // 瞄的是哪、吸的是哪；现在白圈是瞄准位置，绿点是吸附位置。
-                if let reticle = model.reticle {
-                    Ellipse()
-                        .stroke(.white, lineWidth: 3)
-                        .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
-                        .position(model.currentReticleScreenPoint())
-                    if reticle.snapKind != .none {
-                        Circle()
-                            .fill(.green)
-                            .frame(width: 10, height: 10)
-                            .position(reticle.screenPoint)
-                    } else {
-                        Circle()
-                            .fill(.white)
-                            .frame(width: 6, height: 6)
-                            .position(reticle.screenPoint)
+            // 水平仪：黑底盖住相机画面，底部药丸仍可切回测量。
+            if showLevel {
+                Color.black.ignoresSafeArea()
+                LevelView()
+            }
+
+            // 测量覆盖层（水平仪时隐藏）：圆盘准星、黄色细虚线、药丸标签、量角器圆盘。
+            if !showLevel {
+                ZStack {
+                    if let reticle = model.reticle {
+                        Ellipse()
+                            .stroke(.white, lineWidth: 3)
+                            .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
+                            .position(model.currentReticleScreenPoint())
+                        if reticle.snapKind != .none {
+                            Circle()
+                                .fill(.green)
+                                .frame(width: 10, height: 10)
+                                .position(reticle.screenPoint)
+                        } else {
+                            Circle()
+                                .fill(.white)
+                                .frame(width: 6, height: 6)
+                                .position(reticle.screenPoint)
+                        }
                     }
-                }
 
-                // 视觉识别调试（设置里开）：检出的直线青色、候选交点黄色、
-                // 已锁定点绿色圈。哪一环出问题一眼能看出来。
-                if model.visualDebugEnabled {
-                    ForEach(model.debugLines.indices, id: \.self) { index in
-                        let line = model.debugLines[index]
+                    // 测量线：黄色细虚线（构建 31，苹果测距仪样式）。
+                    ForEach(model.segmentLines) { line in
                         Path { path in
                             path.move(to: line.from)
                             path.addLine(to: line.to)
                         }
-                        .stroke(.cyan, lineWidth: 2)
-                        // 端点小点（构建 26）：短线段也看得见，不会只剩一条线。
-                        Circle()
-                            .fill(.cyan)
-                            .frame(width: 5, height: 5)
-                            .position(line.from)
-                        Circle()
-                            .fill(.cyan)
-                            .frame(width: 5, height: 5)
-                            .position(line.to)
+                        .stroke(.yellow, style: StrokeStyle(lineWidth: 2, dash: [7, 5], lineCap: .round))
                     }
-                    ForEach(model.debugIntersections.indices, id: \.self) { index in
-                        Circle()
-                            .fill(.yellow)
-                            .frame(width: 8, height: 8)
-                            .position(model.debugIntersections[index])
-                    }
-                    if let locked = model.lockedSnapScreenPoint {
-                        Circle()
-                            .stroke(.green, lineWidth: 2)
-                            .frame(width: 18, height: 18)
-                            .position(locked)
-                    }
-                }
 
-                if let edge = model.detectedEdge {
-                    Path { path in
-                        path.move(to: edge.screenStart)
-                        path.addLine(to: edge.screenEnd)
+                    // 距离 / 面积标签：用户线段用白底黑字药丸贴在线上，
+                    // 补边 / 自动识别的图形仍用深底彩字。
+                    ForEach(model.labelOverlays) { overlay in
+                        let light = overlay.tint == .white
+                        Text(overlay.text)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(light ? .black : labelColor(for: overlay.tint))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(light ? Color.white.opacity(0.92) : .black.opacity(0.55), in: Capsule())
+                            .position(overlay.point)
                     }
-                    .stroke(.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                }
 
-                // 距离 / 面积标签（3D 点投影到屏幕的 SwiftUI 覆盖层）。
-                ForEach(model.labelOverlays) { overlay in
-                    Text(overlay.text)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(labelColor(for: overlay.tint))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.black.opacity(0.55), in: Capsule())
-                        .position(overlay.point)
-                }
-
-                // 量角器圆盘（构建 28）：半圆盘 + 刻度 + 两边之间的弧 + 度数。
-                // 盘贴在两条边张成的平面上，零刻度沿第一条边。
-                ForEach(model.protractorDiscs) { disc in
-                    if disc.rim.count >= 2 {
-                        Path { path in
-                            path.move(to: disc.rim[0])
-                            for point in disc.rim.dropFirst() { path.addLine(to: point) }
-                        }
-                        .stroke(.white.opacity(0.85), lineWidth: 2)
-                        if let start = disc.diameterStart, let end = disc.diameterEnd {
+                    // 量角器圆盘（构建 28）：半圆盘 + 刻度 + 两边之间的弧 + 度数。
+                    // 盘贴在两条边张成的平面上，零刻度沿第一条边。
+                    // 长度模式不出圆盘（model 侧已拦住，discs 为空）。
+                    ForEach(model.protractorDiscs) { disc in
+                        if disc.rim.count >= 2 {
                             Path { path in
-                                path.move(to: start)
-                                path.addLine(to: end)
+                                path.move(to: disc.rim[0])
+                                for point in disc.rim.dropFirst() { path.addLine(to: point) }
                             }
-                            .stroke(.white.opacity(0.6), lineWidth: 1.5)
+                            .stroke(.white.opacity(0.85), lineWidth: 2)
+                            if let start = disc.diameterStart, let end = disc.diameterEnd {
+                                Path { path in
+                                    path.move(to: start)
+                                    path.addLine(to: end)
+                                }
+                                .stroke(.white.opacity(0.6), lineWidth: 1.5)
+                            }
+                            ForEach(disc.ticks.indices, id: \.self) { index in
+                                let tick = disc.ticks[index]
+                                Path { path in
+                                    path.move(to: tick.outer)
+                                    path.addLine(to: tick.inner)
+                                }
+                                .stroke(.white, lineWidth: 1.5)
+                                if let label = tick.label {
+                                    Text(label)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .position(tick.labelPoint)
+                                }
+                            }
+                            if disc.arc.count >= 2 {
+                                Path { path in
+                                    path.move(to: disc.arc[0])
+                                    for point in disc.arc.dropFirst() { path.addLine(to: point) }
+                                }
+                                .stroke(.yellow, lineWidth: 3)
+                            }
                         }
-                        ForEach(disc.ticks.indices, id: \.self) { index in
-                            let tick = disc.ticks[index]
-                            Path { path in
-                                path.move(to: tick.outer)
-                                path.addLine(to: tick.inner)
-                            }
-                            .stroke(.white, lineWidth: 1.5)
-                            if let label = tick.label {
-                                Text(label)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .position(tick.labelPoint)
-                            }
-                        }
-                        if disc.arc.count >= 2 {
-                            Path { path in
-                                path.move(to: disc.arc[0])
-                                for point in disc.arc.dropFirst() { path.addLine(to: point) }
-                            }
-                            .stroke(.yellow, lineWidth: 3)
-                        }
+                        Text(disc.degreesText)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .position(disc.degreesPoint)
                     }
-                    Text(disc.degreesText)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.yellow)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.black.opacity(0.55), in: Capsule())
-                        .position(disc.degreesPoint)
                 }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
             }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
 
             VStack {
-                // 顶部：提示 / 落点来源。
-                VStack(spacing: 4) {
-                    if let message = model.message {
-                        Text(message)
-                            .font(.system(size: 14, weight: .medium))
+                // 顶部：左上菜单、右上清空（圆形半透明钮，苹果测距仪样式）。
+                HStack {
+                    Button {
+                        showMenu = true
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color(red: 0.95, green: 0.65, blue: 0.1).opacity(0.9), in: Capsule())
-                    } else if model.reticle == nil {
-                        Text("移动手机，对准平面或物体表面")
-                            .font(.system(size: 14))
+                            .frame(width: 44, height: 44)
+                            .background(.black.opacity(0.4), in: Circle())
+                    }
+                    Spacer()
+                    Button {
+                        model.clearAll()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.55), in: Capsule())
-                    }
-                    if let reticle = model.reticle {
-                        Text(reticle.source.label)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.7))
-                    }
-                    if model.visualDebugEnabled {
-                        Text("圈内直线 \(model.debugLinesInCircle) · 交点 \(model.debugIntersections.count) · 锁定 \(model.lockedSnap == nil ? "否" : "是")（检出 \(model.debugLines.count) 条）")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.cyan)
+                            .frame(width: 44, height: 44)
+                            .background(.black.opacity(0.4), in: Circle())
                     }
                 }
+                .padding(.horizontal, 16)
                 .padding(.top, 8)
+
+                // 提示 / 落点来源（测量时才显示）。
+                if !showLevel {
+                    VStack(spacing: 4) {
+                        if let message = model.message {
+                            Text(message)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color(red: 0.95, green: 0.65, blue: 0.1).opacity(0.9), in: Capsule())
+                        } else if model.reticle == nil {
+                            Text("移动手机，对准平面或物体表面")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.55), in: Capsule())
+                        }
+                        if let reticle = model.reticle {
+                            Text(reticle.source.label)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
+                    }
+                }
 
                 Spacer()
 
                 // 底部控制。
                 VStack(spacing: 12) {
-                    if let shape = model.activeShapes.first {
-                        Text("\(shape.kind.label) · 面积 \(formatArArea(shape.areaSquareMeters, unit: model.unit))")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.1))
-                    }
-                    if let rect = model.detectedRectangle {
-                        Text("矩形 \(formatArDistance(Double(rect.longSideMeters), unit: model.unit)) × \(formatArDistance(Double(rect.shortSideMeters), unit: model.unit)) · 面积 \(formatArArea(rect.areaSquareMeters, unit: model.unit))")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.35, green: 0.85, blue: 1.0))
-                    }
-                    if let circle = model.detectedCircle {
-                        Text("圆形 直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit)) · 面积 \(formatArArea(circle.areaSquareMeters, unit: model.unit))")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.8, green: 0.6, blue: 1.0))
-                    }
-                    Text("本段 \(currentSegmentText) · 共 \(formatArDistance(model.totalMeters, unit: model.unit))")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.black.opacity(0.55), in: Capsule())
+                    if !showLevel {
+                        if let shape = model.activeShapes.first {
+                            Text("\(shape.kind.label) · 面积 \(formatArArea(shape.areaSquareMeters, unit: model.unit))")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.1))
+                        }
+                        if let rect = model.detectedRectangle {
+                            Text("矩形 \(formatArDistance(Double(rect.longSideMeters), unit: model.unit)) × \(formatArDistance(Double(rect.shortSideMeters), unit: model.unit)) · 面积 \(formatArArea(rect.areaSquareMeters, unit: model.unit))")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.35, green: 0.85, blue: 1.0))
+                        }
+                        if let circle = model.detectedCircle {
+                            Text("圆形 直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit)) · 面积 \(formatArArea(circle.areaSquareMeters, unit: model.unit))")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.8, green: 0.6, blue: 1.0))
+                        }
+                        Text("本段 \(currentSegmentText) · 共 \(formatArDistance(model.totalMeters, unit: model.unit))")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.55), in: Capsule())
 
-                    if let edge = model.detectedEdge {
-                        Button {
-                            model.selectDetectedEdge()
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text("选取此线段")
-                                Text(formatArDistance(edge.meters, unit: model.unit))
-                                    .font(.caption.monospacedDigit())
+                        // 量角模式链条激活时：断开按钮，下一段另起。
+                        if model.isChainActive {
+                            Button("断开") {
+                                model.breakChain()
+                            }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(.black.opacity(0.55), in: Capsule())
+                        }
+
+                        // 撤销 / 放点 / 拍照（苹果测距仪样式）。
+                        HStack {
+                            Button {
+                                model.undo()
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 56, height: 56)
+                                    .background(.black.opacity(0.4), in: Circle())
+                            }
+                            .disabled(!model.canUndo)
+
+                            Spacer()
+
+                            // 底部圆钮：点按放点（橡皮擦模式下删线）；按住拖动可平移准星，稳住后松手放点。
+                            Circle()
+                                .stroke(.white, lineWidth: 3)
+                                .background(
+                                    Circle().fill(model.isEraseMode ? Color.red.opacity(0.25) : Color.white.opacity(0.15))
+                                )
+                                .frame(width: 76, height: 76)
+                                .overlay(
+                                    Image(systemName: model.isEraseMode ? "eraser" : "plus")
+                                        .font(.system(size: 26, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                )
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { value in
+                                            model.dragOffset = clampedDrag(value.translation)
+                                        }
+                                        .onEnded { value in
+                                            model.handleReticleDragEnded(at: clampedDrag(value.translation))
+                                        }
+                                )
+
+                            Spacer()
+
+                            Button {
+                                model.capturePhotoHandler?()
+                            } label: {
+                                Circle()
+                                    .fill(.white)
+                                    .frame(width: 56, height: 56)
+                                    .overlay(Circle().stroke(Color(.systemGray3), lineWidth: 3))
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .padding(.horizontal, 24)
                     }
 
-                    HStack(spacing: 20) {
-                        Picker("单位", selection: $model.unit) {
-                            Text("厘米").tag(RulerUnit.cm)
-                            Text("英寸").tag(RulerUnit.inch)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 130)
-
+                    // 底部药丸切换：测量 / 水平仪。
+                    HStack(spacing: 0) {
                         Button {
-                            model.undo()
+                            showLevel = false
                         } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 18))
-                        }
-                        .disabled(!hasPendingPoint)
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            model.toggleEraseMode()
-                        } label: {
-                            Image(systemName: "eraser")
-                                .font(.system(size: 18))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(model.isEraseMode ? Color(red: 0.95, green: 0.65, blue: 0.1) : nil)
-
-                        Button {
-                            model.clearAll()
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 18))
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    // 底部圆钮：点按放点（橡皮擦模式下删线）；按住拖动可平移准星，稳住后松手放点。
-                    Circle()
-                        .stroke(.white, lineWidth: 3)
-                        .background(
-                            Circle().fill(model.isEraseMode ? Color.red.opacity(0.25) : Color.white.opacity(0.15))
-                        )
-                        .frame(width: 76, height: 76)
-                        .overlay(
-                            Image(systemName: model.isEraseMode ? "eraser" : "plus")
-                                .font(.system(size: 26, weight: .semibold))
+                            Label(model.mode == .angle ? "量角器" : "测距仪", systemImage: model.mode == .angle ? "angle" : "ruler")
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
-                        )
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    model.dragOffset = clampedDrag(value.translation)
-                                }
-                                .onEnded { value in
-                                    model.handleReticleDragEnded(at: clampedDrag(value.translation))
-                                }
-                        )
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(!showLevel ? Color.white.opacity(0.25) : Color.clear, in: Capsule())
+                        }
+                        Button {
+                            showLevel = true
+                        } label: {
+                            Label("水平仪", systemImage: "circle.dotted")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(showLevel ? Color.white.opacity(0.25) : Color.clear, in: Capsule())
+                        }
+                    }
+                    .padding(4)
+                    .frame(width: 280)
+                    .background(.black.opacity(0.55), in: Capsule())
                 }
                 .padding(.bottom, 16)
             }
         }
-        .navigationTitle("AR 尺")
+        .navigationTitle(model.mode == .angle ? "量角器" : "AR 尺")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button { showSettings = true } label: {
-                    Image(systemName: "gearshape")
-                }
-            }
-        }
-        .sheet(isPresented: $showSettings) {
-            ARMeasureSettingsView(model: model)
+        .sheet(isPresented: $showMenu) {
+            ARMeasureMenuView(model: model)
         }
         .onChange(of: model.reticle?.snapKind) { old, new in
             // 吸附震动：只在“没吸住变吸住”的瞬间轻震一次。
@@ -299,10 +316,6 @@ struct ARMeasureView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         }
-    }
-
-    private var hasPendingPoint: Bool {
-        model.pendingPoint != nil
     }
 
     private var currentSegmentText: String {
@@ -331,27 +344,110 @@ struct ARMeasureView: View {
     }
 }
 
-// MARK: - AR 尺设置（构建 19）
+// MARK: - AR 尺菜单（构建 31，苹果测距仪左上菜单钮进来）
 
-/// 右上角齿轮进来的设置页：两个开关，立即生效，存 UserDefaults。
-private struct ARMeasureSettingsView: View {
+/// 左上菜单钮进来的菜单页：单位切换、橡皮擦、设置开关，立即生效，存 UserDefaults。
+private struct ARMeasureMenuView: View {
     @ObservedObject var model: ARMeasureModel
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
+                Section("单位") {
+                    Picker("单位", selection: $model.unit) {
+                        Text("厘米").tag(RulerUnit.cm)
+                        Text("英寸").tag(RulerUnit.inch)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("工具") {
+                    Toggle("橡皮擦", isOn: Binding(
+                        get: { model.isEraseMode },
+                        set: { newValue in if newValue != model.isEraseMode { model.toggleEraseMode() } }
+                    ))
+                }
+                Section("设置") {
                     Toggle("自动吸附端点", isOn: $model.autoSnapEndpoints)
                     Toggle("自动识别线段", isOn: $model.autoDetectSegments)
                     Toggle("同一平面检查", isOn: $model.samePlaneCheck)
-                    Toggle("视觉识别调试", isOn: $model.visualDebugEnabled)
                 } footer: {
                     Text("开关立即生效，重启 App 后设置还在。")
                 }
             }
-            .navigationTitle("设置")
+            .navigationTitle("菜单")
             .navigationBarTitleDisplayMode(.inline)
         }
+    }
+}
+
+// MARK: - 水平仪（构建 31）
+
+/// 水平仪：陀螺仪读重力方向，显示手机横滚角；|角度| < 1° 时变绿。
+/// 只量横滚（顶边相对水平面的倾斜），保持简单。
+private final class LevelModel: ObservableObject {
+    @Published private(set) var tiltDegrees: Double = 0
+    @Published private(set) var isLevel: Bool = false
+    private let motion = CMMotionManager()
+
+    /// 气泡横向偏移（pt）：顶边往右斜，气泡往左跑。
+    var bubbleOffset: CGFloat {
+        min(85, max(-85, CGFloat(tiltDegrees) * 3))
+    }
+
+    var degreesText: String {
+        String(format: "%.1f°", abs(tiltDegrees))
+    }
+
+    func start() {
+        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
+        motion.deviceMotionUpdateInterval = 1.0 / 20.0
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let gravity = data?.gravity else { return }
+            let tilt = atan2(gravity.x, -gravity.y) * 180 / .pi
+            self?.tiltDegrees = tilt
+            self?.isLevel = abs(tilt) < 1.0
+        }
+    }
+
+    func stop() {
+        motion.stopDeviceMotionUpdates()
+    }
+}
+
+private struct LevelView: View {
+    @StateObject private var level = LevelModel()
+
+    var body: some View {
+        VStack(spacing: 32) {
+            Spacer()
+            ZStack {
+                Circle()
+                    .stroke(.white.opacity(0.7), lineWidth: 2)
+                    .frame(width: 200, height: 200)
+                Rectangle()
+                    .fill(.white.opacity(0.3))
+                    .frame(width: 200, height: 1)
+                Rectangle()
+                    .fill(.white.opacity(0.3))
+                    .frame(width: 1, height: 200)
+                Circle()
+                    .fill(level.isLevel ? .green : .white)
+                    .frame(width: 28, height: 28)
+                    .offset(x: level.bubbleOffset, y: 0)
+            }
+            VStack(spacing: 8) {
+                Text(level.degreesText)
+                    .font(.system(size: 48, weight: .bold))
+                    .foregroundStyle(level.isLevel ? .green : .white)
+                Text(level.isLevel ? "水平" : "把手机顶边放平")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { level.start() }
+        .onDisappear { level.stop() }
     }
 }
 
@@ -361,7 +457,9 @@ private struct ARViewContainer: UIViewRepresentable {
     let model: ARMeasureModel
 
     func makeCoordinator() -> ARCoordinator {
-        ARCoordinator(model: model)
+        let coordinator = ARCoordinator(model: model)
+        model.capturePhotoHandler = { [weak coordinator] in coordinator?.capturePhoto() }
+        return coordinator
     }
 
     func makeUIView(context: Context) -> ARView {
@@ -389,32 +487,10 @@ private struct ARViewContainer: UIViewRepresentable {
     func updateUIView(_ uiView: ARView, context: Context) {}
 
     static func dismantleUIView(_ uiView: ARView, coordinator: ARCoordinator) {
+        coordinator.model.capturePhotoHandler = nil
         uiView.session.delegate = nil
         uiView.session.pause()
     }
-}
-
-/// 亮度图下采样（Accelerate vImage）：取 capturedImage 的亮度面，缩到
-/// 目标宽（保长宽比），返回像素数组。失败返回 nil。
-/// 注意：调用方须在后台队列跑；像素缓冲只在函数内加锁，用完即解锁。
-private func downscaledLuma(_ pixelBuffer: CVPixelBuffer, targetWidth: Int) -> (width: Int, height: Int, bytesPerRow: Int, bytes: [UInt8])? {
-    guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
-    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-    guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
-    let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-    let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-    let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-    guard width > 0, height > 0 else { return nil }
-    let dstWidth = targetWidth
-    let dstHeight = max(1, Int((CGFloat(height) * CGFloat(targetWidth) / CGFloat(width)).rounded()))
-    var src = vImage_Buffer(data: base, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: bytesPerRow)
-    var dstBytes = [UInt8](repeating: 0, count: dstWidth * dstHeight)
-    let result = dstBytes.withUnsafeMutableBytes { dstPtr in
-        var dst = vImage_Buffer(data: dstPtr.baseAddress!, height: vImagePixelCount(dstHeight), width: vImagePixelCount(dstWidth), rowBytes: dstWidth)
-        return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
-    }
-    guard result == kvImageNoError else { return nil }
-    return (dstWidth, dstHeight, dstWidth, dstBytes)
 }
 
 // MARK: - AR 会话协调器：每帧管线 + RealityKit 实体同步
@@ -425,14 +501,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     private var rootAnchor: AnchorEntity?
     private var lastBuiltSceneVersion = -1
-    private let edgeDetectionQueue = DispatchQueue(label: "UniversalRuler.edgeDetection", qos: .userInitiated)
-    private var edgeDetectionInFlight = false
-    private var nextEdgeDetectionTime: TimeInterval = 0
-    private var edgeFrameTime: TimeInterval = 0
-    private var detectedEdges: [ArSegment] = []
-    /// 画面角点（构建 17）：Vision 检出的边的端点与交点，与
-    /// detectedEdges 同一批次、同 0.5 秒新鲜度。
-    private var detectedCorners: [ArPoint] = []
 
     // 自动识别（矩形 / 圆形）：Vision 在后台队列跑，结果带时间戳存下来，
     // 每帧只取新鲜的（0.5 秒内）做准星包含判定 + 停留计时。
@@ -517,15 +585,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
 
         // Resolve the measured point and project it in the shared camera viewport.
-        // 棱角吸附（构建 25）：ARKit 特征点 + 画面角点（Hough 检出的边的
-        // 端点与交点，0.5 秒内新鲜）。构建 17 的画面角点曾要求与准星
-        // 当前平面同一平面锚点——截图那面墙可能根本没有平面锚点，
-        // 角点永远喂不进来；构建 25 起角点只认新鲜度，平面由反投影时
-        // 准星所在放置面保证。
+        // 端点吸附（构建 31）：吸附目标只剩用户自己标过的点，系统不再
+        // 自动找点；特征点 / 画面角点不再喂进来。
         let plane = selectPlaceableHit(geometryHits)
-        let featurePoints = frame.rawFeaturePoints?.points ?? []
-        let imageCornersFresh: [ArPoint] =
-            frame.timestamp - edgeFrameTime < 0.5 ? detectedCorners : []
         model.resolveReticle(
             depthPoint: depthPoint,
             depthZ: depthZ,
@@ -534,16 +596,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             estimatedHits: estimatedHits,
             cameraPosition: cameraPosition,
             cameraTransform: cameraTransform,
-            featurePoints: featurePoints,
-            imageCorners: imageCornersFresh,
             project: { arView.project($0) }
         )
-
-        updateLineDetection(
-            frame: frame, arView: arView, target: screenPoint,
-            orientation: orientation, displayTransform: displayTransform
-        )
-        updateDetectedEdgeSelection(frame: frame, arView: arView, target: screenPoint)
 
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---
         // nearSegment 在下面自动识别的门控里复用：准星附近有已量线段时，
@@ -594,172 +648,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         model.clearMessage()
     }
 
-    /// 直线检测（构建 25）：霍夫/RANSAC 检直线，替代矩形识别做吸附主力。
-    /// 每 1/15 秒扫一次画面（in-flight 标志防重叠，处理跟不上时自动降速，
-    /// 不堵主线程）。流程：亮度图下采样（vImage）→ 以准星为中心裁一块区域
-    /// （构建 26，只检白圈附近，区域外的线根本不检）→ Sobel 边缘 →
-    /// RANSAC 拟合直线 → 2D 交点；反投影到准星所在放置面（准星位置 +
-    /// 法线拼平面变换，不依赖 ARKit 平面锚点——截图那面墙可能根本没有
-    /// 平面锚点，旧版要求准星与平面锚点 id 一致才跑检测，角点永远喂不进来）。
-    /// 结果：3D 线段（砖缝中心线合并后）进 detectedEdges（“选取此线段”
-    /// 与画面角点共用）；交点/端点/线上点进视觉候选；直线与交点进调试叠加。
-    /// 检测只负责识别，不管显示——“选取此线段”药丸仍由 canDetectEdge 门控。
-    private func updateLineDetection(
-        frame: ARFrame, arView: ARView, target: CGPoint,
-        orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform
-    ) {
-        guard !model.isEraseMode,
-              (model.autoSnapEndpoints || model.autoDetectSegments),
-              let reticle = model.reticle,
-              !edgeDetectionInFlight, frame.timestamp >= nextEdgeDetectionTime else { return }
-        edgeDetectionInFlight = true
-        nextEdgeDetectionTime = frame.timestamp + kSnapVisualIntervalSeconds
-        let pixels = frame.capturedImage
-        let camera = frame.camera
-        let timestamp = frame.timestamp
-        let size = arView.bounds.size
-        let surfacePosition = reticle.position
-        let surfaceNormal = reticle.normal
-        edgeDetectionQueue.async { [weak self] in
-            guard let gray = downscaledLuma(pixels, targetWidth: kSnapHoughDownscaleWidth) else {
-                DispatchQueue.main.async { [weak self] in self?.edgeDetectionInFlight = false }
-                return
-            }
-            // 构建 26：只检白圈附近——以准星为中心裁一块区域做检测，区域外
-            // 的线根本不检（远处的门框、踢脚线不再占名额）。准星视图坐标 →
-            // 图像归一化坐标（displayTransform 的逆）→ 下采样像素坐标。
-            let normalizedTarget = CGPoint(x: target.x / size.width, y: target.y / size.height)
-                .applying(displayTransform.inverted())
-            let reticleImagePoint = CGPoint(
-                x: normalizedTarget.x * CGFloat(gray.width),
-                y: normalizedTarget.y * CGFloat(gray.height)
-            )
-            let cropRect = snapDetectionCropRect(imageWidth: gray.width, imageHeight: gray.height, reticleImagePoint: reticleImagePoint)
-            let crop = cropLuma(bytes: gray.bytes, bytesPerRow: gray.bytesPerRow, rect: cropRect)
-            let edgePoints = sobelEdgePoints(width: crop.width, height: crop.height, bytes: crop.bytes, bytesPerRow: crop.width)
-            let seed = UInt64(Date().timeIntervalSince1970 * 1000) &+ 0x9E3779B97F4A7C15
-            let cropLines = ransacLines(edgePoints: edgePoints, seed: seed)
-            // 裁剪坐标 → 全图坐标：直线基准点平移裁剪原点，方向与 t 范围不变。
-            let lines = cropLines.map { line in
-                DetectedLine2D(
-                    point: CGPoint(x: line.point.x + cropRect.minX, y: line.point.y + cropRect.minY),
-                    direction: line.direction, inliers: line.inliers, tMin: line.tMin, tMax: line.tMax
-                )
-            }
-            // 下采样像素坐标 → 视图坐标：先归一化（左上原点），再经
-            // displayTransform（与矩形角点同一条转换链）→ 乘视图尺寸。
-            // 方向经 displayTransform 的线性部分会转——起点终点都转过去
-            // 再重建直线，方向自然就对了。
-            func toView(_ p: CGPoint) -> CGPoint {
-                let n = CGPoint(x: p.x / CGFloat(gray.width), y: p.y / CGFloat(gray.height)).applying(displayTransform)
-                return CGPoint(x: n.x * size.width, y: n.y * size.height)
-            }
-            let viewLines: [DetectedLine2D] = lines.compactMap { line in
-                let from = toView(line.start)
-                let to = toView(line.end)
-                let dx = to.x - from.x, dy = to.y - from.y
-                let len = hypot(dx, dy)
-                guard len > 1 else { return nil }
-                return DetectedLine2D(point: from, direction: CGVector(dx: dx / len, dy: dy), inliers: line.inliers, tMin: 0, tMax: len)
-            }
-            let viewIntersections = lineIntersections(lines: viewLines, center: target, radius: kSnapVisualSearchRadiusPoints)
-            let debugLines = viewLines.map { DebugLine(from: $0.start, to: $0.end) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let arView = self.arView else { return }
-                self.edgeDetectionInFlight = false
-                self.edgeFrameTime = timestamp
-                let transform = planeTransform(position: surfacePosition, normal: surfaceNormal)
-                // 交点反投影到放置面：交点是两条连续直线的交叉点，不是轮廓端点。
-                var candidates: [SnapCandidate] = []
-                for (point, confidence) in viewIntersections {
-                    guard let world = camera.unprojectPoint(
-                        point, ontoPlane: transform,
-                        orientation: orientation, viewportSize: size
-                    ),
-                    forwardDepth(world, cameraTransform: camera.transform) > 0,
-                    world.distance(to: surfacePosition) <= 0.5 else { continue }
-                    candidates.append(SnapCandidate(kind: .intersection, position: world, screenPoint: point, confidence: confidence))
-                }
-                // 线段反投影到放置面（≥2.5cm 才算一段）→ 砖缝中心线合并。
-                let segments3D: [ArSegment] = viewLines.compactMap { line in
-                    guard let from = camera.unprojectPoint(
-                        line.start, ontoPlane: transform,
-                        orientation: orientation, viewportSize: size
-                    ),
-                    let to = camera.unprojectPoint(
-                        line.end, ontoPlane: transform,
-                        orientation: orientation, viewportSize: size
-                    ),
-                    forwardDepth(from, cameraTransform: camera.transform) > 0,
-                    forwardDepth(to, cameraTransform: camera.transform) > 0,
-                    from.distance(to: to) >= 0.025,
-                    from.distance(to: surfacePosition) <= 0.5,
-                    to.distance(to: surfacePosition) <= 0.5 else { return nil }
-                    return ArSegment(id: 0, from: from, to: to)
-                }
-                // 砖缝中心线（构建 18 保留）：同一条缝的两侧边合并成
-                // 一条中心线，吸附和量长度都用中心线；单侧边保留。
-                self.detectedEdges = mergeGroutCenterlines(segments3D)
-                // 画面角点（P3）：边的端点 + 两条边的 3D 交点。边已反投影
-                // 到放置面上，角点天然在面上；吸附时仍走同一套贴面校验。
-                self.detectedCorners = imageCorners(from: self.detectedEdges)
-                for corner in self.detectedCorners {
-                    guard let screen = arView.project(corner) else { continue }
-                    candidates.append(SnapCandidate(kind: .lineEndpoint, position: corner, screenPoint: screen, confidence: 0.6))
-                }
-                // 线上最近点（P4）：准星 3D 位置离哪条线最近、就取线上那点。
-                if let reticle = self.model.reticle,
-                   let nearest = self.detectedEdges.min(by: {
-                       pointToSegmentDistance(reticle.position, $0) < pointToSegmentDistance(reticle.position, $1)
-                   }) {
-                    let d = pointToSegmentDistance(reticle.position, nearest)
-                    if d <= 0.05 {
-                        let from = nearest.from, to = nearest.to
-                        let dir = to - from
-                        let lenSq = simd_dot(dir, dir)
-                        let t = lenSq > 1e-12 ? max(0, min(1, simd_dot(reticle.position - from, dir) / lenSq)) : 0
-                        let nearestPoint = from + t * dir
-                        if let screen = arView.project(nearestPoint) {
-                            candidates.append(SnapCandidate(kind: .nearestOnLine, position: nearestPoint, screenPoint: screen, confidence: 0.5))
-                        }
-                    }
-                }
-                self.model.updateSnapCandidates(candidates)
-                self.model.updateDebugOverlay(lines: debugLines, intersections: viewIntersections.map { $0.point })
-            }
-        }
-    }
-
-    /// “选取此线段”药丸选择（构建 25 从旧 updateEdgeSelection 拆出）：
-    /// 新鲜的检出边里，准星 3D 位置 5cm 内、屏幕上 ≥24pt 的最近一段。
-    private func updateDetectedEdgeSelection(
-        frame: ARFrame, arView: ARView, target: CGPoint
-    ) {
-        guard model.canDetectEdge, let reticle = model.reticle,
-              frame.timestamp - edgeFrameTime < 0.5 else {
-            model.updateDetectedEdge(nil)
-            return
-        }
-        var best: DetectedEdge?
-        var bestDistance: CGFloat = 22
-        for segment in detectedEdges {
-            guard pointToSegmentDistance(reticle.position, segment) <= 0.05,
-                  let from = projectIfVisible(arView: arView, world: segment.from),
-                  let to = projectIfVisible(arView: arView, world: segment.to) else { continue }
-            let dx = to.x - from.x
-            let dy = to.y - from.y
-            let squaredLength = dx * dx + dy * dy
-            guard squaredLength >= 24 * 24 else { continue }
-            let fraction = max(0, min(1, ((target.x - from.x) * dx + (target.y - from.y) * dy) / squaredLength))
-            let distance = hypot(target.x - from.x - dx * fraction, target.y - from.y - dy * fraction)
-            if distance < bestDistance {
-                bestDistance = distance
-                best = DetectedEdge(from: segment.from, to: segment.to, screenStart: from, screenEnd: to)
-            }
-        }
-        model.updateDetectedEdge(best)
-    }
-
     // MARK: 自动识别：矩形（Vision）+ 圆形（轮廓拟合）
 
     /// 矩形检测：每 0.10 秒扫一次画面（构建 18，目标 10Hz；in-flight
@@ -772,7 +660,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
         plane: HitCandidate?
     ) {
-        guard !model.isEraseMode,
+        guard model.autoDetectSegments, !model.isEraseMode,
               !rectangleDetectionInFlight,
               frame.timestamp >= nextRectangleDetectionTime else { return }
         rectangleDetectionInFlight = true
@@ -828,7 +716,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
         plane: HitCandidate?
     ) {
-        guard !model.isEraseMode,
+        guard model.autoDetectSegments, !model.isEraseMode,
               !circleDetectionInFlight,
               frame.timestamp >= nextCircleDetectionTime else { return }
         circleDetectionInFlight = true
@@ -939,7 +827,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// （多个时取屏幕上最小的，即最里面的）；橡皮擦模式、准星附近
     /// 有已量线段（补边门控开着）、或准星没了时，全部隐藏。
     private func evaluateAutoDetection(arView: ARView, now: TimeInterval, shapesActive: Bool) {
-        guard !model.isEraseMode, !shapesActive, let reticle = model.reticle else {
+        guard model.autoDetectSegments, !model.isEraseMode, !shapesActive, let reticle = model.reticle else {
             model.updateAutoRectangle(nil, now: now)
             model.updateAutoCircle(nil, now: now)
             return
@@ -1016,6 +904,20 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     // MARK: 标签投影
 
     private func updateLabelOverlays(arView: ARView) {
+        // 屏幕上线段的虚线（黄色细虚线，View 按它画）：每段两个投影端点 + 待定段。
+        var lines: [SegmentLineOverlay] = []
+        for segment in model.segments {
+            if let from = projectIfVisible(arView: arView, world: segment.from),
+               let to = projectIfVisible(arView: arView, world: segment.to) {
+                lines.append(SegmentLineOverlay(id: "seg-\(segment.id)", from: from, to: to))
+            }
+        }
+        if let pending = model.pendingPoint, let reticle = model.reticle,
+           let from = projectIfVisible(arView: arView, world: pending) {
+            lines.append(SegmentLineOverlay(id: "pending", from: from, to: reticle.screenPoint))
+        }
+        model.setSegmentLines(lines)
+
         var overlays: [LabelOverlay] = []
         for segment in model.segments {
             if let point = projectIfVisible(arView: arView, world: segment.midpoint) {
@@ -1096,6 +998,11 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// 半圆弧 0~180°、刻度每 10°、每 30° 标数字；盘半径按投影缩放到
     /// 屏幕约 110pt（直径 220pt）。两边近乎平行时只显示度数，不画盘。
     private func updateProtractorDiscs(arView: ARView) {
+        // 长度模式不出圆盘：尺里只量长度。
+        guard model.mode == .angle else {
+            model.setProtractorDiscs([])
+            return
+        }
         var discs: [ProtractorDiscOverlay] = []
         var angles = model.angles
         if let live = model.liveAngle { angles.append(live) }
@@ -1202,8 +1109,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let cyan = UnlitMaterial(color: UIColor(red: 0.2, green: 0.75, blue: 1.0, alpha: 1))
         let purple = UnlitMaterial(color: UIColor(red: 0.65, green: 0.45, blue: 1.0, alpha: 1))
 
+        // 用户线段改画屏幕虚线（SwiftUI 覆盖层，黄色细虚线），
+        // 3D 里只留端点小球。
         for segment in model.segments {
-            rootAnchor.addChild(lineEntity(from: segment.from, to: segment.to, material: white))
             rootAnchor.addChild(sphereEntity(at: segment.from, radius: 0.006, material: white))
             rootAnchor.addChild(sphereEntity(at: segment.to, radius: 0.006, material: white))
         }
@@ -1266,5 +1174,94 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let entity = ModelEntity(mesh: .generateSphere(radius: radius), materials: [material])
         entity.position = position
         return entity
+    }
+
+    // MARK: 快门拍照（构建 31）
+
+    /// 快门：把当前带测量的 AR 画面存到相册。ARView 快照只含相机画面
+    /// 与 3D 实体（端点小球），屏幕上的黄色虚线与药丸标签是 SwiftUI
+    /// 覆盖层，不在快照里——按同一份屏幕坐标用 CoreGraphics 补画上去。
+    private func capturePhoto() {
+        guard let arView, let image = arView.snapshot() else {
+            model.setMessage("拍照失败，再试一次")
+            return
+        }
+        let finalImage = drawMeasurementOverlay(on: image)
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
+        }) { [weak self] success, _ in
+            DispatchQueue.main.async {
+                self?.model.setMessage(success ? "已保存到相册" : "保存失败")
+            }
+        }
+    }
+
+    private func drawMeasurementOverlay(on image: UIImage) -> UIImage {
+        let size = image.size
+        let scale = model.viewSize.width > 0 ? size.width / model.viewSize.width : 1
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+            let cg = UIGraphicsGetCurrentContext()
+            guard let cg else { return }
+            // 黄色细虚线：与屏幕覆盖层同一份端点坐标。
+            cg.setStrokeColor(UIColor.yellow.cgColor)
+            cg.setLineWidth(2 * scale)
+            cg.setLineDash(phase: 0, lengths: [7 * scale, 5 * scale])
+            cg.setLineCap(.round)
+            for line in model.segmentLines {
+                cg.move(to: CGPoint(x: line.from.x * scale, y: line.from.y * scale))
+                cg.addLine(to: CGPoint(x: line.to.x * scale, y: line.to.y * scale))
+                cg.strokePath()
+            }
+            cg.setLineDash(phase: 0, lengths: [])
+            // 药丸标签：白底黑字（用户线段）/ 深底彩字（补边与自动识别）。
+            for overlay in model.labelOverlays {
+                drawPillLabel(
+                    context: cg, text: overlay.text, at: overlay.point, scale: scale,
+                    light: overlay.tint == .white, textColor: labelUIColor(for: overlay.tint)
+                )
+            }
+            // 量角器度数：黄字深底药丸。
+            for disc in model.protractorDiscs {
+                drawPillLabel(
+                    context: cg, text: disc.degreesText, at: disc.degreesPoint, scale: scale,
+                    light: false, textColor: .yellow
+                )
+            }
+        }
+    }
+
+    /// 标签颜色（拍照补画用，与 View 的 labelColor 同口径）。
+    private func labelUIColor(for tint: LabelTint) -> UIColor {
+        switch tint {
+        case .white: return .white
+        case .amber: return UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1)
+        case .cyan: return UIColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 1)
+        case .purple: return UIColor(red: 0.8, green: 0.6, blue: 1.0, alpha: 1)
+        }
+    }
+
+    /// 在照片上画一个药丸标签（圆角矩形底 + 文字），中心在 at（视图点数）。
+    private func drawPillLabel(context: CGContext, text: String, at point: CGPoint, scale: CGFloat, light: Bool, textColor: UIColor) {
+        let font = UIFont.systemFont(ofSize: 13 * scale, weight: .semibold)
+        let textSize = (text as NSString).size(withAttributes: [.font: font])
+        let padX: CGFloat = 8 * scale
+        let padY: CGFloat = 4 * scale
+        let center = CGPoint(x: point.x * scale, y: point.y * scale)
+        let rect = CGRect(
+            x: center.x - (textSize.width / 2 + padX),
+            y: center.y - (textSize.height / 2 + padY),
+            width: textSize.width + padX * 2,
+            height: textSize.height + padY * 2
+        )
+        let path = UIBezierPath(roundedRect: rect, cornerRadius: rect.height / 2)
+        (light ? UIColor.white.withAlphaComponent(0.92) : UIColor.black.withAlphaComponent(0.55)).setFill()
+        path.fill()
+        let color = light ? UIColor.black : textColor
+        (text as NSString).draw(
+            in: CGRect(x: rect.minX + padX, y: rect.minY + padY, width: textSize.width, height: textSize.height),
+            withAttributes: [.font: font, .foregroundColor: color]
+        )
     }
 }
