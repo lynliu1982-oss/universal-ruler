@@ -89,7 +89,11 @@ struct RulerView: View {
                     .padding(.vertical, 12)
                 }
 
-                RulerCanvas(pxPerMm: pxPerMm, unit: unit, height: geometry.size.height)
+                // 零刻度顶边距（构建 30）：用顶部安全区高度 + 8pt 余量，
+                // 零刻度落在圆角/刘海/灵动岛下面，各机型自适应；
+                // 底部同样留出安全区高度 + 8pt，免得末尾刻度被底部
+                // 圆角和 Home 指示条挡住。
+                RulerCanvas(pxPerMm: pxPerMm, unit: unit, height: geometry.size.height, topInset: geometry.safeAreaInsets.top + 8, bottomInset: geometry.safeAreaInsets.bottom + 8)
                     .frame(width: 110)
                     .background(Color.white)
                     .border(Color.black, width: 1)
@@ -109,17 +113,22 @@ private struct RulerCanvas: View {
     let pxPerMm: Double
     let unit: RulerUnit
     let height: CGFloat
+    /// 零刻度顶边距（顶部安全区 + 8pt 余量，构建 30）。
+    let topInset: CGFloat
+    /// 底边距（底部安全区 + 8pt 余量，构建 30）。
+    let bottomInset: CGFloat
 
     var body: some View {
         Canvas { context, size in
             let baselineX = size.width - 34
+            // 尺身中线也只画在安全区内，顶底不伸进圆角里。
+            let zeroY = topInset
+            let span = max(0, size.height - topInset - bottomInset)
             var basePath = Path()
-            basePath.move(to: CGPoint(x: baselineX, y: 0))
-            basePath.addLine(to: CGPoint(x: baselineX, y: size.height))
+            basePath.move(to: CGPoint(x: baselineX, y: zeroY))
+            basePath.addLine(to: CGPoint(x: baselineX, y: zeroY + span))
             context.stroke(basePath, with: .color(.black), lineWidth: 2)
 
-            let zeroY: CGFloat = 10
-            let span = max(0, size.height - 2 * zeroY)
             let calibrationLineX: CGFloat = 16
             let calibrationLength = CGFloat(pxPerMm * kBankCardMm)
             var calibrationLine = Path()
