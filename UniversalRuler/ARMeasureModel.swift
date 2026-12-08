@@ -91,6 +91,72 @@ func pointToSegmentDistance(_ p: ArPoint, _ s: ArSegment) -> Float {
     return p.distance(to: s.from + t * v)
 }
 
+// MARK: 夹角（构建 28）
+
+/// 两段共用一个端点时自动出的夹角：顶点是共用端点，两条边
+/// 分别指向两段的另一端；角度 0~180°。
+struct ArAngle: Identifiable, Equatable {
+    /// "angle-<小段号>-<大段号>"；实时预览固定为 "live"。
+    let id: String
+    let vertex: ArPoint
+    let firstEnd: ArPoint
+    let secondEnd: ArPoint
+    let degrees: Double
+    let firstSegmentId: Int
+    let secondSegmentId: Int
+
+    /// 第一条边的方向（顶点 → 另一端），单位向量。
+    var firstDirection: ArPoint { (firstEnd - vertex).normalized }
+    /// 第二条边的方向，单位向量。
+    var secondDirection: ArPoint { (secondEnd - vertex).normalized }
+}
+
+/// 共用端点的判定距离（米）：端点吸附把新点精确放到已有端点上，
+/// 共用端点本来就是同一个坐标；1cm 容差只防浮点/投影抖动。
+let kSharedEndpointToleranceMeters: Float = 0.01
+/// 构成角度的边最短长度（米）：短于它不算角，放点抖动会造出假角。
+let kMinAngleRayMeters: Float = 0.01
+
+/// 从已完成线段里算出全部共用端点夹角（0~180°）。
+/// 每对共用端点的线段出一个角；连着量一圈，每个拐点都出角。
+func anglesFromSegments(_ segments: [ArSegment]) -> [ArAngle] {
+    var out: [ArAngle] = []
+    for i in segments.indices {
+        for j in (i + 1)..<segments.count {
+            let a = segments[i], b = segments[j]
+            // 四种端点组合里找共用端点（一段抵两段的重复边只算一次）。
+            let combos: [(ArPoint, ArPoint, ArPoint, ArPoint)] = [
+                (a.from, a.to, b.from, b.to),
+                (a.from, a.to, b.to, b.from),
+                (a.to, a.from, b.from, b.to),
+                (a.to, a.from, b.to, b.from),
+            ]
+            for (sharedA, otherA, sharedB, otherB) in combos {
+                guard sharedA.distance(to: sharedB) <= kSharedEndpointToleranceMeters else { continue }
+                let vertex = sharedA.midpoint(sharedB)
+                let rayA = otherA - vertex, rayB = otherB - vertex
+                guard simd_length(rayA) >= kMinAngleRayMeters,
+                      simd_length(rayB) >= kMinAngleRayMeters else { break }
+                let degrees = angleBetween(rayA, rayB)
+                let first = a.id < b.id ? (end: otherA, id: a.id) : (end: otherB, id: b.id)
+                let second = a.id < b.id ? (end: otherB, id: b.id) : (end: otherA, id: a.id)
+                out.append(ArAngle(
+                    id: "angle-\(min(a.id, b.id))-\(max(a.id, b.id))",
+                    vertex: vertex, firstEnd: first.end, secondEnd: second.end,
+                    degrees: degrees, firstSegmentId: first.id, secondSegmentId: second.id
+                ))
+                break
+            }
+        }
+    }
+    return out
+}
+
+/// 角度格式化：一位小数 + 度（和长度一位小数同一口径）。
+func formatArAngle(_ degrees: Double) -> String {
+    String(format: "%.1f°", degrees)
+}
+
 /// 两点成一段；旧线段全保留；撤销只撤未成段的待定点。
 final class ArMeasurement {
     private(set) var completed: [ArSegment] = []
@@ -1860,6 +1926,63 @@ struct LabelOverlay: Identifiable, Equatable {
     let tint: LabelTint
 }
 
+// MARK: 量角器圆盘（构建 28）
+
+/// 量角器圆盘的平面基：两条边张成的平面法线 = 两边叉乘；
+/// u 沿第一条边（零刻度方向），v = n × u，第二条边落在 +v 一侧
+/// （θ2 ∈ [0, 180]）。两边近乎平行（夹角 < 1° 或 > 179°）时法线
+/// 不可靠，返回 nil——只显示度数，不画盘。
+func protractorBasis(vertex: ArPoint, firstEnd: ArPoint, secondEnd: ArPoint)
+-> (normal: ArPoint, u: ArPoint, v: ArPoint, degrees: Double)? {
+    let d1 = firstEnd - vertex, d2 = secondEnd - vertex
+    let len1 = simd_length(d1), len2 = simd_length(d2)
+    guard len1 >= kMinAngleRayMeters, len2 >= kMinAngleRayMeters else { return nil }
+    let u = d1 / len1
+    let d2n = d2 / len2
+    let degrees = angleBetween(d1, d2)
+    guard degrees >= 1, degrees <= 179 else { return nil }
+    var n = simd_cross(u, d2n)
+    let nLen = simd_length(n)
+    guard nLen > 1e-6 else { return nil }
+    n /= nLen
+    // v = n × u：与 d2 同侧，保证第二条边落在 +v 方向。
+    var v = simd_cross(n, u)
+    if simd_dot(v, d2n) < 0 { v = -v; n = -n }
+    return (normal: n, u: u, v: v.normalized, degrees: degrees)
+}
+
+/// 圆盘上角度 θ（度，0 = 第一条边方向）处的三维点：
+/// vertex + r·(cosθ·u + sinθ·v)。
+func protractorCirclePoint(vertex: ArPoint, radius: Float, angleDegrees: Double, u: ArPoint, v: ArPoint) -> ArPoint {
+    let t = Float(angleDegrees) * Float.pi / 180
+    return vertex + radius * (cos(t) * u + sin(t) * v)
+}
+
+/// 量角器圆盘上的一根刻度：外端在盘缘，内端向盘心缩进；
+/// 每 30° 的刻度带数字，数字画在 labelPoint 处。
+struct ProtractorTick: Equatable {
+    let outer: CGPoint
+    let inner: CGPoint
+    let label: String?
+    let labelPoint: CGPoint
+}
+
+/// 每帧由 coordinator 投影后填入的量角器圆盘（SwiftUI 叠加层画）。
+/// 盘是半圆（0~180°，和实体量角器一样）：rim 是半圆弧点列，
+/// diameter 是 0°/180° 两端的盘缘点；basis 为 nil（两边近乎平行）
+/// 时 rim/ticks/arc 为空，只显示度数。
+struct ProtractorDiscOverlay: Identifiable, Equatable {
+    let id: String
+    let center: CGPoint
+    let rim: [CGPoint]
+    let diameterStart: CGPoint?
+    let diameterEnd: CGPoint?
+    let ticks: [ProtractorTick]
+    let arc: [CGPoint]
+    let degreesText: String
+    let degreesPoint: CGPoint
+}
+
 final class ARMeasureModel: ObservableObject {
     // MARK: 发布给 View 的状态
 
@@ -1872,6 +1995,14 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var liveCurrentMeters: Double?
     @Published private(set) var activeShapes: [ArShape] = []
     @Published private(set) var labelOverlays: [LabelOverlay] = []
+    /// 共用端点夹角（构建 28）：两段共用一个端点时自动出现，
+    /// 撤销 / 擦除 / 清空时相关的角一起消失。
+    @Published private(set) var angles: [ArAngle] = []
+    /// 实时预览角（构建 28）：放第二段时准星移动，角度实时变；
+    /// 放下第二点就锁定、变成正式角，预览清掉。
+    @Published private(set) var liveAngle: ArAngle?
+    /// 量角器圆盘（构建 28）：coordinator 每帧投影后填入。
+    @Published private(set) var protractorDiscs: [ProtractorDiscOverlay] = []
     /// 自动识别出的矩形 / 圆形（准星停留 0.5 秒后才出现；准星挪开即消失）。
     @Published private(set) var detectedRectangle: DetectedRectangle?
     @Published private(set) var detectedCircle: DetectedCircle?
@@ -2228,6 +2359,8 @@ final class ARMeasureModel: ObservableObject {
         }
         liveCurrentMeters = pendingPoint.map { Double($0.distance(to: liveTarget)) }
             ?? measurement.lastSegmentMeters
+        // 实时预览角（构建 28）：放第二段时准星移动，角度实时变。
+        updateLiveAngle(liveTarget: liveTarget, snapKind: snapKind)
     }
 
     func clearReticle() {
@@ -2238,6 +2371,7 @@ final class ARMeasureModel: ObservableObject {
         lastTarget = nil
         wasCornerSnapped = false
         wasEndpointSnapped = false
+        liveAngle = nil
         if reticle != nil {
             reticle = nil
             liveCurrentMeters = pendingPoint == nil ? measurement.lastSegmentMeters : nil
@@ -2319,6 +2453,8 @@ final class ARMeasureModel: ObservableObject {
         segmentsVersion += 1
         sceneVersion += 1
         liveCurrentMeters = segment.meters
+        liveAngle = nil
+        recomputeAngles()
         recomputeActiveShapes(force: true)
     }
 
@@ -2429,6 +2565,7 @@ final class ARMeasureModel: ObservableObject {
         segments = measurement.completed
         segmentsVersion += 1
         sceneVersion += 1
+        recomputeAngles()
         recomputeActiveShapes(force: true)
     }
 
@@ -2442,6 +2579,9 @@ final class ARMeasureModel: ObservableObject {
         pendingPlaced = nil
         segments = []
         activeShapes = []
+        angles = []
+        liveAngle = nil
+        protractorDiscs = []
         segmentsVersion += 1
         sceneVersion += 1
         isEraseMode = false
@@ -2569,6 +2709,76 @@ final class ARMeasureModel: ObservableObject {
     func setLabelOverlays(_ overlays: [LabelOverlay]) {
         if overlays != labelOverlays {
             labelOverlays = overlays
+        }
+    }
+
+    /// 量角器圆盘（coordinator 每帧投影后填入）。
+    func setProtractorDiscs(_ discs: [ProtractorDiscOverlay]) {
+        if discs != protractorDiscs {
+            protractorDiscs = discs
+        }
+    }
+
+    // MARK: 夹角（构建 28）
+
+    /// 从已完成线段重算全部共用端点夹角；线段变化时调。
+    private func recomputeAngles() {
+        let next = anglesFromSegments(measurement.completed)
+        if next != angles {
+            angles = next
+        }
+    }
+
+    /// 放第二段时的实时预览角：待定点是共用端点（情形一），或准星
+    /// 正吸在已有端点上（情形二）时才有；否则为 nil。
+    /// 只在角度变化超过 0.05° 时才发布，避免每帧抖动重画。
+    private func updateLiveAngle(liveTarget: ArPoint, snapKind: SnapKind) {
+        var preview: ArAngle?
+        if let pending = pendingPoint {
+            // 情形一：待定点本身就是已有端点——第二段从它出发，
+            // 另一条边是待定点所在已完成线段的另一端。
+            if let host = measurement.completed.last(where: { segment in
+                segment.from.distance(to: pending) <= kSharedEndpointToleranceMeters
+                    || segment.to.distance(to: pending) <= kSharedEndpointToleranceMeters
+            }) {
+                let otherEnd = host.from.distance(to: pending) <= kSharedEndpointToleranceMeters ? host.to : host.from
+                let rayLive = liveTarget - pending
+                if simd_length(rayLive) >= kMinAngleRayMeters,
+                   otherEnd.distance(to: pending) >= kMinAngleRayMeters {
+                    let degrees = angleBetween(otherEnd - pending, rayLive)
+                    preview = ArAngle(
+                        id: "live", vertex: pending, firstEnd: otherEnd, secondEnd: liveTarget,
+                        degrees: degrees, firstSegmentId: host.id, secondSegmentId: -1
+                    )
+                }
+            }
+            // 情形二：待定点是新点，准星正吸在已有端点上——
+            // 第二点落上去就成段、共用那个端点。
+            if preview == nil, snapKind == .endpoint,
+               let vertex = reticle?.position,
+               let host = measurement.completed.last(where: { segment in
+                   segment.from.distance(to: vertex) <= kSharedEndpointToleranceMeters
+                       || segment.to.distance(to: vertex) <= kSharedEndpointToleranceMeters
+               }) {
+                let otherEnd = host.from.distance(to: vertex) <= kSharedEndpointToleranceMeters ? host.to : host.from
+                if otherEnd.distance(to: vertex) >= kMinAngleRayMeters,
+                   pending.distance(to: vertex) >= kMinAngleRayMeters {
+                    let degrees = angleBetween(otherEnd - vertex, pending - vertex)
+                    preview = ArAngle(
+                        id: "live", vertex: vertex, firstEnd: otherEnd, secondEnd: pending,
+                        degrees: degrees, firstSegmentId: host.id, secondSegmentId: -1
+                    )
+                }
+            }
+        }
+        if let preview {
+            if let current = liveAngle, abs(current.degrees - preview.degrees) <= 0.05,
+               current.vertex.distance(to: preview.vertex) <= 0.001 {
+                return
+            }
+            liveAngle = preview
+        } else if liveAngle != nil {
+            liveAngle = nil
         }
     }
 

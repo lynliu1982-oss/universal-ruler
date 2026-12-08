@@ -100,6 +100,53 @@ struct ARMeasureView: View {
                         .background(.black.opacity(0.55), in: Capsule())
                         .position(overlay.point)
                 }
+
+                // 量角器圆盘（构建 28）：半圆盘 + 刻度 + 两边之间的弧 + 度数。
+                // 盘贴在两条边张成的平面上，零刻度沿第一条边。
+                ForEach(model.protractorDiscs) { disc in
+                    if disc.rim.count >= 2 {
+                        Path { path in
+                            path.move(to: disc.rim[0])
+                            for point in disc.rim.dropFirst() { path.addLine(to: point) }
+                        }
+                        .stroke(.white.opacity(0.85), lineWidth: 2)
+                        if let start = disc.diameterStart, let end = disc.diameterEnd {
+                            Path { path in
+                                path.move(to: start)
+                                path.addLine(to: end)
+                            }
+                            .stroke(.white.opacity(0.6), lineWidth: 1.5)
+                        }
+                        ForEach(disc.ticks.indices, id: \.self) { index in
+                            let tick = disc.ticks[index]
+                            Path { path in
+                                path.move(to: tick.outer)
+                                path.addLine(to: tick.inner)
+                            }
+                            .stroke(.white, lineWidth: 1.5)
+                            if let label = tick.label {
+                                Text(label)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .position(tick.labelPoint)
+                            }
+                        }
+                        if disc.arc.count >= 2 {
+                            Path { path in
+                                path.move(to: disc.arc[0])
+                                for point in disc.arc.dropFirst() { path.addLine(to: point) }
+                            }
+                            .stroke(.yellow, lineWidth: 3)
+                        }
+                    }
+                    Text(disc.degreesText)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .position(disc.degreesPoint)
+                }
             }
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -418,6 +465,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         guard case .normal = camera.trackingState else {
             model.clearReticle()
             updateLabelOverlays(arView: arView)
+            updateProtractorDiscs(arView: arView)
             return
         }
         let cameraTransform = camera.transform
@@ -521,6 +569,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         // --- 标签投影：每段中点距离、待定段实时距离、图形中心面积 ---
         updateLabelOverlays(arView: arView)
+
+        // --- 量角器圆盘投影（构建 28）：顶点处半圆盘 + 刻度 + 弧 + 度数 ---
+        updateProtractorDiscs(arView: arView)
 
         // --- 实体同步：线段（白）/ 补边（琥珀）/ 待定点（琥珀球）---
         if model.sceneVersion != lastBuiltSceneVersion {
@@ -1037,6 +1088,98 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let bounds = arView.bounds
         guard bounds.contains(point) else { return nil }
         return point
+    }
+
+    // MARK: 量角器圆盘（构建 28）
+
+    /// 每帧把角度投影成圆盘叠加层：盘心 = 顶点，零刻度沿第一条边，
+    /// 半圆弧 0~180°、刻度每 10°、每 30° 标数字；盘半径按投影缩放到
+    /// 屏幕约 110pt（直径 220pt）。两边近乎平行时只显示度数，不画盘。
+    private func updateProtractorDiscs(arView: ARView) {
+        var discs: [ProtractorDiscOverlay] = []
+        var angles = model.angles
+        if let live = model.liveAngle { angles.append(live) }
+        for angle in angles {
+            guard let center = projectIfVisible(arView: arView, world: angle.vertex) else { continue }
+            // 度数位置：无盘时贴顶点；有盘时放角平分线方向、盘内 0.28r 处。
+            var degreesPoint = center
+            var rim: [CGPoint] = []
+            var diameterStart: CGPoint?
+            var diameterEnd: CGPoint?
+            var ticks: [ProtractorTick] = []
+            var arc: [CGPoint] = []
+            if let basis = protractorBasis(vertex: angle.vertex, firstEnd: angle.firstEnd, secondEnd: angle.secondEnd) {
+                // 盘半径（米）：先按 0.1m 在第一条边方向上投影量出屏幕每米点数，
+                // 再缩放到 110pt 半径；夹在 3cm~50cm 之间。
+                var radius: Float = 0.12
+                if let probe = arView.project(angle.vertex + 0.1 * basis.u) {
+                    let pxPerMeter = max(1, Double(center.distance(to: probe)) / 0.1)
+                    radius = Float(min(0.5, max(0.03, 110 / pxPerMeter)))
+                }
+                let rimPoint: (Double) -> CGPoint? = { degrees in
+                    arView.project(protractorCirclePoint(
+                        vertex: angle.vertex, radius: radius, angleDegrees: degrees,
+                        u: basis.u, v: basis.v
+                    ))
+                }
+                // 半圆弧：0~180°，每 6° 一个点。
+                for d in stride(from: 0.0, through: 180.0, by: 6) {
+                    if let p = rimPoint(d) { rim.append(p) }
+                }
+                if rim.count >= 10 {
+                    diameterStart = rim.first
+                    diameterEnd = rim.last
+                } else {
+                    rim = []
+                }
+                // 刻度：每 10° 一根，盘缘向内缩；每 30° 标数字（盘内 0.70r 处）。
+                if !rim.isEmpty {
+                    for dInt in stride(from: 0, through: 180, by: 10) {
+                        let d = Double(dInt)
+                        let isMajor = dInt % 30 == 0
+                        guard let outer = rimPoint(d),
+                              let inner = arView.project(protractorCirclePoint(
+                                  vertex: angle.vertex, radius: radius * (isMajor ? 0.85 : 0.92),
+                                  angleDegrees: d, u: basis.u, v: basis.v
+                              )) else { continue }
+                        var label: String?
+                        var labelPoint = outer
+                        if isMajor,
+                           let lp = arView.project(protractorCirclePoint(
+                               vertex: angle.vertex, radius: radius * 0.70,
+                               angleDegrees: d, u: basis.u, v: basis.v
+                           )) {
+                            label = "\(dInt)"
+                            labelPoint = lp
+                        }
+                        ticks.append(ProtractorTick(outer: outer, inner: inner, label: label, labelPoint: labelPoint))
+                    }
+                    // 两边之间的弧：0~θ2，半径 0.45r。
+                    let step = max(2, basis.degrees / 20)
+                    for d in stride(from: 0.0, through: basis.degrees, by: step) {
+                        if let p = arView.project(protractorCirclePoint(
+                            vertex: angle.vertex, radius: radius * 0.45,
+                            angleDegrees: d, u: basis.u, v: basis.v
+                        )) {
+                            arc.append(p)
+                        }
+                    }
+                    if let p = arView.project(protractorCirclePoint(
+                        vertex: angle.vertex, radius: radius * 0.28,
+                        angleDegrees: basis.degrees / 2, u: basis.u, v: basis.v
+                    )) {
+                        degreesPoint = p
+                    }
+                }
+            }
+            discs.append(ProtractorDiscOverlay(
+                id: angle.id, center: center, rim: rim,
+                diameterStart: diameterStart, diameterEnd: diameterEnd,
+                ticks: ticks, arc: arc,
+                degreesText: formatArAngle(angle.degrees), degreesPoint: degreesPoint
+            ))
+        }
+        model.setProtractorDiscs(discs)
     }
 
     // MARK: RealityKit 实体

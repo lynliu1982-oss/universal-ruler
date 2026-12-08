@@ -16,6 +16,17 @@ struct ContentView: View {
                 .buttonStyle(.plain)
 
                 NavigationLink {
+                    ARMeasureView()
+                } label: {
+                    EntryCard(
+                        systemImage: "angle",
+                        title: "量角器",
+                        subtitle: "量两面墙的夹角，自动出角度"
+                    )
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink {
                     ObjectMeasureView()
                 } label: {
                     EntryCard(

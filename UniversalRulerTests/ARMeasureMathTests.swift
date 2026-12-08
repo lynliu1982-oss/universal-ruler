@@ -1975,4 +1975,85 @@ final class ARMeasureMathTests: XCTestCase {
         ]
         XCTAssertEqual(linesInCircle(lines, center: center), 2)
     }
+
+    // MARK: - 夹角（构建 28）
+
+    func testAnglesFromSegmentsRightAngle() {
+        // 直角墙角：(0,0,0)-(1,0,0) 与 (1,0,0)-(1,1,0) 共用 (1,0,0)，90°。
+        let segments = [
+            ArSegment(id: 1, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(1, 0, 0)),
+            ArSegment(id: 2, from: SIMD3<Float>(1, 0, 0), to: SIMD3<Float>(1, 1, 0)),
+        ]
+        let angles = anglesFromSegments(segments)
+        XCTAssertEqual(angles.count, 1)
+        XCTAssertEqual(angles[0].degrees, 90, accuracy: 1e-6)
+        XCTAssertEqual(angles[0].vertex, SIMD3<Float>(1, 0, 0))
+    }
+
+    func testAnglesFromSegmentsChainGivesOneAnglePerCorner() {
+        // 连量三段：一圈量出两个拐点（90° + 135°）。
+        let segments = [
+            ArSegment(id: 1, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(1, 0, 0)),
+            ArSegment(id: 2, from: SIMD3<Float>(1, 0, 0), to: SIMD3<Float>(1, 1, 0)),
+            ArSegment(id: 3, from: SIMD3<Float>(1, 1, 0), to: SIMD3<Float>(2, 2, 0)),
+        ]
+        let angles = anglesFromSegments(segments)
+        XCTAssertEqual(angles.count, 2)
+        XCTAssertEqual(angles[0].degrees, 90, accuracy: 1e-6)
+        XCTAssertEqual(angles[1].degrees, 135, accuracy: 1e-6)
+    }
+
+    func testAnglesFromSegmentsIgnoresUnconnectedSegments() {
+        // 两段没共用端点：不出角。
+        let segments = [
+            ArSegment(id: 1, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(1, 0, 0)),
+            ArSegment(id: 2, from: SIMD3<Float>(5, 5, 0), to: SIMD3<Float>(6, 5, 0)),
+        ]
+        XCTAssertTrue(anglesFromSegments(segments).isEmpty)
+    }
+
+    func testAnglesFromSegmentsSkipsShortRay() {
+        // 共用端点但一条边只有 5mm（放点抖动）：不算角。
+        let segments = [
+            ArSegment(id: 1, from: SIMD3<Float>(0, 0, 0), to: SIMD3<Float>(1, 0, 0)),
+            ArSegment(id: 2, from: SIMD3<Float>(1, 0, 0), to: SIMD3<Float>(1.005, 0, 0)),
+        ]
+        XCTAssertTrue(anglesFromSegments(segments).isEmpty)
+    }
+
+    func testProtractorBasisIsOrthonormalAndZeroOnFirstRay() {
+        // 直角：u 沿第一条边，v ⊥ u，第二条边在 +v 侧，法线 ⊥ 两边。
+        let vertex = SIMD3<Float>(1, 0, 0)
+        let first = SIMD3<Float>(0, 0, 0)
+        let second = SIMD3<Float>(1, 1, 0)
+        guard let basis = protractorBasis(vertex: vertex, firstEnd: first, secondEnd: second) else {
+            XCTFail("直角应有圆盘基")
+            return
+        }
+        XCTAssertEqual(basis.degrees, 90, accuracy: 1e-6)
+        XCTAssertEqual(simd_dot(basis.u, basis.v), 0, accuracy: 1e-6)
+        XCTAssertEqual(simd_dot(basis.u, basis.normal), 0, accuracy: 1e-6)
+        XCTAssertEqual(simd_dot(basis.v, basis.normal), 0, accuracy: 1e-6)
+        XCTAssertEqual(basis.u, SIMD3<Float>(-1, 0, 0))
+        // 0° 处在第一条边上，90° 处在第二条边方向上。
+        let p0 = protractorCirclePoint(vertex: vertex, radius: 0.1, angleDegrees: 0, u: basis.u, v: basis.v)
+        XCTAssertEqual(p0.x, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(p0.y, 0, accuracy: 1e-6)
+        let p90 = protractorCirclePoint(vertex: vertex, radius: 0.1, angleDegrees: 90, u: basis.u, v: basis.v)
+        XCTAssertEqual(p90.x, 1, accuracy: 1e-6)
+        XCTAssertEqual(p90.y, 0.1, accuracy: 1e-6)
+    }
+
+    func testProtractorBasisParallelRaysReturnNil() {
+        // 两边近乎平行（0°）：法线不可靠，只显示度数、不画盘。
+        let vertex = SIMD3<Float>(0, 0, 0)
+        XCTAssertNil(protractorBasis(
+            vertex: vertex, firstEnd: SIMD3<Float>(1, 0, 0), secondEnd: SIMD3<Float>(2, 0, 0)
+        ))
+    }
+
+    func testFormatArAngleOneDecimal() {
+        XCTAssertEqual(formatArAngle(87.53), "87.5°")
+        XCTAssertEqual(formatArAngle(90), "90.0°")
+    }
 }
