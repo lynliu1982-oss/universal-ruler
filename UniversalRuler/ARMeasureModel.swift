@@ -778,7 +778,7 @@ let kSnapCandidateFreshSeconds: TimeInterval = 0.5
 /// 霍夫直线检测参数：最多 6 条线、每条 120 次采样、内点容差 1.5px、
 // 最少 25 个内点、最短 40px；Sobel 幅值阈值 160；下采样宽 480px；
 // 边缘点上限 3000（多了按步长抽稀）。
-let kSnapHoughMaxLines = 6
+let kSnapHoughMaxLines = 10
 let kSnapHoughIterations = 120
 let kSnapHoughMinInliers = 25
 let kSnapHoughMinLengthPoints: CGFloat = 40
@@ -786,6 +786,14 @@ let kSnapHoughInlierTolerancePoints: CGFloat = 1.5
 let kSnapHoughEdgeMagnitudeThreshold = 160
 let kSnapHoughDownscaleWidth = 480
 let kSnapHoughMaxEdgePoints = 3000
+
+/// 检测只扫白圈附近（构建 26）：以准星图像坐标为中心裁一块区域做检测，
+/// 区域外的线根本不检——远处的线对吸附没用，名额和算力都省给白圈里。
+/// 裁剪半边长（下采样图像像素）。
+let kSnapHoughROIImageHalfSize: CGFloat = 170
+/// 交点外推容差（构建 26）：交点可超出线段跨度 40pt，只要交点在准星
+/// 搜索半径内、两条线都从准星附近经过（交点在线上 ⇒ 线必过准星附近）。
+let kSnapIntersectionExtrapolationPoints: CGFloat = 40
 
 extension CGPoint {
     /// 到另一点的屏幕距离（pt）。
@@ -821,6 +829,16 @@ struct DetectedLine2D: Equatable {
         guard t >= tMin - tolerance, t <= tMax + tolerance else { return false }
         let dist = abs((p.x - point.x) * direction.dy - (p.y - point.y) * direction.dx)
         return dist <= tolerance
+    }
+
+    /// 点是否在线段范围内，允许沿直线方向外推 extrapolation（交点靠近准星
+    /// 时用：两条线都从准星附近经过、交点在准星搜索半径内就成立，别只认
+    /// 检测到的片段跨度）。横向容差仍为 4pt。
+    func containsWithExtrapolation(_ p: CGPoint, extrapolation: CGFloat) -> Bool {
+        let t = (p.x - point.x) * direction.dx + (p.y - point.y) * direction.dy
+        guard t >= tMin - extrapolation, t <= tMax + extrapolation else { return false }
+        let dist = abs((p.x - point.x) * direction.dy - (p.y - point.y) * direction.dx)
+        return dist <= 4
     }
 }
 
@@ -922,25 +940,30 @@ func ransacLines(edgePoints: [EdgePixel], seed: UInt64, maxLines: Int = kSnapHou
 }
 
 /// 两条直线的交点：夹角 <20° 视为平行不算交点；交点必须落在两条
-/// 线段范围内（不外延——外延会把没量到的缝凭空拼成角）。纯函数，可测试。
-func lineIntersection(_ a: DetectedLine2D, _ b: DetectedLine2D, minAngleDegrees: Double = 20) -> CGPoint? {
+/// 线段范围内，允许沿直线方向外推 extrapolation（默认 4pt，与旧版一致；
+/// 交点靠近准星时传 40pt——外推只认准星附近的交点，远处的不拼）。
+/// 纯函数，可测试。
+func lineIntersection(_ a: DetectedLine2D, _ b: DetectedLine2D, minAngleDegrees: Double = 20, extrapolation: CGFloat = 4) -> CGPoint? {
     let cross = a.direction.dx * b.direction.dy - a.direction.dy * b.direction.dx
     let angle = asin(min(1, abs(cross))) * 180 / .pi
     guard angle >= minAngleDegrees else { return nil }
     let rx = b.point.x - a.point.x, ry = b.point.y - a.point.y
     let t = (rx * b.direction.dy - ry * b.direction.dx) / cross
     let p = CGPoint(x: a.point.x + a.direction.dx * t, y: a.point.y + a.direction.dy * t)
-    guard a.contains(p), b.contains(p) else { return nil }
+    guard a.containsWithExtrapolation(p, extrapolation: extrapolation),
+          b.containsWithExtrapolation(p, extrapolation: extrapolation) else { return nil }
     return p
 }
 
 /// 全部两两交点（带置信度：两条线支持度较小者 / 60）：只取搜索半径内、
-// 6pt 内去重的。纯函数，可测试。
+// 6pt 内去重的。交点允许沿直线方向外推 40pt（构建 26）：砖缝交点处两条
+// 线可能是短片段，交点落在片段跨度外就被拒；交点在准星搜索半径内、
+// 两条线都从准星附近经过就成立。纯函数，可测试。
 func lineIntersections(lines: [DetectedLine2D], center: CGPoint, radius: CGFloat) -> [(point: CGPoint, confidence: Double)] {
     var out: [(point: CGPoint, confidence: Double)] = []
     for i in lines.indices {
         for j in (i + 1)..<lines.count {
-            guard let p = lineIntersection(lines[i], lines[j]),
+            guard let p = lineIntersection(lines[i], lines[j], extrapolation: kSnapIntersectionExtrapolationPoints),
                   p.distance(to: center) <= radius,
                   !out.contains(where: { $0.point.distance(to: p) <= 6 }) else { continue }
             let confidence = min(1, Double(min(lines[i].inliers, lines[j].inliers)) / 60)
@@ -948,6 +971,38 @@ func lineIntersections(lines: [DetectedLine2D], center: CGPoint, radius: CGFloat
         }
     }
     return out
+}
+
+/// 以准星图像坐标为中心的检测裁剪框（构建 26）：只检白圈附近，区域外的
+/// 线根本不检。返回裁剪框（图像像素坐标，已夹到图内）。
+func snapDetectionCropRect(imageWidth: Int, imageHeight: Int, reticleImagePoint: CGPoint, halfSize: CGFloat = kSnapHoughROIImageHalfSize) -> CGRect {
+    let w = CGFloat(imageWidth), h = CGFloat(imageHeight)
+    let halfW = min(halfSize, w / 2), halfH = min(halfSize, h / 2)
+    let x = min(max(reticleImagePoint.x - halfW, 0), max(0, w - 2 * halfW))
+    let y = min(max(reticleImagePoint.y - halfH, 0), max(0, h - 2 * halfH))
+    return CGRect(x: x, y: y, width: 2 * halfW, height: 2 * halfH)
+}
+
+/// 从下采样亮度图里裁一块（行优先，返回 bytesPerRow = 裁剪宽）。
+/// 纯函数，可测试。
+func cropLuma(bytes: [UInt8], bytesPerRow: Int, rect: CGRect) -> (width: Int, height: Int, bytes: [UInt8]) {
+    let x0 = Int(rect.minX), y0 = Int(rect.minY)
+    let w = Int(rect.width), h = Int(rect.height)
+    var out = [UInt8](repeating: 0, count: w * h)
+    for y in 0..<h {
+        let srcStart = (y0 + y) * bytesPerRow + x0
+        out.replaceSubrange(y * w..<(y + 1) * w, with: bytes[srcStart..<(srcStart + w)])
+    }
+    return (w, h, out)
+}
+
+/// 点到线段的距离（屏幕坐标，纯函数，可测试）。
+func distancePointToSegment2D(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
+    let dx = b.x - a.x, dy = b.y - a.y
+    let lenSq = dx * dx + dy * dy
+    guard lenSq > 1e-12 else { return p.distance(to: a) }
+    let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+    return hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
 }
 
 /// 由放置面上的点 + 法线拼一个平面变换（供 camera.unprojectPoint 用）：
@@ -1043,6 +1098,12 @@ func selectSnapCandidate(
 struct DebugLine: Equatable {
     let from: CGPoint
     let to: CGPoint
+}
+
+/// 调试行“圈内直线数”（构建 26）：线段离准星 ≤ 搜索半径（60pt）就算在圈内。
+/// 纯函数，可测试。
+func linesInCircle(_ lines: [DebugLine], center: CGPoint, radius: CGFloat = kSnapVisualSearchRadiusPoints) -> Int {
+    lines.filter { distancePointToSegment2D(center, $0.from, $0.to) <= radius }.count
 }
 
 // MARK: 落点平滑与放点稳定
@@ -1837,6 +1898,8 @@ final class ARMeasureModel: ObservableObject {
     /// 调试图叠加：检出的直线（屏幕坐标）、候选交点。
     @Published private(set) var debugLines: [DebugLine] = []
     @Published private(set) var debugIntersections: [CGPoint] = []
+    /// 调试行圈内直线数（构建 26）：白圈（60pt）里有几条线；全局数放后面当次要信息。
+    @Published private(set) var debugLinesInCircle: Int = 0
     private static let autoSnapEndpointsKey = "ar.autoSnapEndpoints"
     private static let autoDetectSegmentsKey = "ar.autoDetectSegments"
     private static let samePlaneCheckKey = "ar.samePlaneCheck"
@@ -1907,6 +1970,12 @@ final class ARMeasureModel: ObservableObject {
     func updateDebugOverlay(lines: [DebugLine], intersections: [CGPoint]) {
         debugLines = Array(lines.prefix(12))
         debugIntersections = intersections
+        // 圈内直线数（构建 26）：调试行只看白圈里有几条线，全局数放后面。
+        if let center = reticle?.screenPoint {
+            debugLinesInCircle = linesInCircle(debugLines, center: center)
+        } else {
+            debugLinesInCircle = 0
+        }
     }
 
     /// 清掉视觉锁定（放点完成 / 撤销 / 全清 / 准星丢失 / 关吸附时调）。

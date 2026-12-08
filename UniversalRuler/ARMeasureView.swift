@@ -58,6 +58,15 @@ struct ARMeasureView: View {
                             path.addLine(to: line.to)
                         }
                         .stroke(.cyan, lineWidth: 2)
+                        // 端点小点（构建 26）：短线段也看得见，不会只剩一条线。
+                        Circle()
+                            .fill(.cyan)
+                            .frame(width: 5, height: 5)
+                            .position(line.from)
+                        Circle()
+                            .fill(.cyan)
+                            .frame(width: 5, height: 5)
+                            .position(line.to)
                     }
                     ForEach(model.debugIntersections.indices, id: \.self) { index in
                         Circle()
@@ -119,7 +128,7 @@ struct ARMeasureView: View {
                             .foregroundStyle(.white.opacity(0.7))
                     }
                     if model.visualDebugEnabled {
-                        Text("直线 \(model.debugLines.count) · 交点 \(model.debugIntersections.count) · 锁定 \(model.lockedSnap == nil ? "否" : "是")")
+                        Text("圈内直线 \(model.debugLinesInCircle) · 交点 \(model.debugIntersections.count) · 锁定 \(model.lockedSnap == nil ? "否" : "是")（全局 \(model.debugLines.count) 条）")
                             .font(.system(size: 11))
                             .foregroundStyle(.cyan)
                     }
@@ -536,7 +545,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     /// 直线检测（构建 25）：霍夫/RANSAC 检直线，替代矩形识别做吸附主力。
     /// 每 1/15 秒扫一次画面（in-flight 标志防重叠，处理跟不上时自动降速，
-    /// 不堵主线程）。流程：亮度图下采样（vImage）→ Sobel 边缘 →
+    /// 不堵主线程）。流程：亮度图下采样（vImage）→ 以准星为中心裁一块区域
+    /// （构建 26，只检白圈附近，区域外的线根本不检）→ Sobel 边缘 →
     /// RANSAC 拟合直线 → 2D 交点；反投影到准星所在放置面（准星位置 +
     /// 法线拼平面变换，不依赖 ARKit 平面锚点——截图那面墙可能根本没有
     /// 平面锚点，旧版要求准星与平面锚点 id 一致才跑检测，角点永远喂不进来）。
@@ -564,9 +574,27 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 DispatchQueue.main.async { [weak self] in self?.edgeDetectionInFlight = false }
                 return
             }
-            let edgePoints = sobelEdgePoints(width: gray.width, height: gray.height, bytes: gray.bytes, bytesPerRow: gray.bytesPerRow)
+            // 构建 26：只检白圈附近——以准星为中心裁一块区域做检测，区域外
+            // 的线根本不检（远处的门框、踢脚线不再占名额）。准星视图坐标 →
+            // 图像归一化坐标（displayTransform 的逆）→ 下采样像素坐标。
+            let normalizedTarget = CGPoint(x: target.x / size.width, y: target.y / size.height)
+                .applying(displayTransform.inverted())
+            let reticleImagePoint = CGPoint(
+                x: normalizedTarget.x * CGFloat(gray.width),
+                y: normalizedTarget.y * CGFloat(gray.height)
+            )
+            let cropRect = snapDetectionCropRect(imageWidth: gray.width, imageHeight: gray.height, reticleImagePoint: reticleImagePoint)
+            let crop = cropLuma(bytes: gray.bytes, bytesPerRow: gray.bytesPerRow, rect: cropRect)
+            let edgePoints = sobelEdgePoints(width: crop.width, height: crop.height, bytes: crop.bytes, bytesPerRow: crop.width)
             let seed = UInt64(Date().timeIntervalSince1970 * 1000) &+ 0x9E3779B97F4A7C15
-            let lines = ransacLines(edgePoints: edgePoints, seed: seed)
+            let cropLines = ransacLines(edgePoints: edgePoints, seed: seed)
+            // 裁剪坐标 → 全图坐标：直线基准点平移裁剪原点，方向与 t 范围不变。
+            let lines = cropLines.map { line in
+                DetectedLine2D(
+                    point: CGPoint(x: line.point.x + cropRect.minX, y: line.point.y + cropRect.minY),
+                    direction: line.direction, inliers: line.inliers, tMin: line.tMin, tMax: line.tMax
+                )
+            }
             // 下采样像素坐标 → 视图坐标：先归一化（左上原点），再经
             // displayTransform（与矩形角点同一条转换链）→ 乘视图尺寸。
             // 方向经 displayTransform 的线性部分会转——起点终点都转过去

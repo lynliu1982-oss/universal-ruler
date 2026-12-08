@@ -1824,4 +1824,54 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(points.count, 152)
         XCTAssertTrue(points.allSatisfy { $0.x >= 19 && $0.x <= 22 })
     }
+
+    func testLineIntersectionAllowsExtrapolationNearReticle() {
+        // 横线跨度 x∈[20,100]、竖线 x=130：交点 (130,100) 超出横线跨度 30pt。
+        // 默认外推 4pt 不算；外推 40pt 算（构建 26：交点在准星附近、两条线
+        // 都从准星附近经过时，允许沿直线方向外推）。
+        let horizontal = DetectedLine2D(point: CGPoint(x: 100, y: 100), direction: CGVector(dx: 1, dy: 0), inliers: 90, tMin: -80, tMax: 0)
+        let vertical = DetectedLine2D(point: CGPoint(x: 130, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
+        XCTAssertNil(lineIntersection(horizontal, vertical))
+        let crossed = lineIntersection(horizontal, vertical, extrapolation: 40)
+        XCTAssertEqual(crossed?.x ?? -1, 130, accuracy: 0.001)
+        XCTAssertEqual(crossed?.y ?? -1, 100, accuracy: 0.001)
+        // lineIntersections 默认走 40pt 外推：准星在交点上就找得到。
+        let found = lineIntersections(lines: [horizontal, vertical], center: CGPoint(x: 130, y: 100), radius: 60)
+        XCTAssertEqual(found.count, 1)
+        // 交点超出跨度 200pt（>40pt 外推）仍不算。
+        let far = DetectedLine2D(point: CGPoint(x: 300, y: 100), direction: CGVector(dx: 0, dy: 1), inliers: 85, tMin: -80, tMax: 80)
+        XCTAssertNil(lineIntersection(horizontal, far, extrapolation: 40))
+    }
+
+    func testSnapDetectionCropRectCenteredOnReticle() {
+        // 480×360 图、准星在图中心：340×340 框。
+        let center = snapDetectionCropRect(imageWidth: 480, imageHeight: 360, reticleImagePoint: CGPoint(x: 240, y: 180))
+        XCTAssertEqual(center, CGRect(x: 70, y: 10, width: 340, height: 340))
+        // 准星贴左上角：框夹到图内，不出界。
+        let corner = snapDetectionCropRect(imageWidth: 480, imageHeight: 360, reticleImagePoint: CGPoint(x: 10, y: 10))
+        XCTAssertEqual(corner, CGRect(x: 0, y: 0, width: 340, height: 340))
+        // 准星贴右下角：框夹到图内。
+        let farCorner = snapDetectionCropRect(imageWidth: 480, imageHeight: 360, reticleImagePoint: CGPoint(x: 470, y: 350))
+        XCTAssertEqual(farCorner, CGRect(x: 140, y: 20, width: 340, height: 340))
+    }
+
+    func testCropLumaExtractsRegion() {
+        // 4×3 亮度图（行优先，值 = y*10+x），裁 (1,1,2×2) 得 11、12、21、22。
+        let bytes: [UInt8] = [0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23]
+        let crop = cropLuma(bytes: bytes, bytesPerRow: 4, rect: CGRect(x: 1, y: 1, width: 2, height: 2))
+        XCTAssertEqual(crop.width, 2)
+        XCTAssertEqual(crop.height, 2)
+        XCTAssertEqual(crop.bytes, [11, 12, 21, 22])
+    }
+
+    func testLinesInCircleCountsOnlyNearReticle() {
+        // 两条线过准星附近（60pt 内）、一条在远处：圈内数 2。
+        let center = CGPoint(x: 200, y: 400)
+        let lines = [
+            DebugLine(from: CGPoint(x: 100, y: 400), to: CGPoint(x: 300, y: 400)),
+            DebugLine(from: CGPoint(x: 200, y: 300), to: CGPoint(x: 200, y: 500)),
+            DebugLine(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 0, y: 100)),
+        ]
+        XCTAssertEqual(linesInCircle(lines, center: center), 2)
+    }
 }
