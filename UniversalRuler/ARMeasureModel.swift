@@ -1502,6 +1502,9 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var detectedCircle: DetectedCircle?
     @Published private(set) var message: String?
     @Published private(set) var isEraseMode = false
+    /// 准星落点超出激光雷达可靠测距范围（构建 39，用户定）：
+    /// 超过 5 米提示「超出测距范围，建议 5 米以内」。
+    @Published private(set) var isOutOfRange = false
 
     /// 设置开关（构建 19）：默认开，存 UserDefaults，重启 App 后还在。
     /// 自动吸附端点：已标记端点进白圈就吸上；关掉后落点就是准星当前位置。
@@ -1642,6 +1645,8 @@ final class ARMeasureModel: ObservableObject {
             source = .estimatedPlane
         } else {
             clearReticle()
+            // 没落点但深度读数已超 5 米：同样提示超出测距范围。
+            isOutOfRange = (depthZ ?? 0) > 5
             return
         }
 
@@ -1658,6 +1663,7 @@ final class ARMeasureModel: ObservableObject {
                 source = .plane
             } else {
                 clearReticle()
+                isOutOfRange = (depthZ ?? 0) > 5
                 return
             }
         }
@@ -1741,6 +1747,12 @@ final class ARMeasureModel: ObservableObject {
             ),
             source: source
         )
+        // 超出测距范围提示（构建 39）：落点离相机超过 5 米，
+        // 激光雷达深度不可靠，提示用户走近到 5 米以内再量。
+        let outOfRange = cameraPosition.distance(to: displayed) > 5
+        if outOfRange != isOutOfRange {
+            isOutOfRange = outOfRange
+        }
         // 实时长度：门开时，有待定点时用投影到待定点所在平面上的点算
         // （与最终成段一致，预览和结果不差那 2cm 内的高度误差）；
         // 门关时（构建 21）不投影，直接算两点之间的直线距离；
@@ -1768,6 +1780,7 @@ final class ARMeasureModel: ObservableObject {
         clearEndpointLock()
         lastTarget = nil
         liveAngle = nil
+        isOutOfRange = false
         if reticle != nil {
             reticle = nil
             liveCurrentMeters = pendingPoint == nil ? measurement.lastSegmentMeters : nil

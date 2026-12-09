@@ -1328,4 +1328,24 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertNil(model.reticle)
     }
 
+    func testOutOfRangePromptBeyondFiveMeters() {
+        // 构建 39：落点离相机超过 5 米提示超出测距范围，5 米内不提示。
+        let model = makeBuild31Model(mode: .length)
+        model.viewSize = CGSize(width: 400, height: 800)
+        model.resolveReticle(
+            depthPoint: ArPoint(0, 0, -6), depthZ: 6, depthNormal: ArPoint(0, 1, 0),
+            geometryHits: [], estimatedHits: [],
+            cameraPosition: ArPoint(0, 0, 0), cameraTransform: matrix_identity_float4x4,
+            project: { _ in CGPoint(x: 200, y: 400) }
+        )
+        XCTAssertTrue(model.isOutOfRange)
+        model.resolveReticle(
+            depthPoint: ArPoint(0, 0, -3), depthZ: 3, depthNormal: ArPoint(0, 1, 0),
+            geometryHits: [], estimatedHits: [],
+            cameraPosition: ArPoint(0, 0, 0), cameraTransform: matrix_identity_float4x4,
+            project: { _ in CGPoint(x: 200, y: 400) }
+        )
+        XCTAssertFalse(model.isOutOfRange)
+    }
+
 }

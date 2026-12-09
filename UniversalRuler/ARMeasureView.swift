@@ -181,6 +181,14 @@ struct ARMeasureView: View {
                 // 提示 / 落点来源（测量时才显示）。
                 if !showLevel {
                     VStack(spacing: 4) {
+                        if model.isOutOfRange {
+                            Text("超出测距范围，建议 5 米以内")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.red.opacity(0.85), in: Capsule())
+                        }
                         if let message = model.message {
                             Text(message)
                                 .font(.system(size: 14, weight: .medium))
