@@ -1268,4 +1268,32 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertFalse(model.isChainActive)
     }
 
+    func testAnchorSlotsAndApplyCorrection() {
+        // 构建 36：已放的点都有锚点槽位；ARKit 修正锚点位置后
+        // 回填，线段长度与待定点跟着修正。
+        let model = makeBuild31Model(mode: .length)
+        model.viewSize = CGSize(width: 400, height: 800)
+        placePoints(model, [ArPoint(0, 0, -1)])
+        XCTAssertEqual(model.anchorSlots.map(\.key), ["pending"])
+        model.applyAnchorPosition(key: "pending", position: ArPoint(0.01, 0, -1))
+        XCTAssertEqual(model.pendingPoint?.x ?? 0, 0.01, accuracy: 0.0001)
+
+        placePoints(model, [ArPoint(0.31, 0, -1)])
+        XCTAssertEqual(model.segments.count, 1)
+        XCTAssertEqual(model.segments[0].meters, 0.30, accuracy: 0.0001)
+        XCTAssertEqual(
+            Set(model.anchorSlots.map(\.key)),
+            ["seg-\(model.segments[0].id)-from", "seg-\(model.segments[0].id)-to"]
+        )
+        model.applyAnchorPosition(
+            key: "seg-\(model.segments[0].id)-to", position: ArPoint(0.41, 0, -1)
+        )
+        XCTAssertEqual(model.segments[0].meters, 0.40, accuracy: 0.0001)
+        // 不存在的 key 不崩、不改状态。
+        model.applyAnchorPosition(key: "seg-999-to", position: ArPoint(9, 9, 9))
+        model.applyAnchorPosition(key: "pending", position: ArPoint(9, 9, 9))
+        XCTAssertEqual(model.segments[0].meters, 0.40, accuracy: 0.0001)
+        XCTAssertNil(model.pendingPoint)
+    }
+
 }

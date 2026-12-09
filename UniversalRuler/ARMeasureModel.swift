@@ -75,8 +75,10 @@ func formatArArea(_ sqMeters: Double, unit: RulerUnit) -> String {
 struct ArSegment: Identifiable {
     /// 线段编号（量完一条加一），橡皮擦按它删。
     let id: Int
-    let from: ArPoint
-    let to: ArPoint
+    /// 端点可被 ARAnchor 修正（构建 36）：ARKit 跟踪修正世界坐标时，
+    /// 锚点位置跟着修正，端点同步过来，点才钉在真实表面上不滑。
+    var from: ArPoint
+    var to: ArPoint
 
     var meters: Double { Double(from.distance(to: to)) }
     var midpoint: ArPoint { from.midpoint(to) }
@@ -222,6 +224,22 @@ final class ArMeasurement {
     func clear() {
         completed.removeAll()
         current.removeAll()
+    }
+
+    /// ARAnchor 修正待定点位置（构建 36）。
+    func applyPendingPosition(_ position: ArPoint) {
+        guard !current.isEmpty else { return }
+        current[0] = position
+    }
+
+    /// ARAnchor 修正已完成线段端点位置（构建 36）。
+    func applySegmentEndpointPosition(segmentId: Int, isFrom: Bool, position: ArPoint) {
+        guard let index = completed.firstIndex(where: { $0.id == segmentId }) else { return }
+        if isFrom {
+            completed[index].from = position
+        } else {
+            completed[index].to = position
+        }
     }
 }
 
@@ -1779,6 +1797,42 @@ final class ARMeasureModel: ObservableObject {
         }
     }
 
+
+    /// 需要 ARAnchor 钉住的全部点位（构建 36）：待定点 + 每段两端。
+    /// 协调员按 key 同步锚点：新 key 加锚、消失的 key 撤锚、锚点
+    /// 被 ARKit 修正后把新位置回填 applyAnchorPosition。点只存裸
+    /// 世界坐标时，跟踪修正会让点在表面上滑（反光桌面最明显）。
+    var anchorSlots: [(key: String, position: ArPoint)] {
+        var slots: [(key: String, position: ArPoint)] = []
+        if let pendingPoint {
+            slots.append((key: "pending", position: pendingPoint))
+        }
+        for segment in segments {
+            slots.append((key: "seg-\(segment.id)-from", position: segment.from))
+            slots.append((key: "seg-\(segment.id)-to", position: segment.to))
+        }
+        return slots
+    }
+
+    /// ARAnchor 修正后的位置回填（构建 36）。
+    func applyAnchorPosition(key: String, position: ArPoint) {
+        if key == "pending" {
+            guard pendingPoint != nil else { return }
+            measurement.applyPendingPosition(position)
+            pendingPoint = position
+            sceneVersion += 1
+            return
+        }
+        let parts = key.split(separator: "-")
+        guard parts.count == 3, parts[0] == "seg", let segmentId = Int(parts[1]) else { return }
+        measurement.applySegmentEndpointPosition(
+            segmentId: segmentId, isFrom: parts[2] == "from", position: position
+        )
+        segments = measurement.completed
+        segmentsVersion += 1
+        sceneVersion += 1
+        recomputeAngles()
+    }
 
     func placePoint() {
         guard let current = reticle else {

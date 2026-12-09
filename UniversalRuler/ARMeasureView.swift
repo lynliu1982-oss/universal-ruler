@@ -508,6 +508,10 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var rootAnchor: AnchorEntity?
     private var lastBuiltSceneVersion = -1
 
+    /// 已放点位的 ARAnchor（构建 36）：key 与 model.anchorSlots 对应，
+    /// 把点钉在真实表面上，ARKit 修正世界坐标时点跟着修正、不滑。
+    private var pointAnchors: [String: ARAnchor] = [:]
+
     // 自动识别（矩形 / 圆形）：Vision 在后台队列跑，结果带时间戳存下来，
     // 每帧只取新鲜的（0.5 秒内）做准星包含判定 + 停留计时。
     private let autoDetectQueue = DispatchQueue(label: "UniversalRuler.autoDetect", qos: .userInitiated)
@@ -627,6 +631,10 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         )
         evaluateAutoDetection(arView: arView, now: frame.timestamp, shapesActive: nearSegment != nil)
 
+        // --- 点位锚点同步（构建 36）：先把 ARKit 修正后的点位回填，
+        // 标签/虚线/小球这一帧就用修正后的位置 ---
+        syncPointAnchors(session: session)
+
         // --- 标签投影：每段中点距离、待定段实时距离、图形中心面积 ---
         updateLabelOverlays(arView: arView)
 
@@ -637,6 +645,34 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if model.sceneVersion != lastBuiltSceneVersion {
             rebuildScene(arView: arView)
             lastBuiltSceneVersion = model.sceneVersion
+        }
+    }
+
+    /// 点位锚点同步（构建 36）：model 里每个已放的点对应一个
+    /// ARAnchor。新点加锚、撤销/擦除/清空后撤锚；ARKit 修正锚点
+    /// 位置超过 1 毫米时回填 model，虚线/标签/小球一起跟上，
+    /// 点钉在真实表面上不随跟踪修正滑动。
+    private func syncPointAnchors(session: ARSession) {
+        let slots = model.anchorSlots
+        let desiredKeys = Set(slots.map(\.key))
+        for (key, anchor) in pointAnchors where !desiredKeys.contains(key) {
+            session.remove(anchor: anchor)
+            pointAnchors[key] = nil
+        }
+        for slot in slots {
+            if let anchor = pointAnchors[slot.key] {
+                let column = anchor.transform.columns.3
+                let corrected = ArPoint(column.x, column.y, column.z)
+                if corrected.distance(to: slot.position) > 0.001 {
+                    model.applyAnchorPosition(key: slot.key, position: corrected)
+                }
+            } else {
+                var transform = matrix_identity_float4x4
+                transform.columns.3 = SIMD4<Float>(slot.position.x, slot.position.y, slot.position.z, 1)
+                let anchor = ARAnchor(transform: transform)
+                pointAnchors[slot.key] = anchor
+                session.add(anchor: anchor)
+            }
         }
     }
 
