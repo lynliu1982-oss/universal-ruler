@@ -1356,4 +1356,42 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(rulerLineDistanceMm(y1: 0, y2: 100, pxPerMm: 0), 0, accuracy: 0.001)
     }
 
+    func testReticleNormalPrefersPlaneAndSmooths() {
+        // 构建 41：有平面命中时圆盘法线用平面法线（瞄哪个面贴哪个
+        // 面），不用噪声大的深度梯度法线；无平面时法线逐帧平滑，
+        // 交替噪声法线下圆盘法线不跟着全幅跳。
+        let model = makeBuild31Model(mode: .length)
+        model.viewSize = CGSize(width: 400, height: 800)
+        let planeHit = HitCandidate(
+            type: .existingPlaneGeometry, position: ArPoint(0, 0, -1),
+            normal: ArPoint(0, 1, 0), planeId: UUID(), distance: 1,
+            planeCenter: nil, planeExtent: nil, planeTransform: nil
+        )
+        model.resolveReticle(
+            depthPoint: ArPoint(0, 0, -1), depthZ: 1,
+            depthNormal: ArPoint(0.7, 0.7, 0).normalized,
+            geometryHits: [planeHit], estimatedHits: [],
+            cameraPosition: ArPoint(0, 1, 0), cameraTransform: matrix_identity_float4x4,
+            project: { _ in CGPoint(x: 200, y: 400) }
+        )
+        XCTAssertEqual(model.reticle?.normal.y ?? 0, 1, accuracy: 0.001)
+
+        // 无平面：法线在两个方向间交替跳，平滑后单帧变化远小于原始跳变。
+        var lastY: Float = 1
+        var maxStep: Float = 0
+        for i in 0..<10 {
+            let n = i % 2 == 0 ? ArPoint(0, 1, 0) : ArPoint(0.6, 0.8, 0)
+            model.resolveReticle(
+                depthPoint: ArPoint(0, 0, -1), depthZ: 1, depthNormal: n,
+                geometryHits: [], estimatedHits: [],
+                cameraPosition: ArPoint(0, 1, 0), cameraTransform: matrix_identity_float4x4,
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+            let y = model.reticle?.normal.y ?? 0
+            if i > 0 { maxStep = max(maxStep, abs(y - lastY)) }
+            lastY = y
+        }
+        XCTAssertLessThan(maxStep, 0.1)
+    }
+
 }

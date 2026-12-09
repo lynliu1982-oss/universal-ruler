@@ -677,8 +677,14 @@ func planeTransform(position: ArPoint, normal: ArPoint) -> simd_float4x4 {
 /// 准星落点平滑：指数滑动平均系数；原始落点一次跳动超过
 /// kReticleSmoothingJumpMeters 算用户真的挪了手机，直接跟过去，不拖尾巴。
 /// 确认放点使用屏幕上当前显示的平滑落点。
-let kReticleSmoothingAlpha: Float = 0.6
-let kReticleSmoothingJumpMeters: Float = 0.01
+/// 构建 41（用户：准星总在颤抖、不丝滑）：alpha 0.6→0.35、跳变
+/// 门槛 1cm→6cm。深度噪声常超 1cm，旧门槛下抖动全程未平滑；
+/// 新参数小抖动被平均掉，真挪手机（单帧 >6cm）仍直接跟上。
+let kReticleSmoothingAlpha: Float = 0.35
+let kReticleSmoothingJumpMeters: Float = 0.06
+/// 圆盘法线平滑系数（构建 41）：深度梯度法线逐帧噪声大，
+/// 圆盘椭圆跟着颤；法线做指数滑动平均，圆盘才稳。
+let kReticleNormalSmoothingAlpha: Float = 0.25
 
 /// 准星落点平滑器：对每帧的命中点做指数滑动平均，杀掉屏幕抖、跳点；
 /// 手机真的挪动时（一次跳 2 厘米以上）直接跟过去，不拖尾巴。
@@ -1553,6 +1559,8 @@ final class ARMeasureModel: ObservableObject {
 
     private let measurement = ArMeasurement()
     private let smoother = ReticleSmoother()
+    /// 圆盘法线平滑状态（构建 41）。
+    private var smoothedNormal: ArPoint?
     private let stability = PlacementStability()
     /// 待定点（第一点）的平面信息：同平面门以它为准（构建 12 恢复）。
     private var pendingPlaced: PlacedPoint?
@@ -1630,7 +1638,11 @@ final class ARMeasureModel: ObservableObject {
         } ?? true
         if let depthPoint, depthMatchesPlane {
             position = depthPoint
-            surfaceNormal = depthNormal ?? plane?.normal
+            // 法线优先用平面法线（构建 41）：瞄到哪个面，圆盘就贴
+            // 哪个面；深度梯度法线逐帧噪声大，圆盘跟着颤。没有
+            // 平面命中时才用深度法线。位置仍用深度点（空白墙上
+            // 平面锚点会飘，构建 19 的教训不回退）。
+            surfaceNormal = plane?.normal ?? depthNormal
             planeID = plane?.planeId
             source = .depth
         } else if let plane {
@@ -1730,6 +1742,7 @@ final class ARMeasureModel: ObservableObject {
            previous.snapKind != snapKind || screenDistance(lastTarget, target) > 2 {
             stability.reset()
             smoother.reset()
+            smoothedNormal = nil
         }
         stability.add(point)
         // 锁定后落点就是锁定坐标，不再经过平滑（锁定点在世界坐标里不动）。
@@ -1739,11 +1752,21 @@ final class ARMeasureModel: ObservableObject {
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
         lastCameraPosition = cameraPosition
 
+        // 法线平滑（构建 41）：逐帧法线噪声让圆盘椭圆颤动，
+        // 指数滑动平均后圆盘贴面稳定；方向翻转时直接换新法线。
+        let displayNormal: ArPoint
+        if let lastNormal = smoothedNormal, simd_dot(lastNormal, normal) > 0 {
+            displayNormal = (lastNormal + kReticleNormalSmoothingAlpha * (normal - lastNormal)).normalized
+        } else {
+            displayNormal = normal
+        }
+        smoothedNormal = displayNormal
+
         reticle = ReticleState(
-            position: displayed, normal: normal, normalReliable: normalReliable,
+            position: displayed, normal: displayNormal, normalReliable: normalReliable,
             planeId: planeID, snapKind: snapKind,
             screenPoint: projected, discRatio: discScreenRatio(
-                normal: normal, viewDirection: (cameraPosition - displayed).normalized
+                normal: displayNormal, viewDirection: (cameraPosition - displayed).normalized
             ),
             source: source
         )
@@ -1776,6 +1799,7 @@ final class ARMeasureModel: ObservableObject {
 
     func clearReticle() {
         smoother.reset()
+        smoothedNormal = nil
         stability.reset()
         clearEndpointLock()
         lastTarget = nil
