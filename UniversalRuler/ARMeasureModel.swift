@@ -1609,10 +1609,10 @@ final class ARMeasureModel: ObservableObject {
     ) {
         let target = currentReticleScreenPoint()
         let plane = selectPlaceableHit(geometryHits)
-        let position: ArPoint
-        let surfaceNormal: ArPoint?
-        let planeID: UUID?
-        let source: ReticleSource
+        var position: ArPoint
+        var surfaceNormal: ArPoint?
+        var planeID: UUID?
+        var source: ReticleSource
 
         // 落点来源（构建 19）：激光雷达深度优先。深度是逐像素直接测的，
         // 不依赖视觉特征，空白墙上比平面锚点稳——平面锚点在特征少的墙上
@@ -1643,6 +1643,23 @@ final class ARMeasureModel: ObservableObject {
         } else {
             clearReticle()
             return
+        }
+
+        // 落点投影校验（构建 38）：深度落点投影回屏幕必须落在准星
+        // 中心附近。偏出 15pt 说明深度采样打到了别的表面（瞄地面、
+        // 采样打到桌沿，点就钉到桌面上），这时改用平面命中；没有
+        // 平面命中就宁可不出准星，也不把点钉到没瞄的位置。
+        if source == .depth, let projectedDepth = project(position),
+           projectedDepth.distance(to: target) > 15 {
+            if let plane {
+                position = plane.position
+                surfaceNormal = plane.normal
+                planeID = plane.planeId
+                source = .plane
+            } else {
+                clearReticle()
+                return
+            }
         }
 
         let normal = surfaceNormal ?? (cameraPosition - position).normalized

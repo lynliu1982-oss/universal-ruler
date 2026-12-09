@@ -1296,4 +1296,36 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertNil(model.pendingPoint)
     }
 
+    func testDepthPointProjectingOffReticleFallsBackToPlane() {
+        // 构建 38：瞄地面、深度采样打到桌面时，深度落点投影回屏幕
+        // 偏离准星中心，改用平面命中，不把点钉到没瞄的位置；
+        // 没有平面命中时不出准星。
+        let model = makeBuild31Model(mode: .length)
+        model.viewSize = CGSize(width: 400, height: 800)
+        let floorPoint = ArPoint(0, 0, -1.4)
+        let tablePoint = ArPoint(0, 0.75, -1)
+        let floorHit = HitCandidate(
+            type: .existingPlaneGeometry, position: floorPoint,
+            normal: ArPoint(0, 1, 0), planeId: UUID(), distance: 1.4,
+            planeCenter: floorPoint, planeExtent: ArPoint(2, 0, 2),
+            planeTransform: matrix_identity_float4x4
+        )
+        model.resolveReticle(
+            depthPoint: tablePoint, depthZ: 1.4, depthNormal: ArPoint(0, 1, 0),
+            geometryHits: [floorHit], estimatedHits: [],
+            cameraPosition: ArPoint(0, 1, 0), cameraTransform: matrix_identity_float4x4,
+            project: { $0.distance(to: tablePoint) < 0.001 ? CGPoint(x: 200, y: 300) : CGPoint(x: 200, y: 400) }
+        )
+        XCTAssertEqual(model.reticle?.source, ReticleSource.plane)
+        XCTAssertEqual(model.reticle?.position.y ?? 1, 0, accuracy: 0.0001)
+
+        model.resolveReticle(
+            depthPoint: tablePoint, depthZ: 1.4, depthNormal: ArPoint(0, 1, 0),
+            geometryHits: [], estimatedHits: [],
+            cameraPosition: ArPoint(0, 1, 0), cameraTransform: matrix_identity_float4x4,
+            project: { _ in CGPoint(x: 200, y: 300) }
+        )
+        XCTAssertNil(model.reticle)
+    }
+
 }
