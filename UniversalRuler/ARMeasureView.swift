@@ -129,7 +129,11 @@ struct ARMeasureView: View {
                             .position(disc.degreesPoint)
                     }
                 }
-                .ignoresSafeArea()
+                // 覆盖层必须和 ARView 同框（都在安全区内）：所有覆盖层
+                // 坐标都是 ARView 坐标系（project 投影、准星中心）。
+                // 构建 35 前这里 ignoresSafeArea，覆盖层变全屏坐标，
+                // 准星/虚线/标签整体上移一个导航栏高度，与 3D 端点小球
+                // 脱开——放的点看着像自己冒出来的黄点，线也连不上。
                 .allowsHitTesting(false)
             }
 
