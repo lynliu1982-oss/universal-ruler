@@ -1472,6 +1472,9 @@ struct ProtractorDiscOverlay: Identifiable, Equatable {
 enum ARMeasureMode {
     case length
     case angle
+    /// 激光测距（构建 43）：与 AR 尺共用同一套准星/落点逻辑，
+    /// 只显示手机到准星落点的距离，不放点、不成段。
+    case laser
 }
 
 final class ARMeasureModel: ObservableObject {
@@ -1511,6 +1514,9 @@ final class ARMeasureModel: ObservableObject {
     /// 准星落点超出激光雷达可靠测距范围（构建 39，用户定）：
     /// 超过 5 米提示「超出测距范围，建议 5 米以内」。
     @Published private(set) var isOutOfRange = false
+    /// 激光测距读数（构建 43）：相机到准星落点的距离（米），
+    /// 与 AR 尺同一个落点、同一套平滑/校验；无落点时 nil。
+    @Published private(set) var laserDistanceMeters: Double?
 
     /// 设置开关（构建 19）：默认开，存 UserDefaults，重启 App 后还在。
     /// 自动吸附端点：已标记端点进白圈就吸上；关掉后落点就是准星当前位置。
@@ -1776,6 +1782,7 @@ final class ARMeasureModel: ObservableObject {
         if outOfRange != isOutOfRange {
             isOutOfRange = outOfRange
         }
+        laserDistanceMeters = Double(cameraPosition.distance(to: displayed))
         // 实时长度：门开时，有待定点时用投影到待定点所在平面上的点算
         // （与最终成段一致，预览和结果不差那 2cm 内的高度误差）；
         // 门关时（构建 21）不投影，直接算两点之间的直线距离；
@@ -1805,6 +1812,7 @@ final class ARMeasureModel: ObservableObject {
         lastTarget = nil
         liveAngle = nil
         isOutOfRange = false
+        laserDistanceMeters = nil
         if reticle != nil {
             reticle = nil
             liveCurrentMeters = pendingPoint == nil ? measurement.lastSegmentMeters : nil
@@ -1901,6 +1909,8 @@ final class ARMeasureModel: ObservableObject {
     }
 
     func placePoint() {
+        // 激光测距只读距离，不放点（构建 43）。
+        guard mode != .laser else { return }
         guard let current = reticle else {
             setMessage("先对准平面或物体表面")
             return

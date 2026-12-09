@@ -27,7 +27,7 @@ struct ContentView: View {
                 .buttonStyle(.plain)
 
                 NavigationLink {
-                    LaserDistanceView()
+                    ARMeasureView(mode: .laser)
                 } label: {
                     EntryCard(
                         systemImage: "scope",

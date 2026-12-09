@@ -1394,4 +1394,26 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertLessThan(maxStep, 0.1)
     }
 
+    func testLaserModeSharesReticleAndDoesNotPlace() {
+        // 构建 43：激光测距与 AR 尺同一套准星落点，读数=相机到
+        // 落点距离；激光模式不放点。
+        let model = makeBuild31Model(mode: .laser)
+        model.viewSize = CGSize(width: 400, height: 800)
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: ArPoint(0, 0, -2), depthZ: 2,
+                depthNormal: ArPoint(0, 0, 1),
+                geometryHits: [], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertEqual(model.laserDistanceMeters ?? 0, 2, accuracy: 0.01)
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+        XCTAssertTrue(model.segments.isEmpty)
+        model.clearReticle()
+        XCTAssertNil(model.laserDistanceMeters)
+    }
+
 }

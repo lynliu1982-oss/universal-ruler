@@ -12,7 +12,6 @@
 		843B12FCDAF7C87C03B4E6A3 /* RulerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C28951688A78EA18814144C /* RulerModel.swift */; };
 		D49AFA5BEBD047A469E6A3E1 /* RulerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAD5C9D7F36260661DCBDCA6 /* RulerView.swift */; };
 		180FC31EA011C24EFE31A68C /* ARMeasureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2AB198801CF222420DBB590 /* ARMeasureView.swift */; };
-		C4BB60338E32471C9814F500 /* LaserDistanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D72A49ED52D448648318F352 /* LaserDistanceView.swift */; };
 		8C85595062C613AFA0A6D6BD /* ARMeasureModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */; };
 		BCDEA934D2501353B4C4CE9F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */; };
 		7BF890EE8BC70BE7F00C030D /* ARMeasureMathTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1977D31B435CB90F3BA482B1 /* ARMeasureMathTests.swift */; };
@@ -26,7 +25,6 @@
 		2C28951688A78EA18814144C /* RulerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RulerModel.swift; sourceTree = "<group>"; };
 		CAD5C9D7F36260661DCBDCA6 /* RulerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RulerView.swift; sourceTree = "<group>"; };
 		E2AB198801CF222420DBB590 /* ARMeasureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARMeasureView.swift; sourceTree = "<group>"; };
-		D72A49ED52D448648318F352 /* LaserDistanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaserDistanceView.swift; sourceTree = "<group>"; };
 		8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARMeasureModel.swift; sourceTree = "<group>"; };
 		3FB6BD64A997C517BC11CC6E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -47,7 +45,6 @@
 				2C28951688A78EA18814144C /* RulerModel.swift */,
 				CAD5C9D7F36260661DCBDCA6 /* RulerView.swift */,
 				E2AB198801CF222420DBB590 /* ARMeasureView.swift */,
-				D72A49ED52D448648318F352 /* LaserDistanceView.swift */,
 				8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */,
 				3FB6BD64A997C517BC11CC6E /* Info.plist */,
 				CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */,
@@ -98,7 +95,6 @@
 				843B12FCDAF7C87C03B4E6A3 /* RulerModel.swift in Sources */,
 				D49AFA5BEBD047A469E6A3E1 /* RulerView.swift in Sources */,
 				180FC31EA011C24EFE31A68C /* ARMeasureView.swift in Sources */,
-				C4BB60338E32471C9814F500 /* LaserDistanceView.swift in Sources */,
 				8C85595062C613AFA0A6D6BD /* ARMeasureModel.swift in Sources */,
 			); runOnlyForDeploymentPostprocessing = 0; };
 		8E73C075D6E886083200B394 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (
@@ -223,7 +219,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "iPhone Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -256,7 +252,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "iPhone Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -284,7 +280,7 @@
 		D84D11ADE33FF8882F956C27 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -305,7 +301,7 @@
 		3E4FBF7A95553423807E83EC /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;

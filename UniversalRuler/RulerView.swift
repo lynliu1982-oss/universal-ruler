@@ -1,3 +1,4 @@
+import UIKit
 import SwiftUI
 
 /// 直尺沿竖屏右侧长边显示。
@@ -123,7 +124,7 @@ struct RulerView: View {
 
 /// 两条可拖测量线 + 中间阴影带 + 距离读数（构建 40）。
 /// 独立子视图自带拖动状态（构建 42）：拖线只重绘本层，
-/// 不连带重绘刻度 Canvas，拖动不顿挫。读数精确到 0.1 毫米，
+/// 不连带重绘刻度 Canvas，拖动不顿挫。毫米为最小单位，
 /// 线位置连续滑动、没有毫米格的中间地带问题。
 private struct MeasurementLinesOverlay: View {
     let pxPerMm: Double
@@ -135,6 +136,10 @@ private struct MeasurementLinesOverlay: View {
     @State private var lineY2: CGFloat?
     @State private var dragStartY1: CGFloat?
     @State private var dragStartY2: CGFloat?
+    // 上次震动时的毫米刻度（构建 43）：线每经过一格毫米刻度
+    // 小震一下，手上有刻度感；毫米是最小单位。
+    @State private var lastHapticMm1: Int?
+    @State private var lastHapticMm2: Int?
 
     var body: some View {
         let width = size.width
@@ -153,11 +158,11 @@ private struct MeasurementLinesOverlay: View {
                 .position(x: width / 2, y: (y1 + y2) / 2)
                 .allowsHitTesting(false)
 
-            // 距离读数：毫米一位小数为主，厘米/英寸同显，固定在顶部。
+            // 距离读数：毫米整数为主（最小单位），厘米/英寸同显，固定在顶部。
             VStack(spacing: 2) {
-                Text(String(format: "%.1f 毫米", distanceMm))
+                Text(String(format: "%.0f 毫米", distanceMm))
                     .font(.system(size: 22, weight: .bold))
-                Text(String(format: "%.2f 厘米 · %.2f 英寸", distanceMm / 10, distanceMm / 25.4))
+                Text(String(format: "%.1f 厘米 · %.2f 英寸", distanceMm / 10, distanceMm / 25.4))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
