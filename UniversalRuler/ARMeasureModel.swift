@@ -1394,6 +1394,16 @@ struct SegmentLineOverlay: Identifiable, Equatable {
     let to: CGPoint
 }
 
+/// 端点圆点（构建 37）：和虚线同一层 2D 覆盖层、同一份投影坐标，
+/// 每帧由 coordinator 填入。此前端点是 3D 小球、虚线是 2D 覆盖层，
+/// 两路渲染帧时序差一帧，手机一动黄点就和线端分开一小截。
+struct EndpointDotOverlay: Identifiable, Equatable {
+    let id: String
+    let point: CGPoint
+    /// 待定点画琥珀大点，已完成线段端点画白点。
+    let isPending: Bool
+}
+
 // MARK: 量角器圆盘（构建 28）
 
 /// 量角器圆盘的平面基：两条边张成的平面法线 = 两边叉乘；
@@ -1468,6 +1478,8 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var reticle: ReticleState?
     /// 屏幕上线段的虚线（每段两个投影端点 + 待定段），coordinator 每帧填入。
     @Published private(set) var segmentLines: [SegmentLineOverlay] = []
+    /// 端点圆点（与虚线同层同坐标，构建 37），coordinator 每帧填入。
+    @Published private(set) var endpointDots: [EndpointDotOverlay] = []
     @Published private(set) var segments: [ArSegment] = []
     @Published private(set) var pendingPoint: ArPoint?
     /// 量角模式当前这个角已完成的段数（构建 33）：满 2 段（一个角）
@@ -2186,6 +2198,13 @@ final class ARMeasureModel: ObservableObject {
     func setSegmentLines(_ lines: [SegmentLineOverlay]) {
         if lines != segmentLines {
             segmentLines = lines
+        }
+    }
+
+    /// 端点圆点（coordinator 每帧投影后填入，构建 37）。
+    func setEndpointDots(_ dots: [EndpointDotOverlay]) {
+        if dots != endpointDots {
+            endpointDots = dots
         }
     }
 

@@ -68,6 +68,21 @@ struct ARMeasureView: View {
                         .stroke(.yellow, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [7, 5]))
                     }
 
+                    // 端点圆点（构建 37）：与虚线同层同坐标，待定点
+                    // 琥珀大点、已完成端点白点，永远压在线端上。
+                    ForEach(model.endpointDots) { dot in
+                        Circle()
+                            .fill(dot.isPending
+                                ? Color(red: 0.95, green: 0.65, blue: 0.1)
+                                : Color.white)
+                            .overlay(
+                                Circle().stroke(.black.opacity(0.25), lineWidth: 1)
+                            )
+                            .frame(width: dot.isPending ? 14 : 10,
+                                   height: dot.isPending ? 14 : 10)
+                            .position(dot.point)
+                    }
+
                     // 距离 / 面积标签：用户线段用白底黑字药丸贴在线上，
                     // 补边 / 自动识别的图形仍用深底彩字。
                     ForEach(model.labelOverlays) { overlay in
@@ -953,7 +968,16 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         // 用户：点跑屏幕外也要有线）。标签贴在裁剪后线段的中点。
         var lines: [SegmentLineOverlay] = []
         var overlays: [LabelOverlay] = []
+        // 端点圆点与虚线同层同投影（构建 37），不再用 3D 小球，
+        // 免得两路渲染差一帧、点和线端分开。
+        var dots: [EndpointDotOverlay] = []
         for segment in model.segments {
+            if let point = projectIfVisible(arView: arView, world: segment.from) {
+                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-from", point: point, isPending: false))
+            }
+            if let point = projectIfVisible(arView: arView, world: segment.to) {
+                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-to", point: point, isPending: false))
+            }
             if let (from, to) = clippedScreenSegment(arView: arView, from: segment.from, to: segment.to) {
                 lines.append(SegmentLineOverlay(id: "seg-\(segment.id)", from: from, to: to))
                 overlays.append(LabelOverlay(
@@ -983,7 +1007,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 tint: .white
             ))
         }
+        if let pending = model.pendingPoint,
+           let point = projectIfVisible(arView: arView, world: pending) {
+            dots.append(EndpointDotOverlay(id: "pending", point: point, isPending: true))
+        }
         model.setSegmentLines(lines)
+        model.setEndpointDots(dots)
         for shape in model.activeShapes {
             if let point = projectIfVisible(arView: arView, world: shape.center) {
                 overlays.append(LabelOverlay(
@@ -1192,25 +1221,19 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             child.removeFromParent()
         }
 
-        let white = UnlitMaterial(color: .white)
         let amber = UnlitMaterial(color: UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1))
         // 自动识别的矩形（青）/ 圆形（紫），与用户白线、琥珀补边区分开。
         let cyan = UnlitMaterial(color: UIColor(red: 0.2, green: 0.75, blue: 1.0, alpha: 1))
         let purple = UnlitMaterial(color: UIColor(red: 0.65, green: 0.45, blue: 1.0, alpha: 1))
 
-        // 用户线段改画屏幕虚线（SwiftUI 覆盖层，黄色细虚线），
-        // 3D 里只留端点小球。
-        for segment in model.segments {
-            rootAnchor.addChild(sphereEntity(at: segment.from, radius: 0.006, material: white))
-            rootAnchor.addChild(sphereEntity(at: segment.to, radius: 0.006, material: white))
-        }
+        // 用户线段与端点圆点都画在 SwiftUI 覆盖层（构建 37）：
+        // 虚线黄色细虚线、端点圆点同层同坐标。3D 里只留补边与
+        // 自动识别图形。此前端点是 3D 小球，与 2D 虚线差一帧，
+        // 手机一动黄点就和线端分开。
         for shape in model.activeShapes {
             for edge in shape.missingEdges {
                 rootAnchor.addChild(lineEntity(from: edge.from, to: edge.to, material: amber))
             }
-        }
-        if let pending = model.pendingPoint {
-            rootAnchor.addChild(sphereEntity(at: pending, radius: 0.008, material: amber))
         }
         if let rect = model.detectedRectangle {
             for i in rect.corners.indices {
@@ -1311,6 +1334,18 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 cg.strokePath()
             }
             cg.setLineDash(phase: 0, lengths: [])
+            // 端点圆点：与屏幕覆盖层同一份坐标（构建 37）。
+            for dot in model.endpointDots {
+                let radius = (dot.isPending ? 7 : 5) * scale
+                cg.setFillColor(dot.isPending
+                    ? UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1).cgColor
+                    : UIColor.white.cgColor)
+                cg.fillEllipse(in: CGRect(
+                    x: dot.point.x * scale - radius,
+                    y: dot.point.y * scale - radius,
+                    width: radius * 2, height: radius * 2
+                ))
+            }
             // 药丸标签：白底黑字（用户线段）/ 深底彩字（补边与自动识别）。
             for overlay in model.labelOverlays {
                 drawPillLabel(
