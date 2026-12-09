@@ -1348,4 +1348,12 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertFalse(model.isOutOfRange)
     }
 
+    func testRulerLineDistanceMm() {
+        // 构建 40：两条测量线点数差 / 每毫米点数 = 距离毫米，
+        // 与上下顺序无关；pxPerMm 异常时返回 0 不崩。
+        XCTAssertEqual(rulerLineDistanceMm(y1: 100, y2: 100 + 6.04 * 24, pxPerMm: 6.04), 24, accuracy: 0.001)
+        XCTAssertEqual(rulerLineDistanceMm(y1: 300, y2: 100, pxPerMm: 5), 40, accuracy: 0.001)
+        XCTAssertEqual(rulerLineDistanceMm(y1: 0, y2: 100, pxPerMm: 0), 0, accuracy: 0.001)
+    }
+
 }

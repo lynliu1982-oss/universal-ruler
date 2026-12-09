@@ -108,6 +108,12 @@ func pxPerMmFromPpi(_ ppi: Double, scale: Double) -> Double {
     return (ppi / scale) / 25.4
 }
 
+/// 两条测量线之间的距离（毫米）：屏幕点数差 / 每毫米点数（构建 40）。
+func rulerLineDistanceMm(y1: CGFloat, y2: CGFloat, pxPerMm: Double) -> Double {
+    guard pxPerMm > 0 else { return 0 }
+    return Double(abs(y2 - y1)) / pxPerMm
+}
+
 /// 当前设备的型号标识（`utsname.machine`，如 `iPhone17,2`）。
 func currentMachineIdentifier() -> String? {
     var systemInfo = utsname()

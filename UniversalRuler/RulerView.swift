@@ -6,6 +6,12 @@ struct RulerView: View {
     @StateObject private var model = RulerModel()
     @State private var unit: RulerUnit = .cm
     @State private var previewPxPerMm: Double?
+    /// 两条测量线的位置（构建 40）：拖动对齐实物两端，中间距离
+    /// 实时显示。nil 时用默认位置（屏高 35% / 60%）。
+    @State private var lineY1: CGFloat?
+    @State private var lineY2: CGFloat?
+    @State private var dragStartY1: CGFloat?
+    @State private var dragStartY2: CGFloat?
 
     private var pxPerMm: Double {
         previewPxPerMm ?? model.calibration.pxPerMm
@@ -13,6 +19,7 @@ struct RulerView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            ZStack {
             HStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -98,6 +105,11 @@ struct RulerView: View {
                     .background(Color.white)
                     .border(Color.black, width: 1)
             }
+
+            // 两条测量线（构建 40）：横贯全屏，拖动对齐实物两端，
+            // 两线之间阴影带 + 距离读数（厘米/英寸同显）。
+            measurementLines(geometry: geometry)
+            }
         }
         // 全屏尺（构建 29）：藏导航栏 + 藏状态栏 + 忽略全部安全区，
         // 刻度从屏幕最顶用到最底；返回按钮在设置区顶部。
@@ -105,6 +117,77 @@ struct RulerView: View {
         .statusBar(hidden: true)
         .ignoresSafeArea()
         .environment(\.layoutDirection, .leftToRight)
+    }
+
+    /// 两条可拖测量线 + 中间阴影带 + 距离读数（构建 40）。
+    @ViewBuilder
+    private func measurementLines(geometry: GeometryProxy) -> some View {
+        let height = geometry.size.height
+        let width = geometry.size.width
+        let minY = geometry.safeAreaInsets.top + 8
+        let maxY = height - geometry.safeAreaInsets.bottom - 8
+        let y1 = min(max(lineY1 ?? height * 0.35, minY), maxY)
+        let y2 = min(max(lineY2 ?? height * 0.60, minY), maxY)
+        let distanceMm = rulerLineDistanceMm(y1: y1, y2: y2, pxPerMm: pxPerMm)
+
+        // 两线之间的阴影带。
+        Rectangle()
+            .fill(Color.black.opacity(0.08))
+            .frame(width: width, height: abs(y2 - y1))
+            .position(x: width / 2, y: (y1 + y2) / 2)
+            .allowsHitTesting(false)
+
+        // 距离读数：厘米 + 英寸同显，固定在顶部。
+        VStack(spacing: 2) {
+            Text(String(format: "%.2f 厘米", distanceMm / 10))
+                .font(.system(size: 22, weight: .bold))
+            Text(String(format: "%.2f 英寸", distanceMm / 25.4))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.black.opacity(0.15), lineWidth: 1))
+        .position(x: max(90, (width - 110) / 2), y: minY + 42)
+        .allowsHitTesting(false)
+
+        measurementLine(y: y1, width: width) { translation in
+            if dragStartY1 == nil { dragStartY1 = y1 }
+            lineY1 = min(max((dragStartY1 ?? y1) + translation, minY), maxY)
+        } onEnded: {
+            dragStartY1 = nil
+        }
+        measurementLine(y: y2, width: width) { translation in
+            if dragStartY2 == nil { dragStartY2 = y2 }
+            lineY2 = min(max((dragStartY2 ?? y2) + translation, minY), maxY)
+        } onEnded: {
+            dragStartY2 = nil
+        }
+    }
+
+    /// 一条测量线：横线 + 中间圆点把手，整条 44pt 高区域可拖。
+    private func measurementLine(
+        y: CGFloat, width: CGFloat,
+        onDrag: @escaping (CGFloat) -> Void,
+        onEnded: @escaping () -> Void
+    ) -> some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.black)
+                .frame(width: width, height: 2)
+            Circle()
+                .fill(Color.black)
+                .frame(width: 16, height: 16)
+        }
+        .frame(width: width, height: 44)
+        .contentShape(Rectangle())
+        .position(x: width / 2, y: y)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { onDrag($0.translation.height) }
+                .onEnded { _ in onEnded() }
+        )
     }
 }
 
