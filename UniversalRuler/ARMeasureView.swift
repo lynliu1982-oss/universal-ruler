@@ -50,12 +50,12 @@ struct ARMeasureView: View {
                             Circle()
                                 .fill(.green)
                                 .frame(width: 10, height: 10)
-                                .position(reticle.screenPoint)
+                                .position(model.currentReticleScreenPoint())
                         } else {
                             Circle()
                                 .fill(.white)
                                 .frame(width: 6, height: 6)
-                                .position(reticle.screenPoint)
+                                .position(model.currentReticleScreenPoint())
                         }
                     }
 
@@ -1033,7 +1033,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if let pending = model.pendingPoint, let reticle = model.reticle,
            let (from, to) = clippedScreenSegment(
                arView: arView, from: pending, to: reticle.position,
-               toScreenPoint: reticle.screenPoint
+               toScreenPoint: model.currentReticleScreenPoint()
            ) {
             lines.append(SegmentLineOverlay(id: "pending", from: from, to: to))
             overlays.append(LabelOverlay(

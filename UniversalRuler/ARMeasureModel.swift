@@ -1689,8 +1689,8 @@ final class ARMeasureModel: ObservableObject {
         // 的显示兜底，不可靠——不能拿它去判定同平面（构建 12）。
         let normalReliable = surfaceNormal != nil
         // 端点吸附（构建 31）：吸附目标只剩用户自己标过的点。
-        // 白圈规则——已标记端点投影进白圈（60pt）就吸上并锁定；锁住后
-        // 小幅手抖不掉，只有往外拖出解锁半径（75pt）才松开；松开后
+        // 白圈规则——已标记端点投影进圆心 12pt 就吸上并锁定；锁住后
+        // 小幅手抖不掉，只有往外拖出解锁半径 18pt 才松开；松开后
         // 挪回圈内重新吸上。拖动准星时每帧重新判定。
         // 设置开关：关掉自动吸附端点后，落点就是准星当前位置，不吸端点。
         var point = position
@@ -1705,7 +1705,7 @@ final class ARMeasureModel: ObservableObject {
                     lockedEndpointScreenPoint = nil
                 }
             }
-            // 锁住时先看还出没出解锁半径：75pt 内保住锁，手抖不掉；
+            // 锁住时先看还出没出解锁半径：18pt 内保住锁，手抖不掉；
             // 拖出去了才松开，再看圈内有没有别的端点。
             if let locked = lockedEndpoint, let lockedScreen = lockedEndpointScreenPoint,
                lockedScreen.distance(to: target) <= kEndpointSnapExitRadiusPoints {
@@ -1714,7 +1714,7 @@ final class ARMeasureModel: ObservableObject {
             } else {
                 lockedEndpoint = nil
                 lockedEndpointScreenPoint = nil
-                // 圈内最近的已标记端点（投影进白圈 60pt 才算进圈）。
+                // 最近的已标记端点（投影进圆心 12pt 才算进圈）。
                 var nearest: ArPoint?
                 var nearestScreen: CGPoint?
                 var nearestDist = kEndpointSnapRadiusPoints
