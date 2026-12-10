@@ -1636,17 +1636,11 @@ final class ARMeasureModel: ObservableObject {
         // 会飘，截图里“平面”来源 + 稳定门永远过不去就是这么来的。
         // 深度与平面差 2cm 以内才认（差多了说明深度打到了前景东西上，
         // 用平面）；深度法线拿不到时借平面法线（同一面，深度已对上）。
-        let depthMatchesPlane = plane.map {
-            depthAgreesWithHit(
-                hitDistance: forwardDepth($0.position, cameraTransform: cameraTransform),
-                depth: depthZ, tolerance: 0.02
-            )
-        } ?? true
-        // 激光测距（构建 44）：瞄的前景物体就是目标，深度永远
-        // 优先——瞄 30 厘米的物体、后面平面在 80 厘米，深度与
-        // 平面差得多恰恰说明瞄中了前景，不能反过来用平面读数。
-        // AR 尺/量角器保持原规则（放点要落在平面上）。
-        if let depthPoint, depthMatchesPlane || mode == .laser {
+        // 瞄哪定哪（构建 45，用户定）：所有模式深度永远优先。
+        // 瞄 30 厘米的物体、后面平面在 80 厘米，深度与平面差得
+        // 多恰恰说明瞄中了前景，不能反过来定到后面平面上。
+        // 采样打偏到别的表面由下面的投影校验（构建 38）兜底。
+        if let depthPoint {
             position = depthPoint
             // 法线优先用平面法线（构建 41）：瞄到哪个面，圆盘就贴
             // 哪个面；深度梯度法线逐帧噪声大，圆盘跟着颤。没有

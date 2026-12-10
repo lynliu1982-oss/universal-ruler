@@ -721,7 +721,8 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
     func testResolveReticleFallsBackToPlaneWhenDepthDisagrees() {
-        // 深度打到了前景东西上（离墙 50cm），用平面，不用深度。
+        // 构建 45 瞄哪定哪：深度打到前景（离墙 50cm）就定前景，
+        // 不再退到后面平面。
         let model = ARMeasureModel()
         model.viewSize = CGSize(width: 400, height: 800)
         let planeHit = HitCandidate(
@@ -737,8 +738,8 @@ final class ARMeasureMathTests: XCTestCase {
                 project: { _ in CGPoint(x: 200, y: 400) }
             )
         }
-        XCTAssertEqual(model.reticle?.source, .plane)
-        XCTAssertEqual(model.reticle?.position.z ?? 0, -1, accuracy: 0.005)
+        XCTAssertEqual(model.reticle?.source, .depth)
+        XCTAssertEqual(model.reticle?.position.z ?? 0, -0.5, accuracy: 0.005)
     }
 
     func testPlacementStabilityMedianThreeCentimeters() {
