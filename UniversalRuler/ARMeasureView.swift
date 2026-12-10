@@ -47,10 +47,12 @@ struct ARMeasureView: View {
                             .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
                             .position(model.currentReticleScreenPoint())
                         if reticle.snapKind != .none {
+                            // 吸附时绿点画在被吸端点上（构建 47）：
+                            // 点钉盘心会看不见吸到哪，吸附等于没了。
                             Circle()
                                 .fill(.green)
                                 .frame(width: 10, height: 10)
-                                .position(model.currentReticleScreenPoint())
+                                .position(reticle.screenPoint)
                         } else {
                             Circle()
                                 .fill(.white)
@@ -1033,7 +1035,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if let pending = model.pendingPoint, let reticle = model.reticle,
            let (from, to) = clippedScreenSegment(
                arView: arView, from: pending, to: reticle.position,
-               toScreenPoint: model.currentReticleScreenPoint()
+               toScreenPoint: reticle.snapKind != .none ? reticle.screenPoint : model.currentReticleScreenPoint()
            ) {
             lines.append(SegmentLineOverlay(id: "pending", from: from, to: to))
             overlays.append(LabelOverlay(
