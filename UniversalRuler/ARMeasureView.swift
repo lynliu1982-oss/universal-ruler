@@ -856,10 +856,13 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let cameraPosition = SIMD3<Float>(camera.transform.columns.3.x, camera.transform.columns.3.y, camera.transform.columns.3.z)
         autoDetectQueue.async { [weak self] in
             guard let self else { return }
-            let request = VNDetectContoursRequest()
-            request.detectsDarkOnLight = darkOnLight
-            try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
+            // 两种极性每轮都扫（构建 52）：以前轮流扫，一轮有候选
+            // 一轮空，空的那轮把停留计时清零，永远凑不满 0.5 秒。
             var candidates: [AutoCircleCandidate] = []
+            for polarity in [true, false] {
+            let request = VNDetectContoursRequest()
+            request.detectsDarkOnLight = polarity
+            try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
             if let observation = request.results?.first {
                 // 全部轮廓（构建 51）：圆常是子轮廓，只看顶层会漏。
                 var allContours: [VNContour] = []
@@ -926,6 +929,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                         source: allDepth ? .depth : .plane
                     ))
                 }
+            }
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
