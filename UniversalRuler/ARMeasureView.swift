@@ -97,6 +97,9 @@ struct ARMeasureView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(light ? Color.white.opacity(0.92) : .black.opacity(0.55), in: Capsule())
+                            // 拉线时显数牌 70% 透明（构建 49，用户建议），
+                            // 选点完成成段后实体显示。
+                            .opacity(overlay.id == "pending" ? 0.7 : 1)
                             .position(overlay.point)
                     }
 
