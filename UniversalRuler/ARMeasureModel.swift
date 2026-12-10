@@ -1257,27 +1257,104 @@ func isValidCircleFit(_ fit: CircleFit, points: [CGPoint]) -> Bool {
     return true
 }
 
-/// 圆心 + 圆周点量圆：圆周点先投影到过圆心、法线为 normal 的平面上，
-/// 取面内到圆心的平均距离为半径。要求：直径 ≥5cm；每个圆周点到
-/// 平面的距离 ≤2cm（沿用同平面容差）；每个面内半径与平均半径差
-/// ≤ max(10%, 2cm)，否则不是圆、是椭圆或抖出来的。
-func measureCircle3D(center: ArPoint, rimPoints: [ArPoint], normal: ArPoint) -> (radius: Float, area: Double)? {
-    guard rimPoints.count >= 3 else { return nil }
-    let n = normal.normalized
-    var radii: [Float] = []
-    for p in rimPoints {
-        let offset = p - center
-        let perp = simd_dot(offset, n)
-        guard abs(perp) <= 0.03 else { return nil }
-        let inPlane = offset - perp * n
-        radii.append(simd_length(inPlane))
+/// 圆周点量圆（构建 53 重做）：不取圆心深度（杯口圆心是空的，
+/// 深度会打到杯底），只用圆周上多个三维点反算圆心和半径。
+/// 步骤：拟合平面（协方差最小特征向量为法线）→ 投影到平面 →
+/// 平面内最小二乘拟圆 → 剔除残差大的异常点后重拟一次。
+/// 要求：有效点 ≥8、角度覆盖最大间隔 ≤150°、直径 ≥3cm、
+/// 残差 RMS ≤ max(1cm, 半径 10%)。
+func measureCircle3D(rimPoints: [ArPoint]) -> (center: ArPoint, radius: Float, normal: ArPoint, area: Double)? {
+    guard rimPoints.count >= 8 else { return nil }
+    var points = rimPoints
+    for pass in 0..<2 {
+        guard let fit = fitCircleOnPlane(points) else { return nil }
+        if pass == 1 || fit.residuals.allSatisfy({ $0 <= max(0.02, 0.2 * fit.radius) }) {
+            guard fit.radius * 2 >= 0.03,
+                  fit.rms <= max(0.01, 0.10 * fit.radius),
+                  fit.maxAngleGapDegrees <= 150 else { return nil }
+            return (fit.center, fit.radius, fit.normal, Double.pi * Double(fit.radius * fit.radius))
+        }
+        // 剔除异常点（深度打到背景/杯壁的点）后重拟。
+        let kept = zip(points, fit.residuals).filter { $0.1 <= max(0.02, 0.2 * fit.radius) }.map(\.0)
+        guard kept.count >= 8, kept.count < points.count else { return nil }
+        points = kept
     }
-    let mean = radii.reduce(0, +) / Float(radii.count)
-    guard mean * 2 >= 0.03 else { return nil } // 圆测量小圆也量（构建 51）
-    for r in radii {
-        guard abs(r - mean) <= max(0.15 * mean, 0.03) else { return nil }
+    return nil
+}
+
+/// 平面 + 圆拟合：返回圆心、半径、法线、每点残差、RMS、角度最大间隔。
+func fitCircleOnPlane(_ points: [ArPoint]) -> (center: ArPoint, radius: Float, normal: ArPoint, residuals: [Float], rms: Float, maxAngleGapDegrees: Float)? {
+    let n = Float(points.count)
+    let centroid = points.reduce(ArPoint.zero, +) / n
+    var cov = [[Float]](repeating: [Float](repeating: 0, count: 3), count: 3)
+    for p in points {
+        let d = [p.x - centroid.x, p.y - centroid.y, p.z - centroid.z]
+        for i in 0..<3 { for j in 0..<3 { cov[i][j] += d[i] * d[j] } }
     }
-    return (mean, Double.pi * Double(mean * mean))
+    guard let normal = smallestEigenvector(cov) else { return nil }
+    // 平面内正交基。
+    let helper: ArPoint = abs(normal.y) < 0.9 ? ArPoint(0, 1, 0) : ArPoint(1, 0, 0)
+    let u = simd_cross(helper, normal).normalized
+    let v = simd_cross(normal, u).normalized
+    let planePoints = points.map { p -> CGPoint in
+        let d = p - centroid
+        return CGPoint(x: CGFloat(simd_dot(d, u)), y: CGFloat(simd_dot(d, v)))
+    }
+    guard let circle = fitCircle2D(points: planePoints) else { return nil }
+    let center = centroid + u * Float(circle.center.x) + v * Float(circle.center.y)
+    let radius = Float(circle.radius)
+    var residuals: [Float] = []
+    var angles: [Float] = []
+    for (i, p) in points.enumerated() {
+        let d = p - center
+        let inPlane = d - simd_dot(d, normal) * normal
+        residuals.append(abs(simd_length(inPlane) - radius))
+        angles.append(atan2(Float(planePoints[i].y) - Float(circle.center.y),
+                            Float(planePoints[i].x) - Float(circle.center.x)))
+    }
+    let rms = sqrt(residuals.reduce(0) { $0 + $1 * $1 } / n)
+    angles.sort()
+    var maxGap: Float = 0
+    for i in angles.indices {
+        let next = i + 1 < angles.count ? angles[i + 1] : angles[0] + 2 * .pi
+        maxGap = max(maxGap, next - angles[i])
+    }
+    return (center, radius, normal, residuals, rms, maxGap * 180 / .pi)
+}
+
+/// 对称 3×3 矩阵最小特征值对应的特征向量（Jacobi 迭代）。
+func smallestEigenvector(_ input: [[Float]]) -> ArPoint? {
+    var a = input
+    var vecs: [[Float]] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    for _ in 0..<50 {
+        // 找最大非对角元。
+        var p = 0, q = 1
+        var maxOff: Float = abs(a[0][1])
+        if abs(a[0][2]) > maxOff { p = 0; q = 2; maxOff = abs(a[0][2]) }
+        if abs(a[1][2]) > maxOff { p = 1; q = 2; maxOff = abs(a[1][2]) }
+        if maxOff < 1e-12 { break }
+        let theta = 0.5 * atan2(2 * a[p][q], a[q][q] - a[p][p])
+        let c = cos(theta), s = sin(theta)
+        for k in 0..<3 {
+            let akp = a[k][p], akq = a[k][q]
+            a[k][p] = c * akp - s * akq
+            a[k][q] = s * akp + c * akq
+        }
+        for k in 0..<3 {
+            let apk = a[p][k], aqk = a[q][k]
+            a[p][k] = c * apk - s * aqk
+            a[q][k] = s * apk + c * aqk
+        }
+        for k in 0..<3 {
+            let vkp = vecs[k][p], vkq = vecs[k][q]
+            vecs[k][p] = c * vkp - s * vkq
+            vecs[k][q] = s * vkp + c * vkq
+        }
+    }
+    var minIndex = 0
+    for i in 1..<3 where a[i][i] < a[minIndex][minIndex] { minIndex = i }
+    let v = ArPoint(vecs[0][minIndex], vecs[1][minIndex], vecs[2][minIndex])
+    return simd_length(v) > 1e-9 ? v.normalized : nil
 }
 
 /// 屏幕点在多边形内吗（射线法；落在边界上也算在内）。纯函数，可测试。
@@ -1585,6 +1662,7 @@ final class ARMeasureModel: ObservableObject {
     /// 自动识别的停留计时（矩形 / 圆形各一个）。
     private var rectangleDwell = AutoDetectDwell()
     private var circleDwell = AutoDetectDwell()
+    private var circleLastSeenAt: TimeInterval = 0
     /// 已锁定的端点吸附（三维坐标锁定，手机挪动时只重投影，不重新算）
     /// + 它当前的屏幕位置（每帧由 resolveReticle 重投影）。
     private var lockedEndpoint: ArPoint?
@@ -2220,14 +2298,18 @@ final class ARMeasureModel: ObservableObject {
         // 量角模式不自动识别圆形（构建 33）：不自动出现圆心点。
         // 圆测量模式（构建 50）与长度模式都识别。
         guard mode == .length || mode == .circle, !isEraseMode, let candidate,
-              let measured = measureCircle3D(center: candidate.center, rimPoints: candidate.rimPoints, normal: candidate.normal) else {
+              let measured = measureCircle3D(rimPoints: candidate.rimPoints) else {
+            // 短暂丢帧容忍（构建 53）：已显示的圆保留 0.25 秒，
+            // 偶尔一帧没认出不闪退、不清停留计时。
+            if detectedCircle != nil, now - circleLastSeenAt <= 0.25 { return }
             circleDwell.reset()
             hideAutoCircle()
             return
         }
+        circleLastSeenAt = now
         let circle = DetectedCircle(
-            center: candidate.center, radius: measured.radius,
-            normal: candidate.normal, source: candidate.source
+            center: measured.center, radius: measured.radius,
+            normal: measured.normal, source: candidate.source
         )
         if circleDwell.currentKey != circle.dwellKey {
             hideAutoCircle()

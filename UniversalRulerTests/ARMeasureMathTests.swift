@@ -473,19 +473,19 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(fit.center.y, 200, accuracy: 2)
         XCTAssertEqual(fit.radius, 100, accuracy: 2)
 
-        // 三维：桌面上直径 20cm 的圆（圆心 + 4 个圆周点，水平面）。
-        let center = SIMD3<Float>(0, 0.9, -0.6)
-        let rim: [ArPoint] = [
-            SIMD3<Float>(0.1, 0.9, -0.6),
-            SIMD3<Float>(0, 0.9, -0.5),
-            SIMD3<Float>(-0.1, 0.9, -0.6),
-            SIMD3<Float>(0, 0.9, -0.7),
-        ]
-        guard let measured = measureCircle3D(center: center, rimPoints: rim, normal: SIMD3<Float>(0, 1, 0)) else {
+        // 三维（构建 53）：只用圆周点反算。直径 20cm、平面倾斜的圆，
+        // 16 个圆周点，圆心应反算回 (0, 0.9, -0.6)。
+        let rim: [ArPoint] = (0..<16).map { i in
+            let a = Float(i) / 16 * 2 * Float.pi
+            return SIMD3<Float>(0.1 * cos(a), 0.9 + 0.05 * sin(a), -0.6 + 0.0866 * sin(a))
+        }
+        guard let measured = measureCircle3D(rimPoints: rim) else {
             return XCTFail("应量出圆")
         }
-        XCTAssertEqual(measured.radius, 0.1, accuracy: 0.001)
-        XCTAssertEqual(measured.area, Double.pi * 0.01, accuracy: 0.001)
+        XCTAssertEqual(measured.radius, 0.1, accuracy: 0.002)
+        XCTAssertEqual(measured.center.x, 0, accuracy: 0.002)
+        XCTAssertEqual(measured.center.y, 0.9, accuracy: 0.002)
+        XCTAssertEqual(measured.center.z, -0.6, accuracy: 0.002)
     }
 
     func testFitCircleRejectsLine() {
@@ -508,27 +508,25 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
     func testCircleTooSmall() {
-        // 直径 2cm（<3cm，构建 51 放宽）→ 不认。
-        let center = SIMD3<Float>(0, 0.9, -0.6)
-        let rim: [ArPoint] = [
-            SIMD3<Float>(0.01, 0.9, -0.6),
-            SIMD3<Float>(0, 0.9, -0.59),
-            SIMD3<Float>(-0.01, 0.9, -0.6),
-            SIMD3<Float>(0, 0.9, -0.61),
-        ]
-        XCTAssertNil(measureCircle3D(center: center, rimPoints: rim, normal: SIMD3<Float>(0, 1, 0)))
+        // 直径 2cm（<3cm）→ 不认。
+        let rim: [ArPoint] = (0..<16).map { i in
+            let a = Float(i) / 16 * 2 * Float.pi
+            return SIMD3<Float>(0.01 * cos(a), 0.9, -0.6 + 0.01 * sin(a))
+        }
+        XCTAssertNil(measureCircle3D(rimPoints: rim))
     }
 
-    func testCircleRejectsNonCoplanarRim() {
-        // 一个圆周点抬高 5cm（离面容差 2cm）→ 不认。
-        let center = SIMD3<Float>(0, 0.9, -0.6)
-        let rim: [ArPoint] = [
-            SIMD3<Float>(0.1, 0.9, -0.6),
-            SIMD3<Float>(0, 0.9, -0.5),
-            SIMD3<Float>(-0.1, 0.9, -0.6),
-            SIMD3<Float>(0, 0.95, -0.7),
-        ]
-        XCTAssertNil(measureCircle3D(center: center, rimPoints: rim, normal: SIMD3<Float>(0, 1, 0)))
+    func testCircleDropsOutlierRimPoint() {
+        // 一个圆周点深度打飞（抬高 10cm）→ 剔除后仍量出。
+        var rim: [ArPoint] = (0..<16).map { i in
+            let a = Float(i) / 16 * 2 * Float.pi
+            return SIMD3<Float>(0.1 * cos(a), 0.9, -0.6 + 0.1 * sin(a))
+        }
+        rim[0].y += 0.10
+        guard let measured = measureCircle3D(rimPoints: rim) else {
+            return XCTFail("剔除异常点后应量出圆")
+        }
+        XCTAssertEqual(measured.radius, 0.1, accuracy: 0.005)
     }
 
     // MARK: 自动识别：停留计时 + 多边形

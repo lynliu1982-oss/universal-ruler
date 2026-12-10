@@ -887,46 +887,27 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     }
                     guard let fit = fitCircle2D(points: screenPoints),
                           isValidCircleFit(fit, points: screenPoints) else { continue }
-                    // 圆心 + 4 个圆周点（0°/90°/180°/270°）取三维点。
-                    let angles: [CGFloat] = [0, .pi / 2, .pi, 3 * .pi / 2]
-                    let screenSamples = [fit.center] + angles.map { angle in
-                        CGPoint(x: fit.center.x + fit.radius * cos(angle),
-                                y: fit.center.y + fit.radius * sin(angle))
-                    }
-                    var worldPoints: [ArPoint] = []
-                    var allDepth = true
-                    var valid = true
-                    for sample in screenSamples {
-                        guard let resolved = resolveSurfacePoint(
-                            screenPoint: sample, viewSize: size, displayTransform: displayTransform,
+                    // 圆周采样（构建 53）：直接拿轮廓点降采样到 32 个，
+                    // 逐个查深度；不取圆心深度（杯口圆心是空的）。
+                    // 只收深度点，平面兜底的点会把圆周拉到桌面上，不要。
+                    let rimStride = max(1, screenPoints.count / 32)
+                    var rimPoints: [ArPoint] = []
+                    var rimIndex = 0
+                    while rimIndex < screenPoints.count {
+                        if let resolved = resolveSurfacePoint(
+                            screenPoint: screenPoints[rimIndex], viewSize: size, displayTransform: displayTransform,
                             depthData: depthData, camera: camera, plane: plane, orientation: orientation
-                        ) else { valid = false; break }
-                        if resolved.source != .depth { allDepth = false }
-                        worldPoints.append(resolved.point)
+                        ), resolved.source == .depth {
+                            rimPoints.append(resolved.point)
+                        }
+                        rimIndex += rimStride
                     }
-                    guard valid, worldPoints.count == 5 else { continue }
-                    let center = worldPoints[0]
-                    let rim = Array(worldPoints[1...])
-                    // 法线：圆心像素的深度梯度法线优先；拿不到用平面法线；
-                    // 再拿不到用圆周点自己拟（两条圆周向量叉积）；都没有就跳过。
-                    let normal: ArPoint?
-                    if let depthNormal = self.circleDepthNormal(
-                        centerScreenPoint: screenSamples[0], viewSize: size,
-                        displayTransform: displayTransform, depthData: depthData, camera: camera,
-                        cameraPosition: cameraPosition
-                    ) {
-                        normal = depthNormal
-                    } else if let planeNormal = plane?.normal {
-                        normal = planeNormal
-                    } else {
-                        let u = rim[0] - center, v = rim[1] - center
-                        let n = simd_cross(u, v)
-                        normal = simd_length(n) > 1e-9 ? n.normalized : nil
-                    }
-                    guard let normal else { continue }
+                    guard rimPoints.count >= 8 else { continue }
+                    let center = rimPoints.reduce(ArPoint.zero, +) / Float(rimPoints.count)
+                    let normal = ArPoint(0, 1, 0)
                     candidates.append(AutoCircleCandidate(
-                        center: center, rimPoints: rim, normal: normal,
-                        source: allDepth ? .depth : .plane
+                        center: center, rimPoints: rimPoints, normal: normal,
+                        source: .depth
                     ))
                 }
             }
