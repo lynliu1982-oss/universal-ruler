@@ -1079,12 +1079,12 @@ let kAutoDetectMatchMeters: Float = 0.03
 /// 因为深度噪声会让角点抖）。
 let kAutoRectRightAngleToleranceDegrees = 15.0
 /// 圆形拟合容差（屏幕点数）：均方根误差 ≤ 半径的 5%（至少 2pt），且 ≤ 12pt。
-let kAutoCircleFitRMSToleranceRatio: CGFloat = 0.05
+let kAutoCircleFitRMSToleranceRatio: CGFloat = 0.10
 let kAutoCircleFitRMSMinPoints: CGFloat = 2.0
 let kAutoCircleFitRMSMaxPoints: CGFloat = 12.0
 /// 圆形轮廓长宽比：外接框长宽比须在 0.75~1.33 内，否则是椭圆/长条。
-let kAutoCircleAspectMin: CGFloat = 0.75
-let kAutoCircleAspectMax: CGFloat = 1.33
+let kAutoCircleAspectMin: CGFloat = 0.55
+let kAutoCircleAspectMax: CGFloat = 1.8
 
 /// coordinator 送来的矩形候选：Vision 角点经深度/平面反投影的三维点。
 struct AutoRectangleCandidate {
@@ -1268,14 +1268,14 @@ func measureCircle3D(center: ArPoint, rimPoints: [ArPoint], normal: ArPoint) -> 
     for p in rimPoints {
         let offset = p - center
         let perp = simd_dot(offset, n)
-        guard abs(perp) <= kSamePlaneDistanceMeters else { return nil }
+        guard abs(perp) <= 0.03 else { return nil }
         let inPlane = offset - perp * n
         radii.append(simd_length(inPlane))
     }
     let mean = radii.reduce(0, +) / Float(radii.count)
-    guard mean * 2 >= kAutoDetectMinSizeMeters else { return nil }
+    guard mean * 2 >= 0.03 else { return nil } // 圆测量小圆也量（构建 51）
     for r in radii {
-        guard abs(r - mean) <= max(0.10 * mean, 0.02) else { return nil }
+        guard abs(r - mean) <= max(0.15 * mean, 0.03) else { return nil }
     }
     return (mean, Double.pi * Double(mean * mean))
 }

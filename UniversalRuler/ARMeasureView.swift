@@ -861,7 +861,14 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
             var candidates: [AutoCircleCandidate] = []
             if let observation = request.results?.first {
-                for contour in observation.topLevelContours {
+                // 全部轮廓（构建 51）：圆常是子轮廓，只看顶层会漏。
+                var allContours: [VNContour] = []
+                func collect(_ contour: VNContour) {
+                    allContours.append(contour)
+                    contour.childContours.forEach(collect)
+                }
+                observation.topLevelContours.forEach(collect)
+                for contour in allContours {
                     let rawPoints = contour.normalizedPoints
                     guard rawPoints.count >= 16 else { continue }
                     // 降采样到 ≤64 点再拟合；拟合在屏幕点数里做（保长宽比，
