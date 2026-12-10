@@ -162,7 +162,7 @@ struct ARMeasureView: View {
             VStack {
                 // 顶部：左上菜单、右上清空（圆形半透明钮，苹果测距仪样式）。
                 // 激光测距只读距离，不需要菜单和清空（构建 43）。
-                if model.mode != .laser {
+                if model.mode != .laser, model.mode != .circle {
                 HStack {
                     Button {
                         showMenu = true
@@ -249,22 +249,43 @@ struct ARMeasureView: View {
                             .padding(.vertical, 14)
                             .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
                         }
-                        if model.mode != .laser, let shape = model.activeShapes.first {
+                        // 圆测量读数（构建 50）：直径 + 周长。
+                        if model.mode == .circle {
+                            VStack(spacing: 4) {
+                                if let circle = model.detectedCircle {
+                                    Text("直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit))")
+                                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                                    Text("周长 \(formatArDistance(circle.circumferenceMeters, unit: model.unit))")
+                                        .font(.system(size: 20, weight: .semibold))
+                                } else {
+                                    Text("对准圆形物体")
+                                        .font(.system(size: 20, weight: .semibold))
+                                    Text("正对着拍，边缘清楚识别更准")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white.opacity(0.8))
+                                }
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 14)
+                            .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
+                        }
+                        if model.mode != .laser, model.mode != .circle, let shape = model.activeShapes.first {
                             Text("\(shape.kind.label) · 面积 \(formatArArea(shape.areaSquareMeters, unit: model.unit))")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.1))
                         }
-                        if model.mode != .laser, let rect = model.detectedRectangle {
+                        if model.mode != .laser, model.mode != .circle, let rect = model.detectedRectangle {
                             Text("矩形 \(formatArDistance(Double(rect.longSideMeters), unit: model.unit)) × \(formatArDistance(Double(rect.shortSideMeters), unit: model.unit)) · 面积 \(formatArArea(rect.areaSquareMeters, unit: model.unit))")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.35, green: 0.85, blue: 1.0))
                         }
-                        if model.mode != .laser, let circle = model.detectedCircle {
+                        if model.mode != .laser, model.mode != .circle, let circle = model.detectedCircle {
                             Text("圆形 直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit)) · 面积 \(formatArArea(circle.areaSquareMeters, unit: model.unit))")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.8, green: 0.6, blue: 1.0))
                         }
-                        if model.mode != .laser {
+                        if model.mode != .laser, model.mode != .circle {
                         Text("本段 \(currentSegmentText) · 共 \(formatArDistance(model.totalMeters, unit: model.unit))")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
@@ -286,7 +307,7 @@ struct ARMeasureView: View {
                         }
 
                         // 撤销 / 放点 / 拍照（苹果测距仪样式）。激光模式不用。
-                        if model.mode != .laser {
+                        if model.mode != .laser, model.mode != .circle {
                         HStack {
                             Button {
                                 model.undo()
@@ -339,7 +360,7 @@ struct ARMeasureView: View {
                     }
 
                     // 底部药丸切换：测量 / 水平仪。激光模式不用。
-                    if model.mode != .laser {
+                    if model.mode != .laser, model.mode != .circle {
                     HStack(spacing: 0) {
                         Button {
                             showLevel = false
@@ -370,7 +391,7 @@ struct ARMeasureView: View {
                 .padding(.bottom, 16)
             }
         }
-        .navigationTitle(model.mode == .angle ? "量角器" : model.mode == .laser ? "激光测距" : "AR 尺")
+        .navigationTitle(model.mode == .angle ? "量角器" : model.mode == .laser ? "激光测距" : model.mode == .circle ? "圆测量" : "AR 尺")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showMenu) {
             ARMeasureMenuView(model: model)
@@ -820,7 +841,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         orientation: UIInterfaceOrientation, displayTransform: CGAffineTransform,
         plane: HitCandidate?
     ) {
-        guard model.mode == .length, model.autoDetectSegments, !model.isEraseMode,
+        guard model.mode == .length || model.mode == .circle, model.mode == .circle || model.autoDetectSegments, !model.isEraseMode,
               !circleDetectionInFlight,
               frame.timestamp >= nextCircleDetectionTime else { return }
         circleDetectionInFlight = true
@@ -931,7 +952,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// （多个时取屏幕上最小的，即最里面的）；橡皮擦模式、准星附近
     /// 有已量线段（补边门控开着）、或准星没了时，全部隐藏。
     private func evaluateAutoDetection(arView: ARView, now: TimeInterval, shapesActive: Bool) {
-        guard model.mode == .length, model.autoDetectSegments, !model.isEraseMode, !shapesActive, let reticle = model.reticle else {
+        guard model.mode == .length || model.mode == .circle, model.mode == .circle || model.autoDetectSegments, !model.isEraseMode, !shapesActive, let reticle = model.reticle else {
             model.updateAutoRectangle(nil, now: now)
             model.updateAutoCircle(nil, now: now)
             return
@@ -1094,7 +1115,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             if let point = projectIfVisible(arView: arView, world: circle.center) {
                 overlays.append(LabelOverlay(
                     id: "circle-diameter",
-                    text: "直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit))",
+                    text: "直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit)) · 周长 \(formatArDistance(circle.circumferenceMeters, unit: model.unit))",
                     point: point,
                     tint: .purple
                 ))

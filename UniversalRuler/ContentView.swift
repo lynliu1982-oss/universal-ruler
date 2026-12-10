@@ -38,6 +38,17 @@ struct ContentView: View {
                 .buttonStyle(.plain)
 
                 NavigationLink {
+                    ARMeasureView(mode: .circle)
+                } label: {
+                    EntryCard(
+                        systemImage: "circle",
+                        title: "圆测量",
+                        subtitle: "对准圆形物体，自动量直径和周长"
+                    )
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink {
                     RulerView()
                 } label: {
                     EntryCard(

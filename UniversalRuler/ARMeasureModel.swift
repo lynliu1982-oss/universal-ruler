@@ -1134,6 +1134,7 @@ struct DetectedCircle {
     let source: ReticleSource
 
     var diameterMeters: Float { radius * 2 }
+    var circumferenceMeters: Double { Double.pi * Double(diameterMeters) }
     var areaSquareMeters: Double { Double.pi * Double(radius * radius) }
 
     /// 停留键：圆心 + 半径取整到厘米。
@@ -1475,6 +1476,8 @@ enum ARMeasureMode {
     /// 激光测距（构建 43）：与 AR 尺共用同一套准星/落点逻辑，
     /// 只显示手机到准星落点的距离，不放点、不成段。
     case laser
+    /// 圆测量（构建 50）：自动识别圆形，显示直径和周长，不放点。
+    case circle
 }
 
 final class ARMeasureModel: ObservableObject {
@@ -1908,7 +1911,7 @@ final class ARMeasureModel: ObservableObject {
 
     func placePoint() {
         // 激光测距只读距离，不放点（构建 43）。
-        guard mode != .laser else { return }
+        guard mode != .laser, mode != .circle else { return }
         guard let current = reticle else {
             setMessage("先对准平面或物体表面")
             return
@@ -2215,7 +2218,8 @@ final class ARMeasureModel: ObservableObject {
     /// 校验 + 同一个圆停留满 0.5 秒后才发布；准星挪开、圆换了就隐藏重计。
     func updateAutoCircle(_ candidate: AutoCircleCandidate?, now: TimeInterval) {
         // 量角模式不自动识别圆形（构建 33）：不自动出现圆心点。
-        guard mode == .length, !isEraseMode, let candidate,
+        // 圆测量模式（构建 50）与长度模式都识别。
+        guard mode == .length || mode == .circle, !isEraseMode, let candidate,
               let measured = measureCircle3D(center: candidate.center, rimPoints: candidate.rimPoints, normal: candidate.normal) else {
             circleDwell.reset()
             hideAutoCircle()
