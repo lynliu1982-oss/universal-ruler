@@ -529,6 +529,18 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(measured.radius, 0.1, accuracy: 0.005)
     }
 
+    func testCircleFromThreePoints() {
+        // 半径 10cm 圆上三点 → 反算半径 10cm；共线三点 → nil。
+        let pts: [ArPoint] = [0, 120, 240].map { deg in
+            let a = Float(deg) * Float.pi / 180
+            return SIMD3<Float>(0.1 * cos(a), 0.9, -0.6 + 0.1 * sin(a))
+        }
+        let circle = circleFromThreePoints(pts)
+        XCTAssertNotNil(circle)
+        XCTAssertEqual(circle?.radius ?? 0, 0.1, accuracy: 0.001)
+        XCTAssertNil(circleFromThreePoints([SIMD3<Float>(0, 0, 0), SIMD3<Float>(0.1, 0, 0), SIMD3<Float>(0.2, 0, 0)]))
+    }
+
     // MARK: 自动识别：停留计时 + 多边形
 
     func testAutoDetectDwellRequiresStableHalfSecond() {

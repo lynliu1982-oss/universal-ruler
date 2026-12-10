@@ -248,6 +248,33 @@ struct ARMeasureView: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 14)
                             .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
+                            // 锁定 / 手动三点（构建 54）
+                            HStack(spacing: 12) {
+                                if model.circleLocked {
+                                    Button("重新测量") { model.unlockCircle() }
+                                } else if model.detectedCircle != nil, !model.circleManualMode {
+                                    Button("选取此圆") { model.lockCircle() }
+                                }
+                                if model.circleManualMode {
+                                    Button("添加点 \(model.circleManualPoints.count)/3") { model.addCircleManualPoint() }
+                                    Button("自动识别") { model.setCircleManualMode(false) }
+                                } else if !model.circleLocked {
+                                    Button("手动三点") { model.setCircleManualMode(true) }
+                                }
+                            }
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            if !model.circleDebug.isEmpty {
+                                Text(model.circleDebug)
+                                    .font(.caption)
+                                    .foregroundStyle(.yellow)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(.black.opacity(0.55), in: Capsule())
+                            }
                         }
                         // 圆测量读数（构建 50）：直径 + 周长。
                         if model.mode == .circle {
@@ -255,7 +282,7 @@ struct ARMeasureView: View {
                                 if let circle = model.detectedCircle {
                                     Text("直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit))")
                                         .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
-                                    Text("周长 \(formatArDistance(circle.circumferenceMeters, unit: model.unit))")
+                                    Text("周长 \(formatArDistance(circle.circumferenceMeters, unit: model.unit)) · 面积 \(formatArArea(circle.areaSquareMeters, unit: model.unit))")
                                         .font(.system(size: 20, weight: .semibold))
                                 } else {
                                     Text("对准圆形物体")
@@ -269,6 +296,33 @@ struct ARMeasureView: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 14)
                             .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
+                            // 锁定 / 手动三点（构建 54）
+                            HStack(spacing: 12) {
+                                if model.circleLocked {
+                                    Button("重新测量") { model.unlockCircle() }
+                                } else if model.detectedCircle != nil, !model.circleManualMode {
+                                    Button("选取此圆") { model.lockCircle() }
+                                }
+                                if model.circleManualMode {
+                                    Button("添加点 \(model.circleManualPoints.count)/3") { model.addCircleManualPoint() }
+                                    Button("自动识别") { model.setCircleManualMode(false) }
+                                } else if !model.circleLocked {
+                                    Button("手动三点") { model.setCircleManualMode(true) }
+                                }
+                            }
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            if !model.circleDebug.isEmpty {
+                                Text(model.circleDebug)
+                                    .font(.caption)
+                                    .foregroundStyle(.yellow)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(.black.opacity(0.55), in: Capsule())
+                            }
                         }
                         if model.mode != .laser, model.mode != .circle, let shape = model.activeShapes.first {
                             Text("\(shape.kind.label) · 面积 \(formatArArea(shape.areaSquareMeters, unit: model.unit))")
@@ -917,6 +971,11 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 self.circleDetectionInFlight = false
                 self.circleCandidates = candidates
                 self.circleCandidatesAt = timestamp
+                if self.model.mode == .circle {
+                    self.model.updateCircleDebug(candidates.isEmpty
+                        ? "未认出圆：轮廓或深度点不足"
+                        : "候选圆 \(candidates.count) 个，圆周点 \(candidates.map(\.rimPoints.count).max() ?? 0)")
+                }
             }
         }
     }

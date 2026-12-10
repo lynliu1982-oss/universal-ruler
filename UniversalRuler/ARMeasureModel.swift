@@ -1257,6 +1257,23 @@ func isValidCircleFit(_ fit: CircleFit, points: [CGPoint]) -> Bool {
     return true
 }
 
+/// 三点定圆（构建 54）：空间三点求外接圆，近共线返回 nil。
+func circleFromThreePoints(_ points: [ArPoint]) -> DetectedCircle? {
+    guard points.count == 3 else { return nil }
+    let a = points[0], b = points[1], c = points[2]
+    let ab = b - a, ac = c - a
+    let normalRaw = simd_cross(ab, ac)
+    let area2 = simd_length(normalRaw)
+    guard area2 > 1e-6 else { return nil }
+    let normal = normalRaw / area2
+    // 外接圆圆心公式。
+    let ab2 = simd_dot(ab, ab), ac2 = simd_dot(ac, ac)
+    let center = a + (simd_cross(normalRaw, ab) * ac2 + simd_cross(ac, normalRaw) * ab2) / (2 * area2 * area2)
+    let radius = simd_length(a - center)
+    guard radius * 2 >= 0.03, radius < 5 else { return nil }
+    return DetectedCircle(center: center, radius: radius, normal: normal, source: .depth)
+}
+
 /// 圆周点量圆（构建 53 重做）：不取圆心深度（杯口圆心是空的，
 /// 深度会打到杯底），只用圆周上多个三维点反算圆心和半径。
 /// 步骤：拟合平面（协方差最小特征向量为法线）→ 投影到平面 →
@@ -1589,6 +1606,13 @@ final class ARMeasureModel: ObservableObject {
     /// 自动识别出的矩形 / 圆形（准星停留 0.5 秒后才出现；准星挪开即消失）。
     @Published private(set) var detectedRectangle: DetectedRectangle?
     @Published private(set) var detectedCircle: DetectedCircle?
+    /// 圆识别调试行（构建 54）：卡在哪一关直接显示，不再没反应。
+    @Published private(set) var circleDebug: String = ""
+    /// 锁定（构建 54）：点「选取此圆」后停止更新。
+    @Published private(set) var circleLocked = false
+    /// 手动三点（构建 54）。
+    @Published private(set) var circleManualMode = false
+    @Published private(set) var circleManualPoints: [ArPoint] = []
     @Published private(set) var message: String?
     @Published private(set) var isEraseMode = false
     /// 准星落点超出激光雷达可靠测距范围（构建 39，用户定）：
@@ -2297,6 +2321,7 @@ final class ARMeasureModel: ObservableObject {
     func updateAutoCircle(_ candidate: AutoCircleCandidate?, now: TimeInterval) {
         // 量角模式不自动识别圆形（构建 33）：不自动出现圆心点。
         // 圆测量模式（构建 50）与长度模式都识别。
+        if circleLocked || circleManualMode { return }
         guard mode == .length || mode == .circle, !isEraseMode, let candidate,
               let measured = measureCircle3D(rimPoints: candidate.rimPoints) else {
             // 短暂丢帧容忍（构建 53）：已显示的圆保留 0.25 秒，
@@ -2324,6 +2349,45 @@ final class ARMeasureModel: ObservableObject {
                 detectedCircle = circle
                 sceneVersion += 1
             }
+        }
+    }
+
+    func updateCircleDebug(_ text: String) {
+        if circleDebug != text { circleDebug = text }
+    }
+
+    func lockCircle() {
+        guard detectedCircle != nil else { return }
+        circleLocked = true
+    }
+
+    func unlockCircle() {
+        circleLocked = false
+        circleManualPoints = []
+        detectedCircle = nil
+        circleDwell.reset()
+        sceneVersion += 1
+    }
+
+    func setCircleManualMode(_ on: Bool) {
+        circleManualMode = on
+        circleManualPoints = []
+        if on { detectedCircle = nil; sceneVersion += 1 }
+    }
+
+    /// 手动三点：瞄准圆周点按添加，第三点出圆并锁定。
+    func addCircleManualPoint() {
+        guard circleManualMode, let reticle else { return }
+        circleManualPoints.append(reticle.position)
+        if circleManualPoints.count == 3 {
+            if let circle = circleFromThreePoints(circleManualPoints) {
+                detectedCircle = circle
+                circleLocked = true
+            } else {
+                message = "三点太接近或近共线，请分散重选"
+                circleManualPoints = []
+            }
+            sceneVersion += 1
         }
     }
 
