@@ -42,10 +42,12 @@ struct ARMeasureView: View {
             if !showLevel {
                 ZStack {
                     if let reticle = model.reticle {
+                        // 圆盘跟点走（构建 48，用户定）：点在哪钉哪，
+                        // 不钉盘心——盘心钉死逻辑是错的。
                         Ellipse()
                             .stroke(.white, lineWidth: 3)
                             .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
-                            .position(model.currentReticleScreenPoint())
+                            .position(reticle.screenPoint)
                         if reticle.snapKind != .none {
                             // 吸附时绿点画在被吸端点上（构建 47）：
                             // 点钉盘心会看不见吸到哪，吸附等于没了。
@@ -57,7 +59,7 @@ struct ARMeasureView: View {
                             Circle()
                                 .fill(.white)
                                 .frame(width: 6, height: 6)
-                                .position(model.currentReticleScreenPoint())
+                                .position(reticle.screenPoint)
                         }
                     }
 
@@ -1035,7 +1037,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if let pending = model.pendingPoint, let reticle = model.reticle,
            let (from, to) = clippedScreenSegment(
                arView: arView, from: pending, to: reticle.position,
-               toScreenPoint: reticle.snapKind != .none ? reticle.screenPoint : model.currentReticleScreenPoint()
+               toScreenPoint: reticle.screenPoint
            ) {
             lines.append(SegmentLineOverlay(id: "pending", from: from, to: to))
             overlays.append(LabelOverlay(
