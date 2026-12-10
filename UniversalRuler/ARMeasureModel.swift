@@ -1642,7 +1642,11 @@ final class ARMeasureModel: ObservableObject {
                 depth: depthZ, tolerance: 0.02
             )
         } ?? true
-        if let depthPoint, depthMatchesPlane {
+        // 激光测距（构建 44）：瞄的前景物体就是目标，深度永远
+        // 优先——瞄 30 厘米的物体、后面平面在 80 厘米，深度与
+        // 平面差得多恰恰说明瞄中了前景，不能反过来用平面读数。
+        // AR 尺/量角器保持原规则（放点要落在平面上）。
+        if let depthPoint, depthMatchesPlane || mode == .laser {
             position = depthPoint
             // 法线优先用平面法线（构建 41）：瞄到哪个面，圆盘就贴
             // 哪个面；深度梯度法线逐帧噪声大，圆盘跟着颤。没有

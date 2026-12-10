@@ -1416,4 +1416,27 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertNil(model.laserDistanceMeters)
     }
 
+    func testLaserMeasuresForegroundObjectNotPlaneBehind() {
+        // 构建 44：瞄 30 厘米的前景物体、后面平面在 80 厘米，
+        // 激光读数必须是 30 厘米（深度优先），不能用平面读数。
+        let model = makeBuild31Model(mode: .laser)
+        model.viewSize = CGSize(width: 400, height: 800)
+        let planeHit = HitCandidate(
+            type: .existingPlaneGeometry, position: ArPoint(0, 0, -0.8),
+            normal: ArPoint(0, 0, 1), planeId: UUID(), distance: 0.8,
+            planeCenter: nil, planeExtent: nil, planeTransform: nil
+        )
+        for _ in 0..<4 {
+            model.resolveReticle(
+                depthPoint: ArPoint(0, 0, -0.3), depthZ: 0.3,
+                depthNormal: ArPoint(0, 0, 1),
+                geometryHits: [planeHit], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertEqual(model.reticle?.source, .depth)
+        XCTAssertEqual(model.laserDistanceMeters ?? 0, 0.3, accuracy: 0.01)
+    }
+
 }
