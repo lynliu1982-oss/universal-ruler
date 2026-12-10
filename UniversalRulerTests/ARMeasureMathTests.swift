@@ -508,13 +508,13 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
     func testCircleTooSmall() {
-        // 直径 4cm（<5cm）→ 不认。
+        // 直径 2cm（<3cm，构建 51 放宽）→ 不认。
         let center = SIMD3<Float>(0, 0.9, -0.6)
         let rim: [ArPoint] = [
-            SIMD3<Float>(0.02, 0.9, -0.6),
-            SIMD3<Float>(0, 0.9, -0.58),
-            SIMD3<Float>(-0.02, 0.9, -0.6),
-            SIMD3<Float>(0, 0.9, -0.62),
+            SIMD3<Float>(0.01, 0.9, -0.6),
+            SIMD3<Float>(0, 0.9, -0.59),
+            SIMD3<Float>(-0.01, 0.9, -0.6),
+            SIMD3<Float>(0, 0.9, -0.61),
         ]
         XCTAssertNil(measureCircle3D(center: center, rimPoints: rim, normal: SIMD3<Float>(0, 1, 0)))
     }
