@@ -1093,14 +1093,6 @@ struct AutoRectangleCandidate {
     let source: ReticleSource
 }
 
-/// coordinator 送来的圆形候选：圆心 + 圆周点（世界坐标）+ 法线。
-struct AutoCircleCandidate {
-    let center: ArPoint
-    let rimPoints: [ArPoint]
-    let normal: ArPoint
-    let source: ReticleSource
-}
-
 /// 自动识别出的矩形（已校验）。
 struct DetectedRectangle {
     let corners: [ArPoint]
@@ -1137,14 +1129,23 @@ struct DetectedCircle {
     var circumferenceMeters: Double { Double.pi * Double(diameterMeters) }
     var areaSquareMeters: Double { Double.pi * Double(radius * radius) }
 
-    /// 停留键：圆心 + 半径取整到厘米。
-    var dwellKey: String {
-        String(format: "%.2f,%.2f,%.2f|%.2f", center.x, center.y, center.z, radius)
+    func rimVertices(count: Int) -> [ArPoint] {
+        let reference: ArPoint = abs(normal.y) < 0.9 ? ArPoint(0, 1, 0) : ArPoint(1, 0, 0)
+        let u = simd_normalize(simd_cross(normal, reference))
+        let v = simd_cross(normal, u)
+        return (0..<count).map { index in
+            let angle = Float(index) / Float(count) * 2 * .pi
+            return center + (u * cos(angle) + v * sin(angle)) * radius
+        }
     }
 
-    /// 同一个圆吗：圆心差 ≤ 容差且半径差 ≤ 容差。
-    func isSameAs(_ other: DetectedCircle, tolerance: Float = kAutoDetectMatchMeters) -> Bool {
-        center.distance(to: other.center) <= tolerance && abs(radius - other.radius) <= tolerance
+    func isSameAs(_ other: DetectedCircle) -> Bool {
+        let scale = min(radius, other.radius)
+        let centerTolerance = min(0.025, max(0.004, 0.20 * scale))
+        let radiusTolerance = max(0.003, 0.12 * scale)
+        return center.distance(to: other.center) <= centerTolerance
+            && abs(radius - other.radius) <= radiusTolerance
+            && abs(simd_dot(normal, other.normal)) >= 0.94
     }
 }
 
@@ -1685,7 +1686,8 @@ final class ARMeasureModel: ObservableObject {
     private var messageToken = 0
     /// 自动识别的停留计时（矩形 / 圆形各一个）。
     private var rectangleDwell = AutoDetectDwell()
-    private var circleDwell = AutoDetectDwell()
+    private var trackedCircle: DetectedCircle?
+    private var circleTrackingStartedAt: TimeInterval = 0
     private var circleLastSeenAt: TimeInterval = 0
     /// 已锁定的端点吸附（三维坐标锁定，手机挪动时只重投影，不重新算）
     /// + 它当前的屏幕位置（每帧由 resolveReticle 重投影）。
@@ -2318,38 +2320,34 @@ final class ARMeasureModel: ObservableObject {
 
     /// 圆形候选（coordinator 每帧送来；nil 表示本帧没检到，或被门控拦住）。
     /// 校验 + 同一个圆停留满 0.5 秒后才发布；准星挪开、圆换了就隐藏重计。
-    func updateAutoCircle(_ candidate: AutoCircleCandidate?, now: TimeInterval) {
-        // 量角模式不自动识别圆形（构建 33）：不自动出现圆心点。
-        // 圆测量模式（构建 50）与长度模式都识别。
+    func updateAutoCircle(_ circle: DetectedCircle?, now: TimeInterval) {
         if circleLocked || circleManualMode { return }
-        guard mode == .length || mode == .circle, !isEraseMode, let candidate,
-              let measured = measureCircle3D(rimPoints: candidate.rimPoints) else {
-            // 短暂丢帧容忍（构建 53）：已显示的圆保留 0.25 秒，
-            // 偶尔一帧没认出不闪退、不清停留计时。
-            if detectedCircle != nil, now - circleLastSeenAt <= 0.25 { return }
-            circleDwell.reset()
+        guard mode == .length || mode == .circle, !isEraseMode else {
+            trackedCircle = nil
             hideAutoCircle()
             return
         }
-        circleLastSeenAt = now
-        let circle = DetectedCircle(
-            center: measured.center, radius: measured.radius,
-            normal: measured.normal, source: candidate.source
-        )
-        if circleDwell.currentKey != circle.dwellKey {
+        guard let circle else {
+            if trackedCircle != nil, now - circleLastSeenAt <= 0.25 { return }
+            trackedCircle = nil
             hideAutoCircle()
+            return
         }
-        if circleDwell.update(key: circle.dwellKey, now: now) {
-            if let current = detectedCircle, current.isSameAs(circle) {
-                if !current.isSameAs(circle, tolerance: 0.01) {
-                    detectedCircle = circle
-                    sceneVersion += 1
-                }
-            } else {
-                detectedCircle = circle
-                sceneVersion += 1
-            }
+
+        circleLastSeenAt = now
+        guard let reference = trackedCircle, reference.isSameAs(circle) else {
+            trackedCircle = circle
+            circleTrackingStartedAt = now
+            hideAutoCircle()
+            return
         }
+        guard now - circleTrackingStartedAt >= kAutoDetectDwellSeconds else { return }
+        if let current = detectedCircle,
+           current.center.distance(to: circle.center) <= 0.003,
+           abs(current.radius - circle.radius) <= 0.002,
+           abs(simd_dot(current.normal, circle.normal)) >= 0.998 { return }
+        detectedCircle = circle
+        sceneVersion += 1
     }
 
     func updateCircleDebug(_ text: String) {
@@ -2365,12 +2363,13 @@ final class ARMeasureModel: ObservableObject {
         circleLocked = false
         circleManualPoints = []
         detectedCircle = nil
-        circleDwell.reset()
+        trackedCircle = nil
         sceneVersion += 1
     }
 
     func setCircleManualMode(_ on: Bool) {
         circleManualMode = on
+        trackedCircle = nil
         circleManualPoints = []
         if on { detectedCircle = nil; sceneVersion += 1 }
     }

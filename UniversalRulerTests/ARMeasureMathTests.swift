@@ -529,6 +529,24 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(measured.radius, 0.1, accuracy: 0.005)
     }
 
+    func testCircleDwellToleratesMillimeterJitterButResetsForAnotherRim() {
+        let model = makeBuild31Model(mode: .circle)
+        func circle(x: Float, radius: Float) -> DetectedCircle {
+            DetectedCircle(center: ArPoint(x, 0, -1), radius: radius, normal: ArPoint(0, 0, 1), source: .depth)
+        }
+
+        model.updateAutoCircle(circle(x: 0.104, radius: 0.06), now: 10)
+        model.updateAutoCircle(circle(x: 0.106, radius: 0.06), now: 10.3)
+        XCTAssertNil(model.detectedCircle)
+        model.updateAutoCircle(circle(x: 0.106, radius: 0.06), now: 10.6)
+        XCTAssertNotNil(model.detectedCircle)
+
+        model.updateAutoCircle(circle(x: 0.106, radius: 0.10), now: 10.7)
+        XCTAssertNil(model.detectedCircle)
+        model.updateAutoCircle(circle(x: 0.105, radius: 0.10), now: 11.3)
+        XCTAssertEqual(model.detectedCircle?.radius ?? 0, 0.10, accuracy: 0.001)
+    }
+
     func testCircleFromThreePoints() {
         // 半径 10cm 圆上三点 → 反算半径 10cm；共线三点 → nil。
         let pts: [ArPoint] = [0, 120, 240].map { deg in
@@ -1198,10 +1216,8 @@ final class ARMeasureMathTests: XCTestCase {
         model.updateAutoRectangle(rect, now: 100)
         model.updateAutoRectangle(rect, now: 101)
         XCTAssertNil(model.detectedRectangle)
-        let circle = AutoCircleCandidate(
-            center: ArPoint(0.25, 0.15, -1),
-            rimPoints: [ArPoint(0.4, 0.15, -1), ArPoint(0.1, 0.15, -1),
-                        ArPoint(0.25, 0.3, -1), ArPoint(0.25, 0, -1)],
+        let circle = DetectedCircle(
+            center: ArPoint(0.25, 0.15, -1), radius: 0.15,
             normal: ArPoint(0, 0, 1),
             source: .depth
         )
