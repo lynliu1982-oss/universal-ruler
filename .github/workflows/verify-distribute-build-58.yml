@@ -1,0 +1,117 @@
+name: Verify and distribute Build 58 to existing internal testers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  distribute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Install JWT dependency
+        run: python3 -m pip install --quiet 'PyJWT[crypto]'
+      - name: Verify App Store Connect and distribute
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          python3 -u - <<'PY'
+          import json, os, time, urllib.request, urllib.parse, urllib.error
+          import jwt
+
+          base = 'https://api.appstoreconnect.apple.com'
+          bundle = 'com.lennywang1331.universalruler'
+          def req(path, params=None, payload=None):
+              url = path if path.startswith('https://') else base + path
+              if not url.startswith(base + '/'):
+                  raise RuntimeError('Unexpected API hostname')
+              if params:
+                  url += '?' + urllib.parse.urlencode(params)
+              token = jwt.encode({'iss': os.environ['ASC_ISSUER_ID'],
+                  'iat': int(time.time()), 'exp': int(time.time()) + 900,
+                  'aud': 'appstoreconnect-v1'}, os.environ['ASC_PRIVATE_KEY'],
+                  algorithm='ES256', headers={'kid': os.environ['ASC_KEY_ID']})
+              headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
+              data = json.dumps(payload).encode() if payload is not None else None
+              request = urllib.request.Request(url, data=data, headers=headers)
+              try:
+                  with urllib.request.urlopen(request, timeout=45) as response:
+                      body = response.read()
+                      return json.loads(body) if body else {}
+              except urllib.error.HTTPError as exc:
+                  print('Apple API HTTP', exc.code, exc.read().decode()[:1600], flush=True)
+                  raise
+          def pages(path, params=None):
+              while path:
+                  result = req(path, params)
+                  yield from result.get('data', [])
+                  path = result.get('links', {}).get('next')
+                  params = None
+          apps = list(pages('/v1/apps', {'filter[bundleId]':bundle, 'limit':20}))
+          if len(apps) != 1:
+              raise RuntimeError('Expected exactly one Universal Ruler app')
+          app = apps[0]
+          aid = app['id']
+          print('App verified:', app['attributes']['name'], bundle)
+          def find_build(number):
+              found = list(pages('/v1/builds', {'filter[app]':aid,
+                  'filter[version]':str(number), 'limit':20}))
+              if len(found) > 1:
+                  raise RuntimeError('Ambiguous build number; will not distribute')
+              return found[0] if found else None
+          old = find_build(56)
+          if not old:
+              raise RuntimeError('Build 56 not found; cannot match existing distribution')
+          groups = [g for g in pages('/v1/apps/'+aid+'/betaGroups', {'limit':100})
+                    if g['attributes'].get('isInternalGroup')]
+          targets = []
+          for group in groups:
+              gid = group['id']
+              ga = group['attributes']
+              auto = ga.get('hasAccessToAllBuilds', False)
+              ids = {b['id'] for b in pages('/v1/betaGroups/'+gid+'/builds', {'limit':100})}
+              applies = auto or old['id'] in ids
+              print('Internal group:', ga['name'], 'automatic:', auto, 'build56:', old['id'] in ids)
+              if applies:
+                  targets.append((group, auto))
+          if not targets:
+              raise RuntimeError('No existing internal group associated with Build 56; not expanding access')
+          build = None
+          for attempt in range(24):
+              build = find_build(58)
+              if build:
+                  attrs = build['attributes']
+                  state = attrs.get('processingState')
+                  print('Build 58:', state, 'expired:', attrs.get('expired'), 'encryption:', attrs.get('usesNonExemptEncryption'))
+                  if state == 'VALID':
+                      break
+                  if state in ('FAILED', 'INVALID'):
+                      raise RuntimeError('Apple marked Build 58 invalid')
+              else:
+                  print('Build 58 not visible yet')
+              time.sleep(20)
+          if not build or build['attributes'].get('processingState') != 'VALID':
+              raise RuntimeError('Build 58 has not finished Apple processing')
+          if build['attributes'].get('expired'):
+              raise RuntimeError('Build 58 expired')
+          bid = build['id']
+          for group, auto in targets:
+              gid = group['id']
+              name = group['attributes']['name']
+              before = {b['id'] for b in pages('/v1/betaGroups/'+gid+'/builds', {'limit':100})}
+              if not auto and bid not in before:
+                  req('/v1/betaGroups/'+gid+'/relationships/builds',
+                      payload={'data':[{'type':'builds','id':bid}]})
+              after = {b['id'] for b in pages('/v1/betaGroups/'+gid+'/builds', {'limit':100})}
+              if bid not in after and not auto:
+                  raise RuntimeError('Could not verify access for '+name)
+              print('Build 58 group access:', name, 'automatic' if auto else 'verified')
+          detail = req('/v1/builds/'+bid+'/buildBetaDetail')
+          status = detail.get('data', {}).get('attributes', {})
+          print('Build 58 internal beta state:', status.get('internalBuildState'))
+          print('Build 58 distribution check complete.')
+          PY
