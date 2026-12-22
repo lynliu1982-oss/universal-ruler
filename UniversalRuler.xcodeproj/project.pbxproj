@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		AABBCCDDEEFF000000000004 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = AABBCCDDEEFF000000000003 /* Localizable.xcstrings */; };
+		AABBCCDDEEFF000000000002 /* ARPreview.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = AABBCCDDEEFF000000000001 /* ARPreview.mp4 */; };
 		89DF3367DB30E79CD9F0BF52 /* UniversalRulerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92B1ACDB54575D6307B178A1 /* UniversalRulerApp.swift */; };
 		35C129236A0067C788545EC9 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1CD5EAD37EE7672BF0382E /* ContentView.swift */; };
 		843B12FCDAF7C87C03B4E6A3 /* RulerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C28951688A78EA18814144C /* RulerModel.swift */; };
@@ -20,6 +22,8 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		AABBCCDDEEFF000000000003 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		AABBCCDDEEFF000000000001 /* ARPreview.mp4 */ = {isa = PBXFileReference; lastKnownFileType = file; path = ARPreview.mp4; sourceTree = "<group>"; };
 		92B1ACDB54575D6307B178A1 /* UniversalRulerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UniversalRulerApp.swift; sourceTree = "<group>"; };
 		BE1CD5EAD37EE7672BF0382E /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		2C28951688A78EA18814144C /* RulerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RulerModel.swift; sourceTree = "<group>"; };
@@ -48,6 +52,8 @@
 				8D61BB4753D98FED6909BF67 /* ARMeasureModel.swift */,
 				3FB6BD64A997C517BC11CC6E /* Info.plist */,
 				CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */,
+				AABBCCDDEEFF000000000003 /* Localizable.xcstrings */,
+				AABBCCDDEEFF000000000001 /* ARPreview.mp4 */,
 			); path = UniversalRuler; sourceTree = "<group>"; };
 		5151B46607EBC8890D8DFCC2 /* Products */ = {isa = PBXGroup; children = (
 				0A73360097B047CD35F6843D /* UniversalRuler.app */,
@@ -76,7 +82,7 @@
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
-		18DE5D5A9F7D172CF55B6458 /* Project object */ = {isa = PBXProject; attributes = {LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; TargetAttributes = {1E10A75259A6702127AEA8E1 = {CreatedOnToolsVersion = 16.0; LastSwiftMigration = 1600; }; 7FA8C4F876A6BA0C08D7A82F = {CreatedOnToolsVersion = 16.0; }; }; }; buildConfigurationList = 12D04D787E90C9B967248BFD /* Build configuration list for PBXProject "UniversalRuler" */; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, ); mainGroup = DF891E785808226D241F246E; productRefGroup = 5151B46607EBC8890D8DFCC2 /* Products */; projectDirPath = ""; projectRoot = ""; targets = (
+		18DE5D5A9F7D172CF55B6458 /* Project object */ = {isa = PBXProject; attributes = {LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; TargetAttributes = {1E10A75259A6702127AEA8E1 = {CreatedOnToolsVersion = 16.0; LastSwiftMigration = 1600; }; 7FA8C4F876A6BA0C08D7A82F = {CreatedOnToolsVersion = 16.0; }; }; }; buildConfigurationList = 12D04D787E90C9B967248BFD /* Build configuration list for PBXProject "UniversalRuler" */; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, "zh-Hans", "zh-Hant", ja, de, fr, es, pt, ko, ); mainGroup = DF891E785808226D241F246E; productRefGroup = 5151B46607EBC8890D8DFCC2 /* Products */; projectDirPath = ""; projectRoot = ""; targets = (
 				1E10A75259A6702127AEA8E1 /* UniversalRuler */,
 				7FA8C4F876A6BA0C08D7A82F /* UniversalRulerTests */,
 			); };
@@ -85,6 +91,8 @@
 /* Begin PBXResourcesBuildPhase section */
 		E26E44B743A848DED8844ED9 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
 				BCDEA934D2501353B4C4CE9F /* Assets.xcassets in Resources */,
+				AABBCCDDEEFF000000000004 /* Localizable.xcstrings in Resources */,
+				AABBCCDDEEFF000000000002 /* ARPreview.mp4 in Resources */,
 			); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
@@ -219,7 +227,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "iPhone Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 58;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -252,7 +260,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "iPhone Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 58;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -280,7 +288,7 @@
 		D84D11ADE33FF8882F956C27 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 58;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -301,7 +309,7 @@
 		3E4FBF7A95553423807E83EC /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 57;
+				CURRENT_PROJECT_VERSION = 58;
 				DEVELOPMENT_TEAM = Z7Q6D9UZ85;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;

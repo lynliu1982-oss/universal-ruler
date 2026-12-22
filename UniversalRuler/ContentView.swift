@@ -1,119 +1,165 @@
 import SwiftUI
+import AVKit
 
 struct ContentView: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
 
+    private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
     private var columns: [GridItem] {
-        if dynamicTypeSize.isAccessibilitySize {
-            return [GridItem(.flexible())]
-        }
-        return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 2)
+        dynamicTypeSize.isAccessibilitySize ? [GridItem(.flexible())] :
+            Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 2)
     }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    HStack(spacing: 14) {
-                        Image("TapeMeasureLogo")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 52, height: 52)
-                            .clipShape(RoundedRectangle(cornerRadius: 13))
-                            .accessibilityHidden(true)
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 13) {
+                        HStack(spacing: 12) {
+                            Image("TapeMeasureLogo")
+                                .resizable().scaledToFit()
+                                .frame(width: 67, height: 67)
+                                .accessibilityHidden(true)
+                            Text("Universal Ruler")
+                                .font(.largeTitle.bold())
+                                .foregroundStyle(ink)
+                                .accessibilityAddTraits(.isHeader)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 7)
 
-                        Text("万能尺")
-                            .font(.largeTitle.bold())
-                            .accessibilityAddTraits(.isHeader)
-                    }
-
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        tool("AR 尺", detail: "用相机量长度", icon: "view.in.ar", tint: .indigo) {
+                        NavigationLink {
                             ARMeasureView(mode: .length)
                                 .toolbar(.visible, for: .navigationBar)
+                        } label: {
+                            ZStack(alignment: .topLeading) {
+                                ARHomeAnimation()
+                                    .aspectRatio(2, contentMode: .fill)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("AR Ruler").font(.title2.bold())
+                                    Text("Measure with your camera")
+                                        .font(.subheadline)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .foregroundStyle(Color(red: 0.10, green: 0.26, blue: 0.17))
+                                .padding(17)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(height: max(185, min(geometry.size.width - 24, 560) * 0.53))
+                            .clipShape(RoundedRectangle(cornerRadius: 22))
+                            .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.78), lineWidth: 1) }
+                            .contentShape(RoundedRectangle(cornerRadius: 22))
                         }
-                        tool("手机尺", detail: "贴着屏幕读刻度", icon: "ruler", tint: .orange) {
-                            RulerView()
-                        }
-                        tool("量角器", detail: "测量两条边的夹角", icon: "angle", tint: .blue) {
-                            ARMeasureView(mode: .angle)
-                                .toolbar(.visible, for: .navigationBar)
-                        }
-                        tool("激光测距", detail: "量到准星所指物体的距离", icon: "scope", tint: .teal) {
-                            ARMeasureView(mode: .laser)
-                                .toolbar(.visible, for: .navigationBar)
-                        }
-                    }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text("AR Ruler"))
+                        .accessibilityHint(Text("Measure with your camera"))
 
-                    tool("圆测量", detail: "测量直径、周长和面积", icon: "circle.dashed", tint: .purple) {
-                        ARMeasureView(mode: .circle)
-                            .toolbar(.visible, for: .navigationBar)
+                        LazyVGrid(columns: columns, spacing: 11) {
+                            tool("Screen Ruler", detail: "Read the on-screen scale", image: "PhoneRuler") {
+                                RulerView()
+                            }
+                            tool("Protractor", detail: "Measure angles", image: "AngleTool") {
+                                ARMeasureView(mode: .angle).toolbar(.visible, for: .navigationBar)
+                            }
+                            tool("Laser Distance", detail: "Measure distance to a target", image: "LaserTool") {
+                                ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar)
+                            }
+                            tool("Circle Measure", detail: "Diameter, circumference and area", image: "CircleTool") {
+                                ARMeasureView(mode: .circle).toolbar(.visible, for: .navigationBar)
+                            }
+                        }
                     }
+                    .frame(maxWidth: 560)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: 560)
-                .padding(.horizontal, 20)
-                .padding(.top, 20)
-                .padding(.bottom, 28)
-                .frame(maxWidth: .infinity)
+                .background {
+                    LinearGradient(
+                        colors: colorScheme == .dark ?
+                        [Color(red: 0.16, green: 0.24, blue: 0.17), Color(red: 0.26, green: 0.24, blue: 0.18)] :
+                        [Color(red: 0.82, green: 0.90, blue: 0.79), Color(red: 0.96, green: 0.96, blue: 0.89), Color(red: 1.0, green: 0.95, blue: 0.84)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing)
+                        .ignoresSafeArea()
+                }
             }
-            .background {
-                LinearGradient(
-                    colors: [.yellow.opacity(colorScheme == .dark ? 0.13 : 0.21),
-                             Color(uiColor: .systemBackground)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .ignoresSafeArea()
-            }
-            .navigationTitle("万能尺")
+            .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
         }
     }
 
-    private func tool<Destination: View>(
-        _ title: LocalizedStringKey,
-        detail: LocalizedStringKey,
-        icon: String,
-        tint: Color,
-        @ViewBuilder destination: () -> Destination
-    ) -> some View {
+    private func tool<Destination: View>(_ title: LocalizedStringKey, detail: LocalizedStringKey, image: String,
+                                        @ViewBuilder destination: () -> Destination) -> some View {
         NavigationLink(destination: destination()) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Image(systemName: icon)
-                        .font(.system(size: 21, weight: .semibold))
-                        .foregroundStyle(tint)
-                        .frame(width: 44, height: 44)
-                        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .accessibilityHidden(true)
-
+            VStack(spacing: 7) {
+                Image(image).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 114)
+                    .padding(.horizontal, 8)
+                    .accessibilityHidden(true)
                 Text(title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-
+                    .font(.title3.bold())
+                    .foregroundStyle(ink)
+                    .multilineTextAlignment(.center)
                 Text(detail)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(.footnote)
+                    .foregroundStyle(ink.opacity(0.86))
+                    .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
-            .padding(14)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18)
-                    .strokeBorder(tint.opacity(0.15), lineWidth: 1)
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 191)
+            .background {
+                RoundedRectangle(cornerRadius: 22)
+                    .fill(colorScheme == .dark ? Color(white: 0.32).opacity(0.62) : Color(red: 0.84, green: 0.85, blue: 0.85).opacity(0.68))
             }
-            .contentShape(RoundedRectangle(cornerRadius: 18))
+            .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.62), lineWidth: 1) }
+            .contentShape(RoundedRectangle(cornerRadius: 22))
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
         .accessibilityHint(Text(detail))
+    }
+}
+
+private struct ARHomeAnimation: UIViewRepresentable {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    final class PlayerSurface: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        var looper: AVPlayerLooper?
+        let queue = AVQueuePlayer()
+    }
+
+    func makeUIView(context: Context) -> PlayerSurface {
+        let view = PlayerSurface()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = UIColor(red: 0.94, green: 0.95, blue: 0.9, alpha: 1)
+        view.playerLayer.player = view.queue
+        view.playerLayer.videoGravity = .resizeAspectFill
+        if let url = Bundle.main.url(forResource: "ARPreview", withExtension: "mp4") {
+            view.queue.isMuted = true
+            view.looper = AVPlayerLooper(player: view.queue, templateItem: AVPlayerItem(url: url))
+        }
+        return view
+    }
+
+    func updateUIView(_ view: PlayerSurface, context: Context) {
+        if scenePhase == .active && !reduceMotion { view.queue.play() }
+        else { view.queue.pause() }
+    }
+
+    static func dismantleUIView(_ view: PlayerSurface, coordinator: ()) {
+        view.queue.pause()
+        view.looper?.disableLooping()
+        view.queue.removeAllItems()
     }
 }
