@@ -114,17 +114,59 @@ struct ContentView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: 191)
-            .background {
-                RoundedRectangle(cornerRadius: 22)
-                    .fill(colorScheme == .dark ? Color(white: 0.32).opacity(0.62) : Color(red: 0.84, green: 0.85, blue: 0.85).opacity(0.68))
-            }
-            .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.62), lineWidth: 1) }
+            .modifier(HomeToolGlass())
             .contentShape(RoundedRectangle(cornerRadius: 22))
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
         .accessibilityHint(Text(detail))
+    }
+}
+
+// Keep the four secondary tools on one neutral, softly lit glass surface.
+private struct HomeToolGlass: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(
+                    .regular.tint(Color.gray.opacity(colorScheme == .dark ? 0.16 : 0.20)).interactive(),
+                    in: .rect(cornerRadius: 22)
+                )
+        } else {
+            content
+                .background {
+                    shape.fill(.regularMaterial)
+                        .overlay {
+                            shape.fill(
+                                LinearGradient(
+                                    colors: colorScheme == .dark
+                                        ? [Color(white: 0.32).opacity(0.36), Color(white: 0.20).opacity(0.16)]
+                                        : [Color.white.opacity(0.40), Color(white: 0.82).opacity(0.27)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        }
+                        .overlay {
+                            shape.strokeBorder(
+                                LinearGradient(
+                                    colors: [.white.opacity(colorScheme == .dark ? 0.25 : 0.88),
+                                             .gray.opacity(0.34),
+                                             .white.opacity(colorScheme == .dark ? 0.14 : 0.64)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.75
+                            )
+                        }
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.14 : 0.07), radius: 7, x: 0, y: 3)
+                }
+        }
     }
 }
 
