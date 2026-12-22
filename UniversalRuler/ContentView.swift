@@ -1,9 +1,13 @@
 import SwiftUI
 import AVKit
+import StoreKit
+import UIKit
 
 struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
+    @State private var showSubscriptions = false
 
     private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
     private var columns: [GridItem] {
@@ -16,18 +20,9 @@ struct ContentView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 13) {
-                        HStack(spacing: 12) {
-                            Image("TapeMeasureLogo")
-                                .resizable().scaledToFit()
-                                .frame(width: 67, height: 67)
-                                .accessibilityHidden(true)
-                            Text("Universal Ruler")
-                                .font(.largeTitle.bold())
-                                .foregroundStyle(ink)
-                                .accessibilityAddTraits(.isHeader)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 7)
+                        homeHeader
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 7)
 
                         NavigationLink {
                             ARMeasureView(mode: .length)
@@ -89,7 +84,67 @@ struct ContentView: View {
             }
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
+            .manageSubscriptionsSheet(isPresented: $showSubscriptions)
         }
+    }
+
+    @ViewBuilder
+    private var homeHeader: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) {
+                headerActions.frame(maxWidth: .infinity, alignment: .trailing)
+                brand
+            }
+        } else {
+            HStack(spacing: 8) {
+                brand
+                Spacer(minLength: 0)
+                headerActions
+            }
+        }
+    }
+
+    private var brand: some View {
+        HStack(spacing: 8) {
+            Image("TapeMeasureLogo")
+                .resizable().scaledToFit()
+                .frame(width: 58, height: 58)
+                .accessibilityHidden(true)
+            Text("Universal Ruler")
+                .font(.largeTitle.bold())
+                .foregroundStyle(ink)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                .minimumScaleFactor(0.72)
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: 8) {
+            headerButton("crown.fill", label: "Subscriptions",
+                         color: Color(red: 0.90, green: 0.61, blue: 0.05)) {
+                showSubscriptions = true
+            }
+            headerButton("gearshape", label: "Settings", color: ink) {
+                guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                openURL(url)
+            }
+        }
+        .fixedSize()
+    }
+
+    private func headerButton(_ symbol: String, label: LocalizedStringKey, color: Color,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(color)
+                .frame(width: 44, height: 44)
+                .modifier(HomeToolGlass(shape: Circle()))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
     }
 
     private func tool<Destination: View>(_ title: LocalizedStringKey, detail: LocalizedStringKey, image: String,
@@ -114,7 +169,7 @@ struct ContentView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: 191)
-            .modifier(HomeToolGlass())
+            .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 22, style: .continuous)))
             .contentShape(RoundedRectangle(cornerRadius: 22))
         }
         .buttonStyle(.plain)
@@ -125,28 +180,28 @@ struct ContentView: View {
 }
 
 // Keep the four secondary tools on one neutral, softly lit glass surface.
-private struct HomeToolGlass: ViewModifier {
+private struct HomeToolGlass<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
-    private let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+    let shape: S
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
                 .glassEffect(
-                    .regular.tint(Color.gray.opacity(colorScheme == .dark ? 0.16 : 0.20)).interactive(),
-                    in: .rect(cornerRadius: 22)
+                    .regular.tint(Color(white: 0.72).opacity(colorScheme == .dark ? 0.18 : 0.24)).interactive(),
+                    in: shape
                 )
         } else {
             content
                 .background {
-                    shape.fill(.regularMaterial)
+                    shape.fill(.ultraThinMaterial)
                         .overlay {
                             shape.fill(
                                 LinearGradient(
                                     colors: colorScheme == .dark
                                         ? [Color(white: 0.32).opacity(0.36), Color(white: 0.20).opacity(0.16)]
-                                        : [Color.white.opacity(0.40), Color(white: 0.82).opacity(0.27)],
+                                        : [Color(white: 0.90).opacity(0.27), Color(white: 0.75).opacity(0.20)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
