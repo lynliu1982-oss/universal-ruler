@@ -1323,6 +1323,39 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertNil(model.pendingPoint)
     }
 
+    func testAmbiguousEdgeRejectsBackground() {
+        XCTAssertFalse(acceptsReticleEdge(nearbyCloser: 6, closestRadius: 1,
+                                            sameContrast: 0, otherContrast: 80))
+        XCTAssertFalse(acceptsReticleEdge(nearbyCloser: 5, closestRadius: 4,
+                                            sameContrast: 6, otherContrast: 7))
+        XCTAssertTrue(acceptsReticleEdge(nearbyCloser: 0, closestRadius: 7,
+                                           sameContrast: nil, otherContrast: nil))
+    }
+
+    func testRejectedLiDARCannotFallThroughToFloor() {
+        let model = makeBuild31Model(mode: .length)
+        model.viewSize = CGSize(width: 400, height: 800)
+        let floorPoint = ArPoint(0, 0, -1.4)
+        let floorHit = HitCandidate(
+            type: .existingPlaneGeometry, position: floorPoint,
+            normal: ArPoint(0, 1, 0), planeId: UUID(), distance: 1.4,
+            planeCenter: floorPoint, planeExtent: ArPoint(2, 0, 2),
+            planeTransform: matrix_identity_float4x4
+        )
+        model.setDepthSupported(true)
+        for _ in 0..<5 {
+            model.resolveReticle(
+                depthPoint: nil, depthZ: 1.4, depthNormal: nil,
+                geometryHits: [floorHit], estimatedHits: [],
+                cameraPosition: ArPoint(0, 1, 0), cameraTransform: matrix_identity_float4x4,
+                project: { _ in CGPoint(x: 200, y: 400) }
+            )
+        }
+        XCTAssertNil(model.reticle)
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+    }
+
     func testDepthPointProjectingOffReticleFallsBackToPlane() {
         // 构建 38：瞄地面、深度采样打到桌面时，深度落点投影回屏幕
         // 偏离准星中心，改用平面命中，不把点钉到没瞄的位置；

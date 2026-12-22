@@ -351,6 +351,18 @@ func bestEstimatedHit(_ hits: [HitCandidate]) -> HitCandidate? {
 
 // MARK: 激光雷达深度（sceneDepth）
 //
+
+// Never move the ray. At a depth discontinuity use native camera luma only
+// to validate the center sample, never to invent a missing foreground depth.
+func acceptsReticleEdge(nearbyCloser: Int, closestRadius: Int,
+                         sameContrast: Int?, otherContrast: Int?) -> Bool {
+    guard nearbyCloser >= 2 else { return true }
+    if closestRadius <= 2 { return false }
+    guard let sameContrast, let otherContrast else { return false }
+    return sameContrast <= 18 && otherContrast >= sameContrast + 20
+}
+
+
 /// View coordinates account for the rotation and crop of the camera preview.
 func reticleDepthPixel(
     screenPoint: CGPoint,
@@ -1737,26 +1749,25 @@ final class ARMeasureModel: ObservableObject {
         var surfaceNormal: ArPoint?
         var planeID: UUID?
         var source: ReticleSource
-
-        // 落点来源（构建 19）：激光雷达深度优先。深度是逐像素直接测的，
-        // 不依赖视觉特征，空白墙上比平面锚点稳——平面锚点在特征少的墙上
-        // 会飘，截图里“平面”来源 + 稳定门永远过不去就是这么来的。
-        // 深度与平面差 2cm 以内才认（差多了说明深度打到了前景东西上，
-        // 用平面）；深度法线拿不到时借平面法线（同一面，深度已对上）。
-        // 瞄哪定哪（构建 45，用户定）：所有模式深度永远优先。
-        // 瞄 30 厘米的物体、后面平面在 80 厘米，深度与平面差得
-        // 多恰恰说明瞄中了前景，不能反过来定到后面平面上。
-        // 采样打偏到别的表面由下面的投影校验（构建 38）兜底。
         if let depthPoint {
+            // A nearer geometry hit contradicts a distant depth reading.
+            // Reject both instead of snapping to either surface.
+            if depthSupported, let plane,
+               plane.position.distance(to: cameraPosition) + 0.08 < depthPoint.distance(to: cameraPosition) {
+                clearReticle()
+                return
+            }
             position = depthPoint
-            // 法线优先用平面法线（构建 41）：瞄到哪个面，圆盘就贴
-            // 哪个面；深度梯度法线逐帧噪声大，圆盘跟着颤。没有
-            // 平面命中时才用深度法线。位置仍用深度点（空白墙上
-            // 平面锚点会飘，构建 19 的教训不回退）。
-            surfaceNormal = plane?.normal ?? depthNormal
-            planeID = plane?.planeId
+            let matchingPlane = plane.flatMap { hit -> HitCandidate? in
+                guard hit.position.distance(to: depthPoint) <= 0.025 else { return nil }
+                if let depthNormal, let planeNormal = hit.normal, abs(simd_dot(planeNormal, depthNormal)) < 0.90 { return nil }
+                return hit
+            }
+            let usablePlane = depthSupported ? matchingPlane : plane
+            surfaceNormal = usablePlane?.normal ?? depthNormal
+            planeID = usablePlane?.planeId
             source = .depth
-        } else if let plane {
+        } else if !depthSupported, let plane {
             position = plane.position
             surfaceNormal = plane.normal
             planeID = plane.planeId
@@ -1773,11 +1784,14 @@ final class ARMeasureModel: ObservableObject {
             return
         }
 
-        // 落点投影校验（构建 38）：深度落点投影回屏幕必须落在准星
-        // 中心附近。偏出 15pt 说明深度采样打到了别的表面（瞄地面、
-        // 采样打到桌沿，点就钉到桌面上），这时改用平面命中；没有
-        // 平面命中就宁可不出准星，也不把点钉到没瞄的位置。
-        if source == .depth, let projectedDepth = project(position),
+        // A rejected LiDAR observation cannot be replaced by background geometry.
+        if depthSupported {
+            guard let projected = project(position), projected.distance(to: target) <= 3 else {
+                clearReticle()
+                return
+            }
+        }
+        if !depthSupported, source == .depth, let projectedDepth = project(position),
            projectedDepth.distance(to: target) > 15 {
             if let plane {
                 position = plane.position
@@ -1815,6 +1829,7 @@ final class ARMeasureModel: ObservableObject {
             // 锁住时先看还出没出解锁半径：18pt 内保住锁，手抖不掉；
             // 拖出去了才松开，再看圈内有没有别的端点。
             if let locked = lockedEndpoint, let lockedScreen = lockedEndpointScreenPoint,
+               (!depthSupported || locked.distance(to: position) <= 0.04),
                lockedScreen.distance(to: target) <= kEndpointSnapExitRadiusPoints {
                 endpoint = locked
                 snapKind = .endpoint
@@ -1828,7 +1843,7 @@ final class ARMeasureModel: ObservableObject {
                 for candidate in measurement.completedEndpoints {
                     guard let screen = project(candidate) else { continue }
                     let d = screen.distance(to: target)
-                    if d < nearestDist {
+                    if d < nearestDist && (!depthSupported || candidate.distance(to: position) <= 0.04) {
                         nearestDist = d
                         nearest = candidate
                         nearestScreen = screen
@@ -1850,6 +1865,7 @@ final class ARMeasureModel: ObservableObject {
         }
         if let previous = reticle, let lastTarget,
            previous.source != source || previous.planeId != planeID ||
+           previous.position.distance(to: point) > 0.05 ||
            previous.snapKind != snapKind || screenDistance(lastTarget, target) > 2 {
             stability.reset()
             smoother.reset()
@@ -1857,7 +1873,7 @@ final class ARMeasureModel: ObservableObject {
         }
         stability.add(point)
         // 锁定后落点就是锁定坐标，不再经过平滑（锁定点在世界坐标里不动）。
-        let displayed = endpoint ?? smoother.smooth(point)
+        let displayed = endpoint ?? (depthSupported ? point : smoother.smooth(point))
         let projected = project(displayed) ?? target
         lastTarget = target
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
@@ -2020,7 +2036,9 @@ final class ARMeasureModel: ObservableObject {
             setMessage("先对准平面或物体表面")
             return
         }
-        guard stability.isStable, ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
+        guard let resolvedTarget = lastTarget,
+              screenDistance(resolvedTarget, currentReticleScreenPoint()) <= 2,
+              stability.isStable, ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
             setMessage("落点还在漂移，稍等一下")
             return
         }

@@ -635,6 +635,97 @@ private struct ARViewContainer: UIViewRepresentable {
     }
 }
 
+private func checkedReticleSurface(
+    data: ARDepthData, image: CVPixelBuffer, pixel: CGPoint, center: Float,
+    intrinsics: simd_float3x3, transform: simd_float4x4
+) -> (depth: Float, normal: ArPoint?)? {
+    let map = data.depthMap
+    let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+    guard let confidence = data.confidenceMap,
+          CVPixelBufferGetWidth(confidence) == w, CVPixelBufferGetHeight(confidence) == h,
+          CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+    guard CVPixelBufferLockBaseAddress(confidence, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(confidence, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(map),
+          let quality = CVPixelBufferGetBaseAddress(confidence) else { return nil }
+    let strideZ = CVPixelBufferGetBytesPerRow(map), strideQ = CVPixelBufferGetBytesPerRow(confidence)
+    let x = Int(pixel.x.rounded()), y = Int(pixel.y.rounded())
+    var samples: [SIMD3<Float>] = []
+    var closer = 0, closest = 7, split = false
+    let jump = max(Float(0.055), center * 0.045)
+    for j in max(0,y-6)...min(h-1,y+6) {
+        for i in max(0,x-6)...min(w-1,x+6) {
+            let z = base.load(fromByteOffset: j*strideZ + i*4, as: Float.self)
+            guard z.isFinite, z > 0 else { continue }
+            let radius = max(abs(i-x), abs(j-y))
+            if abs(z-center) > jump {
+                split = true
+                if z < center { closer += 1; closest = min(closest, radius) }
+            }
+            let q = quality.load(fromByteOffset: j*strideQ+i, as: UInt8.self)
+            if q >= UInt8(ARConfidenceLevel.medium.rawValue) {
+                samples.append(SIMD3(Float(i), Float(j), z))
+            }
+        }
+    }
+    if split {
+        guard CVPixelBufferGetPlaneCount(image) >= 2,
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let luma = CVPixelBufferGetBaseAddressOfPlane(image, 0) else { return nil }
+        let iw = CVPixelBufferGetWidthOfPlane(image, 0), ih = CVPixelBufferGetHeightOfPlane(image, 0)
+        let row = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        func brightness(_ u: Float, _ v: Float) -> Int {
+            let a = min(iw-1, Int((u * Float(iw) / Float(w)).rounded()))
+            let b = min(ih-1, Int((v * Float(ih) / Float(h)).rounded()))
+            return Int(luma.load(fromByteOffset: b*row+a, as: UInt8.self))
+        }
+        let target = brightness(Float(pixel.x), Float(pixel.y))
+        var same = [Int](), other = [Int]()
+        for p in samples {
+            let delta = abs(brightness(p.x,p.y)-target)
+            if abs(p.z-center) <= jump { same.append(delta) }
+            else { other.append(delta) }
+        }
+        guard same.count >= 10 else { return nil }
+        let a = same.sorted()[same.count/2]
+        let b: Int? = other.count >= 3 ? other.sorted()[other.count/2] : nil
+        guard acceptsReticleEdge(nearbyCloser: closer, closestRadius: closest,
+                                  sameContrast: a, otherContrast: b) else { return nil }
+        if let b, b + 12 < a { return nil }
+    }
+
+    // Inverse depth is affine on a plane. Fit around the fractional aim
+    // coordinate, excluding samples across the depth step.
+    var matrix = simd_float3x3(diagonal: SIMD3<Float>(repeating: 0))
+    var rhs = SIMD3<Float>(repeating: 0)
+    var count = 0
+    for p in samples where abs(p.z-center) <= jump {
+        let v = SIMD3<Float>(p.x-Float(pixel.x), p.y-Float(pixel.y), 1)
+        matrix.columns.0 += v * v.x
+        matrix.columns.1 += v * v.y
+        matrix.columns.2 += v
+        rhs += v / p.z
+        count += 1
+    }
+    guard count >= 10, simd_determinant(matrix) > 0.01 else {
+        if split { return nil }
+        return (center, nil)
+    }
+    let fit = matrix.inverse * rhs
+    let z = 1 / fit.z
+    guard z.isFinite, abs(z-center) <= 0.025 else {
+        if split { return nil }
+        return (center, nil)
+    }
+    let c = fit.z - fit.x * Float(pixel.x) - fit.y * Float(pixel.y)
+    let n = intrinsics.transpose * SIMD3<Float>(fit.x, fit.y, c)
+    let world = transform * SIMD4<Float>(-n.x, n.y, n.z, 0)
+    let normal = simd_normalize(SIMD3<Float>(world.x, world.y, world.z))
+    return (split ? z : center, normal)
+}
+
 // MARK: - AR 会话协调器：每帧管线 + RealityKit 实体同步
 
 private final class ARCoordinator: NSObject, ARSessionDelegate {
@@ -710,15 +801,16 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                         depthSize: depthSize
                     )
                     depthZ = depth
-                    depthPoint = unprojectDepthPoint(
-                        pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: depth,
-                        intrinsics: intrinsics, cameraTransform: cameraTransform
-                    )
-                    depthNormal = depthSurfaceNormal(
-                        depthMap: depthMap, intrinsics: intrinsics,
-                        cameraTransform: cameraTransform, cameraPosition: cameraPosition,
-                        sampleX: x, sampleY: y
-                    )
+                    if let surface = checkedReticleSurface(
+                        data: depthData, image: frame.capturedImage, pixel: pixel,
+                        center: depth, intrinsics: intrinsics, transform: cameraTransform
+                    ) {
+                        depthPoint = unprojectDepthPoint(
+                            pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: surface.depth,
+                            intrinsics: intrinsics, cameraTransform: cameraTransform
+                        )
+                        depthNormal = surface.normal
+                    }
                 }
             }
         }
