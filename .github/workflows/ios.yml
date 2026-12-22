@@ -29,11 +29,11 @@ on:
 jobs:
   build-ios:
     # Xcode version selection: same verified approach as the shared workflow —
-    # macos-latest, which tracks the current stable Xcode. No xcode-select pin.
+    # Use standard macOS 26 Intel capacity while ARM64 hosted runners are congested.
     # The "Show Xcode version" step below prints the exact version used so
     # every run is traceable; if a future Xcode breaks the build, pin with
     # `sudo xcode-select -s /Applications/Xcode_<ver>.app` in that step.
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - name: Checkout app code
         uses: actions/checkout@v4
