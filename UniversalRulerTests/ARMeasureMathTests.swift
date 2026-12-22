@@ -1500,3 +1500,35 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
 }
+
+extension ARMeasureMathTests {
+    func testVisualRimWithoutDepthAndMovedFrame() throws {
+        func ellipse(_ offset: CGFloat, _ b: CGFloat) -> [CGPoint] {
+            (0..<96).map { i -> CGPoint in
+                let t = CGFloat(i) * 2 * .pi / 96
+                return CGPoint(x: 180 + offset + 80*cos(t), y: 280 + b*sin(t))
+            }
+        }
+        let circle = try XCTUnwrap(VisualRim.fit(ellipse(0,80)))
+        let tilt = try XCTUnwrap(VisualRim.fit(ellipse(0,40)))
+        XCTAssertTrue(circle.contains(CGPoint(x: 180, y: 280)))
+        XCTAssertFalse(tilt.contains(CGPoint(x: 180, y: 350)))
+        let shifted = try XCTUnwrap(VisualRim.fit(ellipse(40,40)))
+        XCTAssertGreaterThan(shifted.difference(from: tilt), 0.22)
+        XCTAssertLessThan(tilt.difference(from: tilt), 0.01)
+        XCTAssertNil(VisualRim.fit(ellipse(0,6)))
+    }
+
+    func testMeasuredRimSurvivesPreviewLossUntilReset() {
+        let model = makeBuild31Model(mode: .circle)
+        let circle = DetectedCircle(center: ArPoint(0,0,-1), radius: 0.12,
+                                    normal: ArPoint(0,0,1), source: .depth)
+        model.lockMeasuredRim(circle)
+        model.updateAutoCircle(nil, now: 100)
+        XCTAssertTrue(model.circleLocked)
+        XCTAssertEqual(model.detectedCircle?.radius, circle.radius)
+        model.unlockCircle()
+        XCTAssertNil(model.detectedCircle)
+        XCTAssertFalse(model.circleLocked)
+    }
+}

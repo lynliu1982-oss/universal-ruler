@@ -1130,6 +1130,80 @@ struct DetectedRectangle {
     }
 }
 
+/// Screen coordinates only. Never reuse these vertices with another frame's depth.
+struct VisualRim {
+    let points: [CGPoint]
+    let center: CGPoint
+    let radius: CGFloat
+
+    func difference(from old: VisualRim) -> CGFloat {
+        let shift = hypot(center.x-old.center.x, center.y-old.center.y)
+        let scale = max(1, old.radius)
+        let shape = points.map { p -> CGFloat in
+            let x = p.x - center.x + old.center.x
+            let y = p.y - center.y + old.center.y
+            return old.points.map { hypot($0.x-x, $0.y-y) }.min() ?? scale
+        }.reduce(CGFloat.zero, +) / CGFloat(points.count)
+        return (shift + shape) / scale
+    }
+
+    func contains(_ p: CGPoint) -> Bool {
+        let path = CGMutablePath()
+        path.addLines(between: points)
+        path.closeSubpath()
+        return path.contains(p)
+    }
+
+    static func fit(_ raw: [CGPoint]) -> VisualRim? {
+        guard raw.count >= 12 else { return nil }
+        let closed = raw + [raw[0]]
+        var lengths: [CGFloat] = [0]
+        for i in raw.indices {
+            let a = closed[i], b = closed[i+1]
+            lengths.append(lengths[i] + hypot(a.x-b.x, a.y-b.y))
+        }
+        let total = lengths[raw.count]
+        guard total >= 80 else { return nil }
+        // Uniform arc length avoids bias toward densely sampled corners.
+        var rim: [CGPoint] = []
+        var j = 0
+        for i in 0..<48 {
+            let d = CGFloat(i) * total / 48
+            while j+1 < raw.count && lengths[j+1] <= d { j += 1 }
+            let t = (d-lengths[j]) / max(0.0001, lengths[j+1]-lengths[j])
+            let a = closed[j], b = closed[j+1]
+            rim.append(CGPoint(x: a.x+t*(b.x-a.x), y: a.y+t*(b.y-a.y)))
+        }
+        let cx = rim.reduce(CGFloat.zero) { $0 + $1.x } / 48
+        let cy = rim.reduce(CGFloat.zero) { $0 + $1.y } / 48
+        var xx: CGFloat = 0, xy: CGFloat = 0
+        for p in rim {
+            let x = p.x-cx, y = p.y-cy
+            xx += x*x-y*y
+            xy += 2*x*y
+        }
+        let angle = atan2(2*xy, xx)/2
+        let u = cos(angle), v = sin(angle)
+        let rotated = rim.map { p -> CGPoint in
+            let x = p.x-cx, y = p.y-cy
+            return CGPoint(x: x*u+y*v, y: y*u-x*v)
+        }
+        let a = rotated.map { abs($0.x) }.max() ?? 0
+        let b = rotated.map { abs($0.y) }.max() ?? 0
+        guard min(a,b) >= 9, min(a,b) >= 0.32*max(a,b) else { return nil }
+        var error: CGFloat = 0, area: CGFloat = 0
+        for i in rotated.indices {
+            let p = rotated[i], q = rotated[(i+1)%48]
+            let delta = hypot(p.x/a,p.y/b)-1
+            error += delta*delta
+            area += p.x*q.y-p.y*q.x
+        }
+        guard error/48 < 0.0064, abs(area) > 1.74 * .pi * a * b else { return nil }
+        return VisualRim(points: rim, center: CGPoint(x: cx,y: cy), radius: max(a,b))
+    }
+}
+
+
 /// 自动识别出的圆形（已校验）。
 struct DetectedCircle {
     let center: ArPoint
@@ -1618,6 +1692,10 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var protractorDiscs: [ProtractorDiscOverlay] = []
     /// 自动识别出的矩形 / 圆形（准星停留 0.5 秒后才出现；准星挪开即消失）。
     @Published private(set) var detectedRectangle: DetectedRectangle?
+    @Published var visualRims: [VisualRim] = []
+    @Published var measuringRim = false
+    var rimGeneration = 0
+    var measureRimHandler: ((VisualRim) -> Void)?
     @Published private(set) var detectedCircle: DetectedCircle?
     /// 圆识别调试行（构建 54）：卡在哪一关直接显示，不再没反应。
     @Published private(set) var circleDebug: String = ""
@@ -2372,12 +2450,28 @@ final class ARMeasureModel: ObservableObject {
         if circleDebug != text { circleDebug = text }
     }
 
+    func resetRimPreview() {
+        rimGeneration += 1
+        visualRims = []
+        measuringRim = false
+        updateCircleDebug("")
+    }
+
+    func lockMeasuredRim(_ circle: DetectedCircle) {
+        guard mode == .circle, !circleManualMode, !circleLocked else { return }
+        resetRimPreview()
+        detectedCircle = circle
+        circleLocked = true
+        sceneVersion += 1
+    }
+
     func lockCircle() {
         guard detectedCircle != nil else { return }
         circleLocked = true
     }
 
     func unlockCircle() {
+        resetRimPreview()
         circleLocked = false
         circleManualPoints = []
         detectedCircle = nil
@@ -2386,6 +2480,7 @@ final class ARMeasureModel: ObservableObject {
     }
 
     func setCircleManualMode(_ on: Bool) {
+        resetRimPreview()
         circleManualMode = on
         trackedCircle = nil
         circleManualPoints = []
