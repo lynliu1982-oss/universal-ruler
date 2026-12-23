@@ -1220,7 +1220,7 @@ final class ARMeasureMathTests: XCTestCase {
                                            sameContrast: nil, otherContrast: nil))
     }
 
-    func testRejectedLiDARCannotFallThroughToFloor() {
+    func testMissingCenterDepthUsesNativePlaneOnLiDAR() {
         let model = makeBuild31Model(mode: .length)
         model.viewSize = CGSize(width: 400, height: 800)
         let floorPoint = ArPoint(0, 0, -1.4)
@@ -1239,9 +1239,9 @@ final class ARMeasureMathTests: XCTestCase {
                 project: { _ in CGPoint(x: 200, y: 400) }
             )
         }
-        XCTAssertNil(model.reticle)
+        XCTAssertEqual(model.reticle?.source, .plane)
         model.placePoint()
-        XCTAssertNil(model.pendingPoint)
+        XCTAssertEqual(model.pendingPoint, floorPoint)
     }
 
     func testDepthPointProjectingOffReticleFallsBackToPlane() {
@@ -1428,28 +1428,57 @@ extension ARMeasureMathTests {
 }
 
 extension ARMeasureMathTests {
-    func testMissingDepthAllowsGeometryButNotFloorBehindEdge() {
+    func testNearestRayWinsAndFirstFrameCanBePlaced() {
         let model = makeBuild31Model()
         model.viewSize = CGSize(width: 400, height: 800)
         model.setDepthSupported(true)
-        let p = ArPoint(0, 0, -1.4)
-        let hit = HitCandidate(type: .existingPlaneGeometry, position: p,
-            normal: ArPoint(0, 1, 0), planeId: UUID(), distance: 1.4,
-            planeCenter: nil, planeExtent: nil, planeTransform: nil)
-        func sample(_ limit: Float?) {
-            model.resolveReticle(depthPoint: nil, depthZ: nil, foregroundLimit: limit,
-                depthNormal: nil, geometryHits: [hit], estimatedHits: [],
+        func hit(_ type: HitType, _ z: Float) -> HitCandidate {
+            HitCandidate(type: type, position: ArPoint(0, 0, -z),
+                normal: ArPoint(0, 0, 1), planeId: nil, distance: z,
+                planeCenter: nil, planeExtent: nil, planeTransform: nil)
+        }
+        func sample(_ depth: Float?, _ estimated: [HitCandidate]) {
+            model.resolveReticle(depthPoint: depth.map { ArPoint(0,0,-$0) }, depthZ: depth,
+                depthNormal: nil, geometryHits: [hit(.existingPlaneGeometry, 2)], estimatedHits: estimated,
                 cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
                 project: { _ in CGPoint(x: 200, y: 400) })
         }
-        sample(0.7)
-        XCTAssertNil(model.reticle)
-        for _ in 0..<4 { sample(nil) }
-        XCTAssertEqual(model.reticle?.source, .plane)
+        sample(nil, [hit(.estimatedPlane, 1)])
+        XCTAssertEqual(model.reticle?.source, .estimatedPlane)
         model.placePoint()
-        XCTAssertEqual(model.pendingPoint, p)
-        sample(0.7)
-        XCTAssertNil(model.reticle)
-        XCTAssertEqual(model.pendingPoint, p)
+        XCTAssertEqual(model.pendingPoint, ArPoint(0,0,-1))
+        sample(0.7, [hit(.estimatedPlane, 1)])
+        XCTAssertEqual(model.reticle?.source, .depth)
+        sample(3, [hit(.estimatedPlane, 4)])
+        XCTAssertEqual(model.reticle?.source, .plane)
+    }
+
+    func testProjectedDiscScalesWithDepth() {
+        func diameter(_ z: Float) -> CGFloat {
+            projectedDisc(at: ArPoint(0,0,-z), normal: ArPoint(0,0,1),
+                          camera: .zero, cameraTransform: matrix_identity_float4x4) { p in
+                CGPoint(x: CGFloat(-500 * p.x / p.z), y: 0)
+            }.diameter
+        }
+        XCTAssertEqual(diameter(1), 60, accuracy: 0.01)
+        XCTAssertEqual(diameter(2), 30, accuracy: 0.01)
+        XCTAssertEqual(diameter(0.1), 128)
+        XCTAssertEqual(diameter(10), 28)
+    }
+
+    func testDashTaperReversesWithCameraDepth() {
+        func widths(_ a: CGFloat, _ b: CGFloat) -> [CGFloat] {
+            let line = SegmentLineOverlay(id: "test", from: .zero, to: CGPoint(x: 200, y: 0),
+                                          startScale: a, endScale: b)
+            var values = [CGFloat]()
+            line.forEachDash { _, _, width in values.append(width) }
+            return values
+        }
+        let near = SegmentLineOverlay.scale(2)
+        let far = SegmentLineOverlay.scale(0.5)
+        let forward = widths(near, far), reverse = widths(far, near)
+        XCTAssertGreaterThan(forward.first ?? 0, forward.last ?? 0)
+        XCTAssertLessThan(reverse.first ?? 0, reverse.last ?? 0)
+        XCTAssertEqual(Set(widths(near, near)).count, 1)
     }
 }

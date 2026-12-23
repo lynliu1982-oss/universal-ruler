@@ -1,0 +1,28 @@
+name: Ruler simulator tests
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          # Logic tests (UniversalRulerTests) run on any available iPhone simulator.
+          SIMULATOR_ID=$(xcrun simctl list devices available | grep -m1 "iPhone" | grep -oE "[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}" || true)
+          if [ -z "$SIMULATOR_ID" ]; then
+            echo "::error::no available iPhone simulator found"
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Using simulator $SIMULATOR_ID"
+          xcodebuild test \
+            -project UniversalRuler.xcodeproj \
+            -scheme UniversalRuler \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -only-testing:UniversalRulerTests
+

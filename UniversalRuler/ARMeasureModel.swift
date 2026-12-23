@@ -334,26 +334,6 @@ func isPlaceableWithoutDepth(_ h: HitCandidate) -> Bool {
 }
 
 /// 从命中结果里挑真正能落点的那个（只认实测范围内的平面命中）；没有返回 nil。
-// A missing center sample may still have foreground evidence around the crosshair.
-func nearbyForegroundLimit(map: CVPixelBuffer, x: Int, y: Int) -> Float? {
-    let width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map)
-    guard x >= 0, y >= 0, x < width, y < height,
-          CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32,
-          CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
-    defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
-    guard let base = CVPixelBufferGetBaseAddress(map) else { return nil }
-    let stride = CVPixelBufferGetBytesPerRow(map)
-    var first = Float.infinity, second = Float.infinity
-    for j in max(0, y - 3)...min(height - 1, y + 3) {
-        for i in max(0, x - 3)...min(width - 1, x + 3) {
-            let z = base.load(fromByteOffset: j * stride + i * 4, as: Float.self)
-            guard z.isFinite, z > 0 else { continue }
-            if z < first { second = first; first = z }
-            else if z < second { second = z }
-        }
-    }
-    return second.isFinite ? second : nil
-}
 
 func selectPlaceableHit(_ hits: [HitCandidate]) -> HitCandidate? {
     let placeable = hits.filter(isPlaceableWithoutDepth)
@@ -1220,7 +1200,7 @@ enum ReticleSource: Equatable {
     case depth
     /// 已检测平面实际几何内的命中。
     case plane
-    /// 估算平面（仅无激光雷达设备上的后备）。
+    /// 估算平面（也包括场景网格）。
     case estimatedPlane
 
     var label: String {
@@ -1245,6 +1225,8 @@ struct ReticleState: Equatable {
     /// 圆盘短长轴比 = |法线 · 视线方向|：1 正圆，0 细线。
     let discRatio: Double
     let source: ReticleSource
+    var diameter: CGFloat = 72
+    var rotation: Double = 0
 
     static func == (lhs: ReticleState, rhs: ReticleState) -> Bool {
         lhs.position == rhs.position
@@ -1255,6 +1237,7 @@ struct ReticleState: Equatable {
             && lhs.screenPoint == rhs.screenPoint
             && lhs.discRatio == rhs.discRatio
             && lhs.source == rhs.source
+            && lhs.diameter == rhs.diameter && lhs.rotation == rhs.rotation
     }
 }
 
@@ -1279,6 +1262,28 @@ struct SegmentLineOverlay: Identifiable, Equatable {
     let id: String
     let from: CGPoint
     let to: CGPoint
+    var startScale: CGFloat = 1
+    var endScale: CGFloat = 1
+
+    // Inverse camera depth interpolates linearly along a projected segment.
+    static func scale(_ inverseDepth: CGFloat) -> CGFloat {
+        min(1.85, max(0.68, 0.55 + inverseDepth * 0.65))
+    }
+
+    func forEachDash(_ draw: (CGPoint, CGPoint, CGFloat) -> Void) {
+        let dx = to.x - from.x, dy = to.y - from.y
+        let length = hypot(dx, dy)
+        guard length.isFinite, length > 0 else { return }
+        func point(_ s: CGFloat) -> CGPoint {
+            CGPoint(x: from.x + dx * (s / length), y: from.y + dy * (s / length))
+        }
+        var offset: CGFloat = 0
+        while offset < length {
+            let scale = max(0.5, startScale + (endScale - startScale) * offset / length)
+            draw(point(offset), point(min(length, offset + 7 * scale)), 2 * scale)
+            offset += 12 * scale
+        }
+    }
 }
 
 /// 端点圆点（构建 37）：和虚线同一层 2D 覆盖层、同一份投影坐标，
@@ -1289,6 +1294,8 @@ struct EndpointDotOverlay: Identifiable, Equatable {
     let point: CGPoint
     /// 待定点画琥珀大点，已完成线段端点画白点。
     let isPending: Bool
+    var scale: CGFloat = 1
+    var diameter: CGFloat { (isPending ? 14 : 10) * sqrt(scale) }
 }
 
 // MARK: 量角器圆盘（构建 28）
@@ -1505,7 +1512,6 @@ final class ARMeasureModel: ObservableObject {
     func resolveReticle(
         depthPoint: ArPoint?,
         depthZ: Float?,
-        foregroundLimit: Float? = nil,
         depthNormal: ArPoint?,
         geometryHits: [HitCandidate],
         estimatedHits: [HitCandidate],
@@ -1519,7 +1525,44 @@ final class ARMeasureModel: ObservableObject {
         var surfaceNormal: ArPoint?
         var planeID: UUID?
         var source: ReticleSource
-        if let depthPoint {
+        if mode == .length {
+            // ARView.raycast returns nearest first. .estimatedPlane + .any
+            // intersects the scene mesh too. Never discard a hit for a nearby edge.
+            let ray = (estimatedHits + geometryHits)
+                .filter { $0.distance.isFinite && $0.distance > 0 }
+                .min { $0.distance < $1.distance }
+            let usableDepth = depthPoint.flatMap { p -> ArPoint? in
+                if let pixel = project(p), pixel.distance(to: target) > 15 { return nil }
+                return p
+            }
+            // Prefer native surface hits, except when the center depth sees
+            // a closer foreground object. Do not average the two surfaces.
+            let useDepth: Bool
+            if let hit = ray, let p = usableDepth {
+                let sameSurface = hit.position.distance(to: p) <= 0.025
+                useDepth = p.distance(to: cameraPosition) < hit.distance ||
+                    (sameSurface && estimatedHits.isEmpty)
+            } else {
+                useDepth = ray == nil
+            }
+            if useDepth, let p = usableDepth {
+                position = p
+                let matching = plane.flatMap { $0.position.distance(to: p) <= 0.025 ? $0 : nil }
+                surfaceNormal = matching?.normal ?? depthNormal
+                planeID = matching?.planeId
+                source = .depth
+            } else if let hit = ray {
+                position = hit.position
+                surfaceNormal = hit.normal
+                planeID = hit.planeId
+                if case .existingPlaneGeometry = hit.type { source = .plane }
+                else { source = .estimatedPlane }
+            } else {
+                clearReticle()
+                isOutOfRange = (depthZ ?? 0) > 5
+                return
+            }
+        } else if let depthPoint {
             // A nearer geometry hit contradicts a distant depth reading.
             // Reject both instead of snapping to either surface.
             if depthSupported, let plane,
@@ -1537,19 +1580,7 @@ final class ARMeasureModel: ObservableObject {
             surfaceNormal = usablePlane?.normal ?? depthNormal
             planeID = usablePlane?.planeId
             source = .depth
-        } else if let plane, !depthSupported || (mode == .length && depthZ == nil) {
-            // Never fall through a rejected edge to the floor. Only use real ARKit geometry.
-            if depthSupported {
-                guard case .existingPlaneGeometry = plane.type, plane.planeId != nil else {
-                    clearReticle()
-                    return
-                }
-                let planeZ = forwardDepth(plane.position, cameraTransform: cameraTransform)
-                guard planeZ > 0, planeZ <= (foregroundLimit ?? Float.infinity) + 0.08 else {
-                    clearReticle()
-                    return
-                }
-            }
+        } else if !depthSupported, let plane {
             position = plane.position
             surfaceNormal = plane.normal
             planeID = plane.planeId
@@ -1567,13 +1598,13 @@ final class ARMeasureModel: ObservableObject {
         }
 
         // A rejected LiDAR observation cannot be replaced by background geometry.
-        if depthSupported {
-            guard let projected = project(position), projected.distance(to: target) <= (mode == .length ? 15 : 3) else {
+        if mode != .length && depthSupported {
+            guard let projected = project(position), projected.distance(to: target) <= 3 else {
                 clearReticle()
                 return
             }
         }
-        if !depthSupported, source == .depth, let projectedDepth = project(position),
+        if mode != .length, !depthSupported, source == .depth, let projectedDepth = project(position),
            projectedDepth.distance(to: target) > 15 {
             if let plane {
                 position = plane.position
@@ -1655,8 +1686,8 @@ final class ARMeasureModel: ObservableObject {
         }
         stability.add(point)
         // 锁定后落点就是锁定坐标，不再经过平滑（锁定点在世界坐标里不动）。
-        let displayed = endpoint ?? (depthSupported ? point : smoother.smooth(point))
-        let projected = project(displayed) ?? target
+        let displayed = endpoint ?? ((mode == .length || depthSupported) ? point : smoother.smooth(point))
+        let projected = (mode == .length && endpoint == nil) ? target : (project(displayed) ?? target)
         lastTarget = target
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
         lastCameraPosition = cameraPosition
@@ -1671,7 +1702,7 @@ final class ARMeasureModel: ObservableObject {
         }
         smoothedNormal = displayNormal
 
-        reticle = ReticleState(
+        var next = ReticleState(
             position: displayed, normal: displayNormal, normalReliable: normalReliable,
             planeId: planeID, snapKind: snapKind,
             screenPoint: projected, discRatio: discScreenRatio(
@@ -1679,6 +1710,13 @@ final class ARMeasureModel: ObservableObject {
             ),
             source: source
         )
+        if mode == .length {
+            let disc = projectedDisc(at: displayed, normal: displayNormal, camera: cameraPosition,
+                                     cameraTransform: cameraTransform, project: project)
+            next.diameter = disc.diameter
+            next.rotation = disc.rotation
+        }
+        reticle = next
         // 超出测距范围提示（构建 39）：落点离相机超过 5 米，
         // 激光雷达深度不可靠，提示用户走近到 5 米以内再量。
         let outOfRange = cameraPosition.distance(to: displayed) > 5
@@ -1824,7 +1862,7 @@ final class ARMeasureModel: ObservableObject {
         }
         guard let resolvedTarget = lastTarget,
               screenDistance(resolvedTarget, currentReticleScreenPoint()) <= 2,
-              stability.isStable, ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
+              (mode == .length || stability.isStable), ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
             setMessage("Wait for the point to settle")
             return
         }
@@ -2261,4 +2299,19 @@ struct HeightSamples {
         let sorted = readings.sorted()
         return sorted[4] - sorted[0] <= 0.02 ? sorted[2] : nil
     }
+}
+
+// Project a 12 cm world-space diameter along the tangent common to the
+// surface and the camera-facing plane. The bounds only affect drawing.
+func projectedDisc(at point: ArPoint, normal: ArPoint, camera: ArPoint,
+                   cameraTransform: simd_float4x4, project: (ArPoint) -> CGPoint?)
+    -> (diameter: CGFloat, rotation: Double) {
+    let tangent = simd_cross(normal, (camera - point).normalized)
+    let right = cameraTransform.columns.0
+    let axis = simd_length(tangent) > 0.001 ? tangent.normalized : ArPoint(right.x, right.y, right.z)
+    let half = axis * Float(0.06)
+    guard let a = project(point - half), let b = project(point + half) else { return (72, 0) }
+    let diameter = a.distance(to: b)
+    guard diameter.isFinite, diameter > 0 else { return (72, 0) }
+    return (min(128, max(28, diameter)), atan2(Double(b.y - a.y), Double(b.x - a.x)))
 }

@@ -39,7 +39,8 @@ struct ARMeasureView: View {
                         Ellipse()
                             .stroke(.white, lineWidth: 3)
                             .shadow(color: .black.opacity(0.85), radius: 2)
-                            .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
+                            .frame(width: reticle.diameter, height: max(reticle.diameter * CGFloat(reticle.discRatio), 4))
+                            .rotationEffect(.radians(reticle.rotation))
                             .position(reticle.screenPoint)
                         if reticle.snapKind != .none {
                             // 吸附时绿点画在被吸端点上（构建 47）：
@@ -58,9 +59,8 @@ struct ARMeasureView: View {
                     } else {
                         // A screen-space aim only. Never reuse a stale world hit.
                         ZStack {
-                            Circle().stroke(.white, style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
-                                .frame(width: 72, height: 72)
-                            Circle().fill(.yellow).frame(width: 9, height: 9)
+                            Circle().stroke(.white, lineWidth: 2).frame(width: 48, height: 48)
+                            Circle().fill(.white).frame(width: 8, height: 8)
                                 .overlay(Circle().stroke(.black.opacity(0.8), lineWidth: 1))
                         }
                         .shadow(color: .black, radius: 2)
@@ -68,12 +68,16 @@ struct ARMeasureView: View {
                     }
 
                     // 测量线：黄色细虚线（构建 31，苹果测距仪样式）。
-                    ForEach(model.segmentLines) { line in
-                        Path { path in
-                            path.move(to: line.from)
-                            path.addLine(to: line.to)
+                    Canvas { context, _ in
+                        for line in model.segmentLines {
+                            line.forEachDash { a, b, width in
+                                var path = Path()
+                                path.move(to: a)
+                                path.addLine(to: b)
+                                context.stroke(path, with: .color(.yellow),
+                                               style: StrokeStyle(lineWidth: width, lineCap: .round))
+                            }
                         }
-                        .stroke(.yellow, style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [7, 5]))
                     }
 
                     // 端点圆点（构建 37）：与虚线同层同坐标，待定点
@@ -86,8 +90,7 @@ struct ARMeasureView: View {
                             .overlay(
                                 Circle().stroke(.black.opacity(0.25), lineWidth: 1)
                             )
-                            .frame(width: dot.isPending ? 14 : 10,
-                                   height: dot.isPending ? 14 : 10)
+                            .frame(width: dot.diameter, height: dot.diameter)
                             .position(dot.point)
                     }
 
@@ -532,6 +535,10 @@ private struct ARViewContainer: UIViewRepresentable {
         let depthSupported = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
         if depthSupported {
             configuration.frameSemantics.insert(.sceneDepth)
+            if model.mode == .length,
+               ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .smoothedSceneDepth]) {
+                configuration.frameSemantics.insert(.smoothedSceneDepth)
+            }
         }
         model.setDepthSupported(depthSupported)
 
@@ -692,9 +699,29 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewSize)
         var depthPoint: ArPoint?
         var depthZ: Float?
-        var foregroundLimit: Float?
+
         var depthNormal: ArPoint?
-        if let depthData = frame.sceneDepth {
+        if model.mode == .length {
+            // ARKit raycasts are primary. Sample the exact aim only, without
+            // the neighbor/brightness rejection used by the other tools.
+            for candidate in [frame.sceneDepth, frame.smoothedSceneDepth] {
+                guard let data = candidate else { continue }
+                let map = data.depthMap
+                let depthSize = CGSize(width: CVPixelBufferGetWidth(map), height: CVPixelBufferGetHeight(map))
+                guard let pixel = reticleDepthPixel(screenPoint: screenPoint, viewportSize: viewSize,
+                                                   displayTransform: displayTransform, depthSize: depthSize) else { continue }
+                let x = Int(pixel.x.rounded()), y = Int(pixel.y.rounded())
+                guard let z = depthSample(x: x, y: y, depthData: data) else { continue }
+                let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
+                                              imageSize: camera.imageResolution, depthSize: depthSize)
+                depthZ = z
+                depthPoint = unprojectDepthPoint(pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: z,
+                                                 intrinsics: k, cameraTransform: cameraTransform)
+                depthNormal = depthSurfaceNormal(depthMap: map, intrinsics: k, cameraTransform: cameraTransform,
+                                                 cameraPosition: cameraPosition, sampleX: x, sampleY: y)
+                break
+            }
+        } else if let depthData = frame.sceneDepth {
             let depthMap = depthData.depthMap
             let depthSize = CGSize(
                 width: CVPixelBufferGetWidth(depthMap),
@@ -723,8 +750,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                         )
                         depthNormal = surface.normal
                     }
-                } else if model.mode == .length {
-                    foregroundLimit = nearbyForegroundLimit(map: depthMap, x: x, y: y)
+
                 }
             }
         }
@@ -742,7 +768,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         model.resolveReticle(
             depthPoint: depthPoint,
             depthZ: depthZ,
-            foregroundLimit: foregroundLimit,
+
             depthNormal: depthNormal,
             geometryHits: geometryHits,
             estimatedHits: estimatedHits,
@@ -959,15 +985,19 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         // 端点圆点与虚线同层同投影（构建 37），不再用 3D 小球，
         // 免得两路渲染差一帧、点和线端分开。
         var dots: [EndpointDotOverlay] = []
+        func dotScale(_ world: ArPoint) -> CGFloat {
+            guard model.mode == .length, let camera = arView.session.currentFrame?.camera else { return 1 }
+            return SegmentLineOverlay.scale(1 / CGFloat(max(0.05, forwardDepth(world, cameraTransform: camera.transform))))
+        }
         for segment in model.segments {
             if let point = projectIfVisible(arView: arView, world: segment.from) {
-                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-from", point: point, isPending: false))
+                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-from", point: point, isPending: false, scale: dotScale(segment.from)))
             }
             if let point = projectIfVisible(arView: arView, world: segment.to) {
-                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-to", point: point, isPending: false))
+                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-to", point: point, isPending: false, scale: dotScale(segment.to)))
             }
-            if let (from, to) = clippedScreenSegment(arView: arView, from: segment.from, to: segment.to) {
-                lines.append(SegmentLineOverlay(id: "seg-\(segment.id)", from: from, to: to))
+            if let (from, to, start, end) = clippedScreenSegment(arView: arView, from: segment.from, to: segment.to) {
+                lines.append(SegmentLineOverlay(id: "seg-\(segment.id)", from: from, to: to, startScale: start, endScale: end))
                 overlays.append(LabelOverlay(
                     id: "seg-\(segment.id)",
                     text: formatArDistance(segment.meters, unit: model.unit),
@@ -980,11 +1010,11 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             }
         }
         if let pending = model.pendingPoint, let reticle = model.reticle,
-           let (from, to) = clippedScreenSegment(
+           let (from, to, start, end) = clippedScreenSegment(
                arView: arView, from: pending, to: reticle.position,
                toScreenPoint: reticle.screenPoint
            ) {
-            lines.append(SegmentLineOverlay(id: "pending", from: from, to: to))
+            lines.append(SegmentLineOverlay(id: "pending", from: from, to: to, startScale: start, endScale: end))
             overlays.append(LabelOverlay(
                 id: "pending",
                 text: formatArDistance(Double(pending.distance(to: reticle.position)), unit: model.unit),
@@ -1006,7 +1036,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if model.startDirection != direction { model.startDirection = direction }
         if let pending = model.pendingPoint, direction == nil,
            let point = projectIfVisible(arView: arView, world: pending) {
-            dots.append(EndpointDotOverlay(id: "pending", point: point, isPending: true))
+            dots.append(EndpointDotOverlay(id: "pending", point: point, isPending: true, scale: dotScale(pending)))
         }
         model.setSegmentLines(lines)
         model.setEndpointDots(dots)
@@ -1058,7 +1088,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// 不投影 to，沿用原画法（线连到准星点）。
     private func clippedScreenSegment(
         arView: ARView, from: ArPoint, to: ArPoint, toScreenPoint: CGPoint? = nil
-    ) -> (CGPoint, CGPoint)? {
+    ) -> (CGPoint, CGPoint, CGFloat, CGFloat)? {
         let bounds = arView.bounds
         guard bounds.width > 0, bounds.height > 0 else { return nil }
         var a = from
@@ -1084,7 +1114,16 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             guard let projected = arView.project(b) else { return nil }
             pb = projected
         }
-        return clipSegmentToRect(pa, pb, rect: bounds)
+        guard let (p, q) = clipSegmentToRect(pa, pb, rect: bounds) else { return nil }
+        guard model.mode == .length, let camera = arView.session.currentFrame?.camera else { return (p,q,1,1) }
+        let inverseA = 1 / CGFloat(max(0.05, forwardDepth(a, cameraTransform: camera.transform)))
+        let inverseB = 1 / CGFloat(max(0.05, forwardDepth(b, cameraTransform: camera.transform)))
+        let span = max(0.001, pa.distance(to: pb))
+        func scale(at pixel: CGPoint) -> CGFloat {
+            let t = min(1, pa.distance(to: pixel) / span)
+            return SegmentLineOverlay.scale((1 - t) * inverseA + t * inverseB)
+        }
+        return (p, q, scale(at: p), scale(at: q))
     }
 
     /// 药丸标签位置钳制在屏幕内（留出药丸半宽/半高），贴边时不被裁掉。
@@ -1291,18 +1330,18 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             guard let cg else { return }
             // 黄色细虚线：与屏幕覆盖层同一份端点坐标。
             cg.setStrokeColor(UIColor.yellow.cgColor)
-            cg.setLineWidth(2 * scale)
-            cg.setLineDash(phase: 0, lengths: [7 * scale, 5 * scale])
-            cg.setLineCap(.round)
-            for line in model.segmentLines {
-                cg.move(to: CGPoint(x: line.from.x * scale, y: line.from.y * scale))
-                cg.addLine(to: CGPoint(x: line.to.x * scale, y: line.to.y * scale))
+        cg.setLineCap(.round)
+        for line in model.segmentLines {
+            line.forEachDash { a, b, width in
+                cg.setLineWidth(width * scale)
+                cg.move(to: CGPoint(x: a.x * scale, y: a.y * scale))
+                cg.addLine(to: CGPoint(x: b.x * scale, y: b.y * scale))
                 cg.strokePath()
             }
-            cg.setLineDash(phase: 0, lengths: [])
+        }
             // 端点圆点：与屏幕覆盖层同一份坐标（构建 37）。
             for dot in model.endpointDots {
-                let radius = (dot.isPending ? 7 : 5) * scale
+            let radius = dot.diameter * scale / 2
                 cg.setFillColor(dot.isPending
                     ? UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1).cgColor
                     : UIColor.white.cgColor)
