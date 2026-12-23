@@ -53,9 +53,9 @@ func angleBetween(_ a: ArPoint, _ b: ArPoint) -> Double {
 func formatArDistance(_ meters: Double, unit: RulerUnit) -> String {
     switch unit {
     case .cm:
-        return String(format: "%.1f 厘米", meters * 100)
+        return String(format: "%.1f cm", meters * 100)
     case .inch:
-        return String(format: "%.2f 英寸", meters * 100 / 2.54)
+        return String(format: "%.2f in", meters * 100 / 2.54)
     }
 }
 
@@ -63,9 +63,9 @@ func formatArDistance(_ meters: Double, unit: RulerUnit) -> String {
 func formatArArea(_ sqMeters: Double, unit: RulerUnit) -> String {
     switch unit {
     case .cm:
-        return String(format: "%.1f 平方厘米", sqMeters * 10_000)
+        return String(format: "%.1f cm²", sqMeters * 10_000)
     case .inch:
-        return String(format: "%.2f 平方英寸", sqMeters * 1550.0031)
+        return String(format: "%.2f in²", sqMeters * 1550.0031)
     }
 }
 
@@ -1204,9 +1204,9 @@ enum ReticleSource: Equatable {
 
     var label: String {
         switch self {
-        case .depth: return "激光雷达深度"
-        case .plane: return "平面"
-        case .estimatedPlane: return "估算平面"
+        case .depth: return "LiDAR depth"
+        case .plane: return "Plane"
+        case .estimatedPlane: return "Estimated plane"
         }
     }
 }
@@ -1699,7 +1699,7 @@ final class ARMeasureModel: ObservableObject {
         dragOffset = hypot(offset.width, offset.height) < 12 ? .zero : offset
         defer { dragOffset = .zero }
         guard let lastTarget, screenDistance(lastTarget, currentReticleScreenPoint()) <= 3 else {
-            setMessage("稳住准星再松手")
+            setMessage("Hold steady before releasing")
             return
         }
         handleRoundButtonTap()
@@ -1772,13 +1772,13 @@ final class ARMeasureModel: ObservableObject {
         // 激光测距只读距离，不放点（构建 43）。
         guard mode != .laser else { return }
         guard let current = reticle else {
-            setMessage("先对准平面或物体表面")
+            setMessage("Aim at a surface")
             return
         }
         guard let resolvedTarget = lastTarget,
               screenDistance(resolvedTarget, currentReticleScreenPoint()) <= 2,
               stability.isStable, ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
-            setMessage("落点还在漂移，稍等一下")
+            setMessage("Wait for the point to settle")
             return
         }
         // 加号取点：reticle.position 本身就是吸附后的坐标（吸上端点时
@@ -1810,10 +1810,10 @@ final class ARMeasureModel: ObservableObject {
                 }
                 switch check {
                 case .differentPlane:
-                    setMessage("两点不在同一平面，挪一下再试")
+                    setMessage("Choose points on the same plane")
                     return
                 case .noPlane:
-                    setMessage("无法确认两点在同一平面，换个角度再试")
+                    setMessage("Change the angle to verify the plane")
                     return
                 case .samePlane:
                     break
@@ -1839,6 +1839,25 @@ final class ARMeasureModel: ObservableObject {
                ) {
                 finalPosition = projected
             }
+            if mode == .angle, let vertex = pendingPoint {
+                guard vertex.distance(to: finalPosition) >= kMinAngleRayMeters else {
+                    setMessage("Move farther from the vertex")
+                    return
+                }
+                if angleChainSegmentCount == 0 {
+                    // Store the first ray toward the vertex so both rays share the first tap.
+                    let origin = pendingPlaced
+                    measurement.undo()
+                    let firstRay = measurement.addSegment(from: finalPosition, to: vertex)
+                    didComplete(firstRay, endPlaced: origin)
+                    return
+                }
+                if let first = measurement.completed.last,
+                   first.from.distance(to: finalPosition) < kMinAngleRayMeters {
+                    setMessage("Choose a different endpoint")
+                    return
+                }
+            }
             if let segment = measurement.addPoint(finalPosition) {
                 didComplete(segment, endPlaced: PlacedPoint(
                     position: finalPosition, planeId: current.planeId,
@@ -1858,24 +1877,13 @@ final class ARMeasureModel: ObservableObject {
     /// 量角模式链条锚点（待定点 = 上一段终点）时，撤销删掉锚点所属的
     /// 最后一段，锚点退到上一段终点；量完一段后按撤销必须有反应。
     func undo() {
-        angleChainSegmentCount = 0
         if measurement.hasPendingPoint {
-            // 链条锚点（仅量角模式）：删掉锚点所属的最后一段，
-            // 锚点退到上一段终点。
-            if mode == .angle, let pending = pendingPoint, let last = measurement.completed.last,
-               last.to.distance(to: pending) <= kSharedEndpointToleranceMeters {
-                measurement.removeSegment(id: last.id)
-                measurement.undo()
+            if mode == .angle, angleChainSegmentCount == 1, let first = measurement.completed.last {
+                measurement.removeSegment(id: first.id)
+                angleChainSegmentCount = 0
                 segments = measurement.completed
                 segmentsVersion += 1
-                if let newLast = measurement.completed.last {
-                    pendingPoint = newLast.to
-                    pendingPlaced = nil
-                    measurement.addPoint(newLast.to)
-                } else {
-                    pendingPoint = nil
-                    pendingPlaced = nil
-                }
+                liveAngle = nil
                 clearEndpointLock()
                 recomputeAngles()
                 recomputeActiveShapes(force: true)
@@ -1895,7 +1903,9 @@ final class ARMeasureModel: ObservableObject {
         measurement.removeSegment(id: last.id)
         segments = measurement.completed
         segmentsVersion += 1
-        if mode == .angle, let newLast = measurement.completed.last {
+        if mode == .angle, let newLast = measurement.completed.last,
+           newLast.to.distance(to: last.from) <= kSharedEndpointToleranceMeters {
+            angleChainSegmentCount = 1
             pendingPoint = newLast.to
             pendingPlaced = nil
             measurement.addPoint(newLast.to)
@@ -1920,9 +1930,7 @@ final class ARMeasureModel: ObservableObject {
 
     /// 量角模式链条是否激活：待定点就是上一段的终点，下一段会续上。
     var isChainActive: Bool {
-        guard mode == .angle, let pending = pendingPoint,
-              let last = measurement.completed.last else { return false }
-        return last.to.distance(to: pending) <= kSharedEndpointToleranceMeters
+        mode == .angle && pendingPoint != nil && angleChainSegmentCount == 1
     }
 
     /// 还能不能撤销：有待定点，或至少有一段已完成线段。
@@ -1934,11 +1942,11 @@ final class ARMeasureModel: ObservableObject {
     /// 橡皮擦：对准线段按圆钮，删整条用户线段（补边不是用户线段，不参与）。
     func eraseSegmentAtReticle() {
         guard let current = reticle else {
-            setMessage("先对准一条线")
+            setMessage("Aim at a line")
             return
         }
         guard let target = measurement.findSegmentNear(current.position) else {
-            setMessage("对准一条线再按")
+            setMessage("Aim at a line and tap")
             return
         }
         // 链条锚点正挂在这条段的终点上：删段后锚点退到上一段终点（没有就断开）。
@@ -1946,21 +1954,16 @@ final class ARMeasureModel: ObservableObject {
         if mode == .angle, let pending = pendingPoint {
             anchorWasOnErasedEnd = pending.distance(to: target.to) <= kSharedEndpointToleranceMeters
         }
-        angleChainSegmentCount = 0
+
         measurement.removeSegment(id: target.id)
         segments = measurement.completed
         segmentsVersion += 1
         sceneVersion += 1
         if anchorWasOnErasedEnd {
+            angleChainSegmentCount = 0
             measurement.undo()
-            if let newLast = measurement.completed.last {
-                pendingPoint = newLast.to
-                pendingPlaced = nil
-                measurement.addPoint(newLast.to)
-            } else {
-                pendingPoint = nil
-                pendingPlaced = nil
-            }
+            pendingPoint = nil
+            pendingPlaced = nil
         }
         clearEndpointLock()
         recomputeAngles()
@@ -2129,7 +2132,7 @@ final class ARMeasureModel: ObservableObject {
             return
         }
         var preview: ArAngle?
-        if let pending = pendingPoint {
+        if angleChainSegmentCount == 1, let pending = pendingPoint {
             // 情形一：待定点本身就是已有端点——第二段从它出发，
             // 另一条边是待定点所在已完成线段的另一端。
             if let host = measurement.completed.last(where: { segment in
