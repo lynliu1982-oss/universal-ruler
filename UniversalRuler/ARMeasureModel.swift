@@ -2326,3 +2326,33 @@ func visibleSegmentTip(_ world: ArPoint, cameraTransform: simd_float4x4,
           let pixel = project(world), bounds.contains(pixel) else { return false }
     return pixel.distance(to: tip) <= 0.5
 }
+
+// Vision .right uses a portrait image with a bottom-left origin.
+// Synchronized rear camera depth remains in native landscape coordinates.
+enum BodyGeometry {
+    static func pixel(_ p: CGPoint, size: CGSize) -> CGPoint {
+        CGPoint(x: (1 - p.y) * size.width, y: (1 - p.x) * size.height)
+    }
+
+    static func position(_ pixel: CGPoint, z: Float, k: simd_float3x3) -> SIMD3<Float> {
+        SIMD3((Float(pixel.x) - k.columns.2.x) * z / k.columns.0.x,
+              (Float(pixel.y) - k.columns.2.y) * z / k.columns.1.y, z)
+    }
+
+    static func extended(_ points: [CGPoint]) -> Bool {
+        guard let start = points.first, let end = points.last,
+              abs(end.x - start.x) > 0.12 else { return false }
+        let direction: CGFloat = end.x > start.x ? 1 : -1
+        return zip(points, points.dropFirst()).allSatisfy { a, b in
+            (b.x - a.x) * direction > 0 && abs(b.y - start.y) < 0.065
+        }
+    }
+
+    static func depth(_ values: [Float], near reference: Float?) -> Float? {
+        let valid = values.filter { $0.isFinite && $0 > 0 }.sorted()
+        guard valid.count >= 5 else { return nil }
+        let median = valid[valid.count / 2]
+        if let reference, abs(reference - median) > 0.2 { return nil }
+        return valid.filter { abs($0 - median) < 0.06 }.count >= 5 ? median : nil
+    }
+}

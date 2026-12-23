@@ -1499,3 +1499,26 @@ extension ARMeasureMathTests {
         XCTAssertFalse(visible(-1, tip, tip))
     }
 }
+
+extension ARMeasureMathTests {
+    func testBodyPortraitProjection() {
+        let size = CGSize(width: 640, height: 480)
+        let a = BodyGeometry.pixel(CGPoint(x: 0.25, y: 0.75), size: size)
+        XCTAssertEqual(a, CGPoint(x: 160, y: 360))
+        let b = BodyGeometry.pixel(CGPoint(x: 0.75, y: 0.75), size: size)
+        let k = simd_float3x3(columns: (SIMD3(600,0,0), SIMD3(0,600,0), SIMD3(320,240,1)))
+        XCTAssertEqual(simd_distance(BodyGeometry.position(a, z: 2, k: k),
+                                     BodyGeometry.position(b, z: 2, k: k)), 0.8, accuracy: 0.001)
+    }
+
+    func testArmDirectionAndBodyDepth() {
+        let arm = [0.4, 0.3, 0.2, 0.1].map { CGPoint(x: $0, y: 0.5) }
+        XCTAssertTrue(BodyGeometry.extended(arm))
+        XCTAssertTrue(BodyGeometry.extended(Array(arm.reversed())))
+        XCTAssertFalse(BodyGeometry.extended(arm + [arm[1]]))
+        XCTAssertFalse(BodyGeometry.extended(arm + [CGPoint(x: 0.05, y: 0.2)]))
+        XCTAssertNil(BodyGeometry.depth([3,3,3,3,3,2,2], near: 2))
+        XCTAssertNil(BodyGeometry.depth([2,2,2,.nan,0], near: nil))
+        XCTAssertEqual(BodyGeometry.depth([2,2,2,2,2,4,4], near: 2), 2)
+    }
+}
