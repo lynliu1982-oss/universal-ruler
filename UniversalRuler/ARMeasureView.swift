@@ -692,6 +692,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewSize)
         var depthPoint: ArPoint?
         var depthZ: Float?
+        var foregroundLimit: Float?
         var depthNormal: ArPoint?
         if let depthData = frame.sceneDepth {
             let depthMap = depthData.depthMap
@@ -722,6 +723,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                         )
                         depthNormal = surface.normal
                     }
+                } else if model.mode == .length {
+                    foregroundLimit = nearbyForegroundLimit(map: depthMap, x: x, y: y)
                 }
             }
         }
@@ -739,6 +742,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         model.resolveReticle(
             depthPoint: depthPoint,
             depthZ: depthZ,
+            foregroundLimit: foregroundLimit,
             depthNormal: depthNormal,
             geometryHits: geometryHits,
             estimatedHits: estimatedHits,

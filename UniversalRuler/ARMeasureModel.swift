@@ -334,6 +334,27 @@ func isPlaceableWithoutDepth(_ h: HitCandidate) -> Bool {
 }
 
 /// 从命中结果里挑真正能落点的那个（只认实测范围内的平面命中）；没有返回 nil。
+// A missing center sample may still have foreground evidence around the crosshair.
+func nearbyForegroundLimit(map: CVPixelBuffer, x: Int, y: Int) -> Float? {
+    let width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map)
+    guard x >= 0, y >= 0, x < width, y < height,
+          CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32,
+          CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(map) else { return nil }
+    let stride = CVPixelBufferGetBytesPerRow(map)
+    var first = Float.infinity, second = Float.infinity
+    for j in max(0, y - 3)...min(height - 1, y + 3) {
+        for i in max(0, x - 3)...min(width - 1, x + 3) {
+            let z = base.load(fromByteOffset: j * stride + i * 4, as: Float.self)
+            guard z.isFinite, z > 0 else { continue }
+            if z < first { second = first; first = z }
+            else if z < second { second = z }
+        }
+    }
+    return second.isFinite ? second : nil
+}
+
 func selectPlaceableHit(_ hits: [HitCandidate]) -> HitCandidate? {
     let placeable = hits.filter(isPlaceableWithoutDepth)
     let best = selectBestHitIndex(placeable.map(\.type))
@@ -1484,6 +1505,7 @@ final class ARMeasureModel: ObservableObject {
     func resolveReticle(
         depthPoint: ArPoint?,
         depthZ: Float?,
+        foregroundLimit: Float? = nil,
         depthNormal: ArPoint?,
         geometryHits: [HitCandidate],
         estimatedHits: [HitCandidate],
@@ -1515,7 +1537,19 @@ final class ARMeasureModel: ObservableObject {
             surfaceNormal = usablePlane?.normal ?? depthNormal
             planeID = usablePlane?.planeId
             source = .depth
-        } else if !depthSupported, let plane {
+        } else if let plane, !depthSupported || (mode == .length && depthZ == nil) {
+            // Never fall through a rejected edge to the floor. Only use real ARKit geometry.
+            if depthSupported {
+                guard case .existingPlaneGeometry = plane.type, plane.planeId != nil else {
+                    clearReticle()
+                    return
+                }
+                let planeZ = forwardDepth(plane.position, cameraTransform: cameraTransform)
+                guard planeZ > 0, planeZ <= (foregroundLimit ?? Float.infinity) + 0.08 else {
+                    clearReticle()
+                    return
+                }
+            }
             position = plane.position
             surfaceNormal = plane.normal
             planeID = plane.planeId
@@ -1534,7 +1568,7 @@ final class ARMeasureModel: ObservableObject {
 
         // A rejected LiDAR observation cannot be replaced by background geometry.
         if depthSupported {
-            guard let projected = project(position), projected.distance(to: target) <= 3 else {
+            guard let projected = project(position), projected.distance(to: target) <= (mode == .length ? 15 : 3) else {
                 clearReticle()
                 return
             }

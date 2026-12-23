@@ -1426,3 +1426,30 @@ extension ARMeasureMathTests {
         XCTAssertEqual(startBearing(x: 0, y: -1), Double.pi / 2, accuracy: 0.001)
     }
 }
+
+extension ARMeasureMathTests {
+    func testMissingDepthAllowsGeometryButNotFloorBehindEdge() {
+        let model = makeBuild31Model()
+        model.viewSize = CGSize(width: 400, height: 800)
+        model.setDepthSupported(true)
+        let p = ArPoint(0, 0, -1.4)
+        let hit = HitCandidate(type: .existingPlaneGeometry, position: p,
+            normal: ArPoint(0, 1, 0), planeId: UUID(), distance: 1.4,
+            planeCenter: nil, planeExtent: nil, planeTransform: nil)
+        func sample(_ limit: Float?) {
+            model.resolveReticle(depthPoint: nil, depthZ: nil, foregroundLimit: limit,
+                depthNormal: nil, geometryHits: [hit], estimatedHits: [],
+                cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                project: { _ in CGPoint(x: 200, y: 400) })
+        }
+        sample(0.7)
+        XCTAssertNil(model.reticle)
+        for _ in 0..<4 { sample(nil) }
+        XCTAssertEqual(model.reticle?.source, .plane)
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint, p)
+        sample(0.7)
+        XCTAssertNil(model.reticle)
+        XCTAssertEqual(model.pendingPoint, p)
+    }
+}
