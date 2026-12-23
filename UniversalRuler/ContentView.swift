@@ -489,9 +489,13 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         guard let pose = request.results?.first,
               let head = try? pose.pointInImage(.topHead),
               let left = try? pose.pointInImage(.leftAnkle),
-              let right = try? pose.pointInImage(.rightAnkle),
-              [head,left,right].allSatisfy({ $0.x > 0 && $0.x < 1 && $0.y > 0.025 && $0.y < 0.99 }),
-              head.y > max(left.y, right.y) else {
+              let right = try? pose.pointInImage(.rightAnkle) else {
+            samples = HeightSamples(); publish(.frame); return
+        }
+        let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: CGPoint) -> Bool in
+            point.x > 0 && point.x < 1 && point.y > 0.025 && point.y < 0.99
+        }
+        guard pointsInFrame, head.y > max(left.y, right.y) else {
             samples = HeightSamples(); publish(.frame); return
         }
         let measured = pose.heightEstimation == .measured
