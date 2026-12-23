@@ -1,0 +1,65 @@
+name: ASC assign build 62
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  assign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Assign build 62 to internal beta group
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyjwt
+          python3 - <<'PY'
+          import os, time, json, urllib.request, urllib.error, jwt
+
+          key = os.environ['ASC_PRIVATE_KEY'].replace('\\n', '\n')
+          tok = jwt.encode(
+              {'iss': os.environ['ASC_ISSUER_ID'], 'iat': int(time.time()), 'exp': int(time.time()) + 600, 'aud': 'appstoreconnect-v1'},
+              key, algorithm='ES256', headers={'kid': os.environ['ASC_KEY_ID'], 'typ': 'JWT'})
+
+          def call(method, path, body=None):
+              req = urllib.request.Request('https://api.appstoreconnect.apple.com' + path,
+                  data=(json.dumps(body).encode() if body is not None else None), method=method,
+                  headers={'Authorization': 'Bearer ' + tok, 'Accept': 'application/json', 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                      return r.status, (json.loads(raw) if raw else {})
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode('utf-8', 'replace')
+                  return e.code, raw
+
+          st, groups = call('GET', '/v1/betaGroups?filter[app]=6842782412&limit=50')
+          print('BETA GROUPS:', st)
+          if st != 200:
+              print(groups)
+              raise SystemExit(1)
+          target = None
+          for g in groups.get('data', []):
+              a = g['attributes']
+              print(' group:', g['id'], repr(a.get('name')), 'internal:', a.get('isInternalGroup'))
+              if a.get('isInternalGroup'):
+                  target = g['id']
+          if not target:
+              print('no internal group found'); raise SystemExit(1)
+          st, resp = call('POST', f'/v1/betaGroups/{target}/relationships/builds',
+                          {'data': [{'type': 'builds', 'id': '46c0e3c1-72dd-45d2-b4ab-d83e8fa9ca5b'}]})
+          print('ASSIGN:', st, resp if st >= 400 else 'OK')
+          st, blds = call('GET', f'/v1/betaGroups/{target}/builds?limit=5&sort=-uploadedDate')
+          print('GROUP RECENT BUILDS:', st)
+          if st == 200:
+              for b in blds.get('data', []):
+                  print('  ', b['attributes'].get('version'), b['attributes'].get('processingState'), b['id'])
+          else:
+              print(blds)
+          PY
