@@ -492,7 +492,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
               let right = try? pose.pointInImage(.rightAnkle) else {
             samples = HeightSamples(); publish(.frame); return
         }
-        let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: CGPoint) -> Bool in
+        let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: VNPoint) -> Bool in
             point.x > 0 && point.x < 1 && point.y > 0.025 && point.y < 0.99
         }
         guard pointsInFrame, head.y > max(left.y, right.y) else {
