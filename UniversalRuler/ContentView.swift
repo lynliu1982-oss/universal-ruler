@@ -337,7 +337,9 @@ private struct HeightMeasureView: View {
                             }
                         case .steady: Text("Stand straight and hold still")
                         case .depth:
-                            if mode == .height { Text("No depth reading. Move closer and keep both feet in view.") }
+                            // "Not measured" means Vision had no usable LiDAR depth on the body;
+                            // moving closer would push the feet out of frame, so don't suggest it.
+                            if mode == .height { Text("No height reading. Stand 1–4 m away with head and feet in view.") }
                             else { Text("Depth unclear. Face the camera and move away from the wall.") }
                         case .unsupported: Text("A rear LiDAR camera is required")
                         case .denied:
@@ -389,7 +391,8 @@ private struct HeightMeasureView: View {
             Text("pts \(debug.points)")
             Text("est \(debug.estimate)  h \(debug.height)")
             Text("samples \(debug.samples)")
-            Text("depth \(debug.depth)  \(debug.fps)")
+            Text("depth \(debug.depth)  \(debug.fps)  calib \(debug.calib)")
+            Text("spread \(debug.spread) cm")
             Text(debug.device)
         }
         .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -421,6 +424,8 @@ private struct HeightDebug: Equatable {
     var depth = "-"
     var fps = "-"
     var device = "-"
+    var calib = "-"
+    var spread = "-"
 }
 
 private final class HeightPreview: UIView {
@@ -534,6 +539,11 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         } catch { session.commitConfiguration(); publish(.failure); return }
         video.alwaysDiscardsLateVideoFrames = true
         depth.alwaysDiscardsLateDepthData = true
+        // Vision only returns a measured bodyHeight when the depth map carries camera
+        // calibration (intrinsics/extrinsics). AVFoundation delivers none unless asked.
+        if depth.isCameraCalibrationDataDeliverySupported {
+            depth.isCameraCalibrationDataDeliveryEnabled = true
+        }
         for output in [video as AVCaptureOutput, depth as AVCaptureOutput] {
             guard session.canAddOutput(output) else {
                 session.commitConfiguration(); publish(.failure); return
@@ -561,13 +571,15 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         d.depth = "ok"
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         d.samples = "\(samples.count)/5"
+        d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
         guard let rgb = data.synchronizedData(for: video) as? AVCaptureSynchronizedSampleBufferData,
               !rgb.sampleBufferWasDropped,
               let range = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData,
               !range.depthDataWasDropped else {
             samples = HeightSamples(); publish(.depth)
-            d.depth = "dropped"; d.samples = "0/5"; updateDebug(d); return
+            d.depth = "dropped"; d.samples = "0/5"; d.spread = "-"; updateDebug(d); return
         }
+        d.calib = range.depthData.cameraCalibrationData == nil ? "none" : "yes"
         let request = VNDetectHumanBodyPose3DRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: rgb.sampleBuffer,
             depthData: range.depthData, orientation: .right, options: [:])
