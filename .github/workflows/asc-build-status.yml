@@ -1,0 +1,62 @@
+name: ASC build status
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Query App Store Connect builds
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyjwt
+          python3 - <<'PY'
+          import os, time, json, urllib.request, urllib.error, jwt
+
+          key = os.environ['ASC_PRIVATE_KEY'].replace('\\n', '\n')
+          kid = os.environ['ASC_KEY_ID']
+          iss = os.environ['ASC_ISSUER_ID']
+          tok = jwt.encode(
+              {'iss': iss, 'iat': int(time.time()), 'exp': int(time.time()) + 600, 'aud': 'appstoreconnect-v1'},
+              key, algorithm='ES256', headers={'kid': kid, 'typ': 'JWT'})
+
+          def get(path):
+              req = urllib.request.Request('https://api.appstoreconnect.apple.com' + path,
+                  headers={'Authorization': 'Bearer ' + tok, 'Accept': 'application/json'})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+          apps = get('/v1/apps?filter[bundleId]=com.lennywang1331.universalruler')
+          for a in apps.get('data', []):
+              print('APP:', a['id'], a['attributes'].get('name'), a['attributes'].get('bundleId'))
+          app = apps['data'][0]
+          builds = get('/v1/builds?filter[app]=' + app['id'] + '&sort=-uploadedDate&limit=10&include=preReleaseVersion')
+          inc = {i['id']: i for i in builds.get('included', [])}
+          print('BUILDS:', len(builds.get('data', [])))
+          for b in builds.get('data', []):
+              at = b['attributes']
+              pv_id = (b.get('relationships', {}).get('preReleaseVersion', {}).get('data') or {}).get('id')
+              pv = inc.get(pv_id, {}).get('attributes', {}).get('version', '?')
+              print('---')
+              print('build id:', b['id'])
+              print('version:', pv, '(' + str(at.get('version')) + ')')
+              print('processingState:', at.get('processingState'))
+              print('uploadedDate:', at.get('uploadedDate'))
+              print('expired:', at.get('expired'))
+              print('minOsVersion:', at.get('minOsVersion'))
+              print('usesNonExemptEncryption:', at.get('usesNonExemptEncryption'))
+              try:
+                  bg = get('/v1/builds/' + b['id'] + '/betaGroups')
+                  print('betaGroups:', [g['attributes'].get('name') for g in bg.get('data', [])])
+              except Exception as e:
+                  print('betaGroups err:', e)
+          PY
