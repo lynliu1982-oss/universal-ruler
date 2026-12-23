@@ -1,0 +1,88 @@
+name: ASC verify and assign Build 64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-assign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Wait for Build 64 and assign to internal group
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyjwt
+          python3 - <<'PY'
+          import os, time, json, urllib.request, urllib.error
+          from urllib.parse import urlencode
+          import jwt
+
+          APP_ID = '6842782412'
+          GROUP_ID = '6b9c8578-0846-4d78-9791-cddea037e2df'
+          API = 'https://api.appstoreconnect.apple.com'
+          KEY = os.environ['ASC_PRIVATE_KEY'].replace('\\n', '\n')
+
+          def call(method, path, body=None):
+              token = jwt.encode(
+                  {'iss': os.environ['ASC_ISSUER_ID'], 'iat': int(time.time()),
+                   'exp': int(time.time()) + 900, 'aud': 'appstoreconnect-v1'},
+                  KEY, algorithm='ES256',
+                  headers={'kid': os.environ['ASC_KEY_ID'], 'typ': 'JWT'})
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(API + path, data=data, method=method,
+                  headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json',
+                           'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      raw = response.read()
+                      return response.status, json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode('utf-8', 'replace')
+                  raise RuntimeError(f'ASC {method} {path}: HTTP {error.code}: {detail}')
+
+          deadline = time.monotonic() + 2100
+          build = None
+          while time.monotonic() < deadline:
+              query = urlencode({'filter[app]': APP_ID, 'filter[version]': '64', 'limit': '100'})
+              status, response = call('GET', '/v1/builds?' + query)
+              builds = response.get('data', [])
+              build = next((item for item in builds if item.get('attributes', {}).get('version') == '64'), None)
+              if build:
+                  state = build['attributes'].get('processingState')
+                  print(f"ASC_BUILD version=64 state={state} id={build['id']}", flush=True)
+                  if state == 'VALID':
+                      break
+                  if state in ('FAILED', 'INVALID'):
+                      raise RuntimeError(f'Build 64 processing failed: {state}')
+              else:
+                  print('ASC_BUILD version=64 state=NOT_YET_VISIBLE', flush=True)
+              time.sleep(30)
+          if not build or build['attributes'].get('processingState') != 'VALID':
+              raise RuntimeError('Build 64 did not reach VALID before timeout')
+
+          status, response = call('GET', f'/v1/betaGroups/{GROUP_ID}/builds?limit=100')
+          members = response.get('data', [])
+          if not any(item.get('id') == build['id'] for item in members):
+              status, _ = call('POST', f'/v1/betaGroups/{GROUP_ID}/relationships/builds',
+                               {'data': [{'type': 'builds', 'id': build['id']}]})
+              print(f'ASC_ASSIGN http={status} build=64 group={GROUP_ID}', flush=True)
+          else:
+              print(f'ASC_ASSIGN already_present build=64 group={GROUP_ID}', flush=True)
+
+          status, response = call('GET', f'/v1/betaGroups/{GROUP_ID}/builds?limit=100')
+          confirmed = next((item for item in response.get('data', []) if item.get('id') == build['id']), None)
+          if not confirmed:
+              raise RuntimeError('Build 64 not found in internal group after assignment')
+          print(json.dumps({'verification': 'CONFIRMED', 'group': '内部测试',
+                            'groupId': GROUP_ID, 'buildId': build['id'],
+                            'version': confirmed['attributes'].get('version'),
+                            'processingState': confirmed['attributes'].get('processingState')},
+                           ensure_ascii=False), flush=True)
+          PY
