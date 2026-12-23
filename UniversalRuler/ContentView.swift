@@ -7,6 +7,7 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("rulerLanguage") private var language = ""
+    @AppStorage("developerMode") private var developerMode = false
     @State private var showLanguage = false
     private var appLocale: Locale { language.isEmpty ? .autoupdatingCurrent : Locale(identifier: language) }
     @State private var showSubscriptions = false
@@ -113,6 +114,7 @@ struct ContentView: View {
                             Text(verbatim: "Português").tag("pt")
                             Text(verbatim: "한국어").tag("ko")
                         }.pickerStyle(.inline)
+                        Toggle("Developer mode", isOn: $developerMode)
                     }
                     .navigationTitle("Settings")
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showLanguage = false } } }
@@ -313,12 +315,14 @@ private struct HeightMeasureView: View {
     @Environment(\.scenePhase) private var phase
     @State private var generation = 0
     @State private var state: HeightState = .frame
+    @State private var debug = HeightDebug()
+    @AppStorage("developerMode") private var developerMode = false
     var body: some View {
         GeometryReader { size in
             ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
                 if phase == .active && size.size.height > size.size.width {
-                    HeightCamera(status: $state, mode: mode).id(generation).ignoresSafeArea()
+                    HeightCamera(status: $state, debug: $debug, mode: mode).id(generation).ignoresSafeArea()
                 }
                 VStack(spacing: 12) {
                     if size.size.height <= size.size.width {
@@ -367,6 +371,9 @@ private struct HeightMeasureView: View {
                 .padding()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .overlay(alignment: .topLeading) {
+                if developerMode { debugPanel.padding(.top, 58).padding(.leading, 8) }
+            }
 
         }
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -374,16 +381,46 @@ private struct HeightMeasureView: View {
         .navigationTitle("Body Measure").navigationBarTitleDisplayMode(.inline)
         .onChange(of: phase) { _, new in if new != .active { state = .frame } }
     }
+
+    private var debugPanel: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("state \(debug.state)")
+            Text("pose \(debug.pose)")
+            Text("pts \(debug.points)")
+            Text("est \(debug.estimate)  h \(debug.height)")
+            Text("samples \(debug.samples)")
+            Text("depth \(debug.depth)  \(debug.fps)")
+            Text(debug.device)
+        }
+        .font(.system(size: 10, weight: .medium, design: .monospaced))
+        .foregroundStyle(.green)
+        .padding(7)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+        .allowsHitTesting(false)
+    }
 }
 
 private enum HeightState: Equatable {
     case frame, steady, depth, unsupported, denied, failure, done(Float)
     var canRetry: Bool {
         switch self {
-        case .failure, .done: return true
+        case .failure, .done, .depth, .steady: return true
         default: return false
         }
     }
+}
+
+// Live diagnostics for the optional Developer mode overlay.
+private struct HeightDebug: Equatable {
+    var state = "starting"
+    var pose = "no person"
+    var points = "-"
+    var estimate = "-"
+    var height = "-"
+    var samples = "0/5"
+    var depth = "-"
+    var fps = "-"
+    var device = "-"
 }
 
 private final class HeightPreview: UIView {
@@ -393,8 +430,9 @@ private final class HeightPreview: UIView {
 
 private struct HeightCamera: UIViewRepresentable {
     @Binding var status: HeightState
+    @Binding var debug: HeightDebug
     let mode: BodyMode
-    func makeCoordinator() -> HeightCapture { HeightCapture($status, mode: mode) }
+    func makeCoordinator() -> HeightCapture { HeightCapture($status, debug: $debug, mode: mode) }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
         view.preview.videoGravity = .resizeAspectFill
@@ -420,10 +458,13 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
     private var active = true // main queue only
     private var locked = false
     private var lastFrame = -Double.infinity
+    private var deviceInfo = "-"
     private let status: Binding<HeightState>
+    private let debug: Binding<HeightDebug>
     private let mode: BodyMode
-    init(_ status: Binding<HeightState>, mode: BodyMode) {
+    init(_ status: Binding<HeightState>, debug: Binding<HeightDebug>, mode: BodyMode) {
         self.status = status
+        self.debug = debug
         self.mode = mode
         super.init()
     }
@@ -432,6 +473,16 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
             self.status.wrappedValue = value
+            self.debug.wrappedValue.state = String(describing: value)
+        }
+    }
+
+    private func updateDebug(_ value: HeightDebug) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active else { return }
+            var updated = value
+            updated.state = self.debug.wrappedValue.state
+            self.debug.wrappedValue = updated
         }
     }
 
@@ -473,6 +524,8 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
               }) ?? format.supportedDepthDataFormats.last else {
             session.commitConfiguration(); publish(.unsupported); return
         }
+        let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        deviceInfo = "\(UIDevice.current.model) \(dims.width)x\(dims.height) LiDAR"
         do {
             try camera.lockForConfiguration()
             camera.activeFormat = format
@@ -501,12 +554,19 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
                                 didOutput data: AVCaptureSynchronizedDataCollection) {
         let time = CACurrentMediaTime()
         guard !locked, time - lastFrame >= 0.15 else { return }
+        let interval = lastFrame == -.infinity ? 0 : time - lastFrame
         lastFrame = time
+        var d = HeightDebug()
+        d.device = deviceInfo
+        d.depth = "ok"
+        d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
+        d.samples = "\(samples.count)/5"
         guard let rgb = data.synchronizedData(for: video) as? AVCaptureSynchronizedSampleBufferData,
               !rgb.sampleBufferWasDropped,
               let range = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData,
               !range.depthDataWasDropped else {
-            samples = HeightSamples(); publish(.depth); return
+            samples = HeightSamples(); publish(.depth)
+            d.depth = "dropped"; d.samples = "0/5"; updateDebug(d); return
         }
         let request = VNDetectHumanBodyPose3DRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: rgb.sampleBuffer,
@@ -515,28 +575,40 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
             do {
                 let meters = try width(handler, depth: range.depthData)
                 finish(meters, measured: true, time: time)
+                d.pose = "width ok"; d.height = String(format: "%.1f cm", Double(meters * 100))
+                d.samples = "\(samples.count)/5"; updateDebug(d)
             } catch {
                 samples = HeightSamples()
                 publish(error is MissingDepth ? .depth : .frame)
+                d.pose = error is MissingDepth ? "width: no depth" : "width: no pose"
+                d.samples = "0/5"; updateDebug(d)
             }
             return
         }
         do { try handler.perform([request]) }
         catch { samples = HeightSamples(); publish(.failure); return }
+        d.pose = request.results?.isEmpty == false ? "person" : "no person"
         guard let pose = request.results?.first,
               let head = try? pose.pointInImage(.topHead),
               let left = try? pose.pointInImage(.leftAnkle),
               let right = try? pose.pointInImage(.rightAnkle) else {
-            samples = HeightSamples(); publish(.frame); return
+            samples = HeightSamples(); publish(.frame); updateDebug(d); return
         }
+        d.points = String(format: "h %.2f,%.2f  l %.2f,%.2f  r %.2f,%.2f",
+                          Double(head.x), Double(head.y), Double(left.x), Double(left.y),
+                          Double(right.x), Double(right.y))
+        d.estimate = pose.heightEstimation == .measured ? "measured" : "notMeasured"
+        d.height = String(format: "%.1f cm", Double(pose.bodyHeight * 100))
         let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: VNPoint) -> Bool in
             point.x > 0 && point.x < 1 && point.y > 0.025 && point.y < 0.99
         }
         guard pointsInFrame, head.y > max(left.y, right.y) else {
-            samples = HeightSamples(); publish(.frame); return
+            samples = HeightSamples(); publish(.frame); updateDebug(d); return
         }
         let measured = pose.heightEstimation == .measured
         finish(pose.bodyHeight, measured: measured, time: time)
+        d.samples = "\(samples.count)/5"
+        updateDebug(d)
     }
 
     private func finish(_ value: Float, measured: Bool, time: Double) {

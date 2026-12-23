@@ -2286,6 +2286,12 @@ final class ARMeasureModel: ObservableObject {
 struct HeightSamples {
     private var readings = [Float]()
     private var last = -Double.infinity
+    var count: Int { readings.count }
+    var spread: Float {
+        guard !readings.isEmpty else { return 0 }
+        let sorted = readings.sorted()
+        return sorted[sorted.count - 1] - sorted[0]
+    }
     mutating func add(_ meters: Float, measured: Bool, time: Double) -> Float? {
         guard measured, meters.isFinite, meters > 0 else {
             self = HeightSamples()
