@@ -38,6 +38,7 @@ struct ARMeasureView: View {
                         // 不钉盘心——盘心钉死逻辑是错的。
                         Ellipse()
                             .stroke(.white, lineWidth: 3)
+                            .shadow(color: .black.opacity(0.85), radius: 2)
                             .frame(width: 72, height: max(72 * CGFloat(reticle.discRatio), 4))
                             .position(reticle.screenPoint)
                         if reticle.snapKind != .none {
@@ -50,9 +51,20 @@ struct ARMeasureView: View {
                         } else {
                             Circle()
                                 .fill(.white)
-                                .frame(width: 6, height: 6)
+                                .frame(width: 8, height: 8)
+                                .overlay(Circle().stroke(.black.opacity(0.65), lineWidth: 1))
                                 .position(reticle.screenPoint)
                         }
+                    } else {
+                        // A screen-space aim only. Never reuse a stale world hit.
+                        ZStack {
+                            Circle().stroke(.white, style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
+                                .frame(width: 72, height: 72)
+                            Circle().fill(.yellow).frame(width: 9, height: 9)
+                                .overlay(Circle().stroke(.black.opacity(0.8), lineWidth: 1))
+                        }
+                        .shadow(color: .black, radius: 2)
+                        .position(model.aimScreenPoint)
                     }
 
                     // 测量线：黄色细虚线（构建 31，苹果测距仪样式）。
@@ -179,6 +191,15 @@ struct ARMeasureView: View {
                 // 提示 / 落点来源（测量时才显示）。
 
                     VStack(spacing: 4) {
+                        if model.mode == .length, model.pendingPoint != nil, let radians = model.startDirection {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.right").rotationEffect(.radians(radians))
+                                Text("Start point")
+                            }
+                            .font(.subheadline.bold()).foregroundStyle(.yellow)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(.black.opacity(0.65), in: Capsule())
+                        }
                         if model.isOutOfRange {
                             Text("Stay within 5 m")
                                 .font(.system(size: 14, weight: .semibold))
@@ -255,7 +276,13 @@ struct ARMeasureView: View {
                                 .background(.yellow, in: Capsule())
                         }
                         if model.mode == .length {
-                        Text("\(currentSegmentText)  ·  Σ \(formatArDistance(model.totalMeters, unit: model.unit))")
+                        HStack(spacing: 6) {
+                            Text("Segment")
+                            Text(verbatim: currentSegmentText)
+                            Text("Total").padding(.leading, 8)
+                            Text(verbatim: formatArDistance(model.totalMeters, unit: model.unit))
+                        }
+                            .lineLimit(1).minimumScaleFactor(0.65)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
@@ -964,7 +991,16 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 tint: .white
             ))
         }
-        if let pending = model.pendingPoint,
+        var direction: Double?
+        if model.mode == .length, let pending = model.pendingPoint,
+           let camera = arView.session.currentFrame?.camera, case .normal = camera.trackingState {
+            let local = camera.viewMatrix(for: .portrait) * SIMD4<Float>(pending, 1)
+            if local.z >= 0 || projectIfVisible(arView: arView, world: pending) == nil {
+                direction = startBearing(x: local.x, y: local.y)
+            }
+        }
+        if model.startDirection != direction { model.startDirection = direction }
+        if let pending = model.pendingPoint, direction == nil,
            let point = projectIfVisible(arView: arView, world: pending) {
             dots.append(EndpointDotOverlay(id: "pending", point: point, isPending: true))
         }

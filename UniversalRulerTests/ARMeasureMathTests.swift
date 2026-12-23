@@ -1401,3 +1401,28 @@ extension ARMeasureMathTests {
         XCTAssertNil(samples.add(1.65, measured: true, time: 14))
     }
 }
+
+extension ARMeasureMathTests {
+    func testLostDepthKeepsAimAndStartWithoutPlacingStaleEnd() {
+        let model = makeBuild31Model()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let start = ArPoint(0, 0, -1)
+        placePoints(model, [start])
+        model.clearReticle()
+        XCTAssertNil(model.reticle)
+        XCTAssertEqual(model.aimScreenPoint, CGPoint(x: 200, y: 400))
+        model.dragOffset = CGSize(width: 25, height: -30)
+        XCTAssertEqual(model.aimScreenPoint, CGPoint(x: 225, y: 370))
+        model.handleReticleDragEnded(at: model.dragOffset)
+        XCTAssertEqual(model.pendingPoint, start)
+        XCTAssertTrue(model.segments.isEmpty)
+        placePoints(model, [ArPoint(0.3, 0, -1)])
+        XCTAssertEqual(model.segments.count, 1)
+    }
+
+    func testStartBearingUsesScreenCoordinates() {
+        XCTAssertEqual(startBearing(x: 1, y: 0), 0, accuracy: 0.001)
+        XCTAssertEqual(startBearing(x: 0, y: 1), -Double.pi / 2, accuracy: 0.001)
+        XCTAssertEqual(startBearing(x: 0, y: -1), Double.pi / 2, accuracy: 0.001)
+    }
+}

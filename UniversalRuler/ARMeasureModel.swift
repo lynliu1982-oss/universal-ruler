@@ -1337,7 +1337,16 @@ enum ARMeasureMode {
     case laser
 }
 
+// Camera coordinates use positive y upward. Quantize to avoid a jittering arrow.
+func startBearing(x: Float, y: Float) -> Double {
+    guard x.isFinite, y.isFinite, abs(x) + abs(y) > 0.0001 else { return .pi }
+    let step = Double.pi / 36
+    return (atan2(-Double(y), Double(x)) / step).rounded() * step
+}
+
 final class ARMeasureModel: ObservableObject {
+    @Published var startDirection: Double?
+    var aimScreenPoint: CGPoint { reticle?.screenPoint ?? currentReticleScreenPoint() }
     /// 本次打开的模式（入口定死，运行中不变）。
     let mode: ARMeasureMode
 
@@ -1698,6 +1707,10 @@ final class ARMeasureModel: ObservableObject {
     func handleReticleDragEnded(at offset: CGSize) {
         dragOffset = hypot(offset.width, offset.height) < 12 ? .zero : offset
         defer { dragOffset = .zero }
+        guard reticle != nil else {
+            setMessage(isOutOfRange ? "Stay within 5 m" : "Move your phone and aim at a surface")
+            return
+        }
         guard let lastTarget, screenDistance(lastTarget, currentReticleScreenPoint()) <= 3 else {
             setMessage("Hold steady before releasing")
             return
