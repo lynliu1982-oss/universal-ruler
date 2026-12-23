@@ -62,8 +62,8 @@ struct ContentView: View {
                             tool("Laser Distance", detail: "Measure distance to a target", image: "LaserTool") {
                                 ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar)
                             }
-                            tool("Circle Measure", detail: "Diameter, circumference and area", image: "CircleTool") {
-                                ARMeasureView(mode: .circle).toolbar(.visible, for: .navigationBar)
+                            tool("Height", detail: "Measure with LiDAR", image: "HeightTool") {
+                                HeightMeasureView().toolbar(.visible, for: .navigationBar)
                             }
                         }
                     }
@@ -151,7 +151,16 @@ struct ContentView: View {
                                         @ViewBuilder destination: () -> Destination) -> some View {
         NavigationLink(destination: destination()) {
             VStack(spacing: 7) {
-                Image(image).resizable().scaledToFit()
+                Group {
+                    if image == "HeightTool" {
+                        HStack(spacing: 3) {
+                            Image(systemName: "figure.stand").font(.system(size: 78))
+                            Image(systemName: "arrow.up.and.down").font(.system(size: 52)).foregroundStyle(.orange)
+                        }.foregroundStyle(ink)
+                    } else {
+                        Image(image).resizable().scaledToFit()
+                    }
+                }
                     .frame(maxWidth: .infinity)
                     .frame(height: 114)
                     .padding(.horizontal, 8)
@@ -258,5 +267,203 @@ private struct ARHomeAnimation: UIViewRepresentable {
         view.queue.pause()
         view.looper?.disableLooping()
         view.queue.removeAllItems()
+    }
+}
+
+import AVFoundation
+import Vision
+
+private struct HeightMeasureView: View {
+    @Environment(\.scenePhase) private var phase
+    @State private var generation = 0
+    @State private var state: HeightState = .frame
+    var body: some View {
+        GeometryReader { size in
+            ZStack {
+                Color.black
+                if phase == .active && size.size.height > size.size.width {
+                    HeightCamera(status: $state).id(generation)
+                }
+                VStack {
+                    Spacer()
+                    if size.size.height <= size.size.width {
+                        Text("Hold your phone upright")
+                    } else {
+                        switch state {
+                        case .frame: Text("Fit one person in the frame from head to toe")
+                        case .steady: Text("Stand straight and hold still")
+                        case .depth: Text("No depth reading. Move closer and keep both feet in view.")
+                        case .unsupported: Text("A rear LiDAR camera is required")
+                        case .denied:
+                            Button("Allow camera access in Settings") {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
+                        case .failure: Text("Camera unavailable")
+                        case .done(let meters):
+                            Text(String(format: "%.0f cm", meters * 100))
+                                .font(.largeTitle.bold()).monospacedDigit()
+                        }
+                        if state.canRetry {
+                            Button("Measure again") { state = .frame; generation += 1 }
+                                .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                        }
+                    }
+                }
+                .multilineTextAlignment(.center).foregroundStyle(.white)
+                .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+                .padding()
+            }
+        }
+        .navigationTitle("Height").navigationBarTitleDisplayMode(.inline)
+        .onChange(of: phase) { _, new in if new != .active { state = .frame } }
+    }
+}
+
+private enum HeightState: Equatable {
+    case frame, steady, depth, unsupported, denied, failure, done(Float)
+    var canRetry: Bool {
+        switch self {
+        case .failure, .done: return true
+        default: return false
+        }
+    }
+}
+
+private final class HeightPreview: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+}
+
+private struct HeightCamera: UIViewRepresentable {
+    @Binding var status: HeightState
+    func makeCoordinator() -> HeightCapture { HeightCapture($status) }
+    func makeUIView(context: Context) -> HeightPreview {
+        let view = HeightPreview()
+        view.preview.videoGravity = .resizeAspect
+        view.preview.session = context.coordinator.session
+        context.coordinator.start()
+        return view
+    }
+    func updateUIView(_ view: HeightPreview, context: Context) {}
+    static func dismantleUIView(_ view: HeightPreview, coordinator: HeightCapture) {
+        coordinator.stop()
+        view.preview.session = nil
+    }
+}
+
+private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "ruler.height", qos: .userInitiated)
+    private let video = AVCaptureVideoDataOutput()
+    private let depth = AVCaptureDepthDataOutput()
+    private var sync: AVCaptureDataOutputSynchronizer?
+    private var samples = HeightSamples()
+    private var active = true // main queue only
+    private var locked = false
+    private var lastFrame = -Double.infinity
+    private let status: Binding<HeightState>
+    init(_ status: Binding<HeightState>) { self.status = status; super.init() }
+
+    private func publish(_ value: HeightState) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active else { return }
+            self.status.wrappedValue = value
+        }
+    }
+
+    func start() {
+        guard let camera = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+        else { publish(.unsupported); return }
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self, self.active else { return }
+                guard granted else { self.publish(.denied); return }
+                self.queue.async { self.configure(camera) }
+            }
+        }
+    }
+
+    func stop() {
+        active = false
+        queue.async {
+            self.locked = true
+            self.sync?.setDelegate(nil, queue: nil)
+            self.session.stopRunning()
+            self.sync = nil
+        }
+    }
+
+    private func configure(_ camera: AVCaptureDevice) {
+        guard let input = try? AVCaptureDeviceInput(device: camera),
+              session.canAddInput(input) else { publish(.failure); return }
+        session.beginConfiguration()
+        session.addInput(input)
+        if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
+        let formats = camera.formats.filter {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= 1920 &&
+            !$0.supportedDepthDataFormats.isEmpty && !$0.isVideoBinned
+        }
+        guard let format = formats.last,
+              let map = format.supportedDepthDataFormats.last(where: {
+                  CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DepthFloat16
+              }) ?? format.supportedDepthDataFormats.last else {
+            session.commitConfiguration(); publish(.unsupported); return
+        }
+        do {
+            try camera.lockForConfiguration()
+            camera.activeFormat = format
+            camera.activeDepthDataFormat = map
+            camera.unlockForConfiguration()
+        } catch { session.commitConfiguration(); publish(.failure); return }
+        video.alwaysDiscardsLateVideoFrames = true
+        depth.alwaysDiscardsLateDepthData = true
+        for output in [video as AVCaptureOutput, depth as AVCaptureOutput] {
+            guard session.canAddOutput(output) else {
+                session.commitConfiguration(); publish(.failure); return
+            }
+            session.addOutput(output)
+        }
+        if let c = video.connection(with: .video), c.isCameraIntrinsicMatrixDeliverySupported {
+            c.isCameraIntrinsicMatrixDeliveryEnabled = true
+        }
+        sync = AVCaptureDataOutputSynchronizer(dataOutputs: [video, depth])
+        sync?.setDelegate(self, queue: queue)
+        session.commitConfiguration()
+        session.startRunning()
+        if !session.isRunning { publish(.failure) }
+    }
+
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                                didOutput data: AVCaptureSynchronizedDataCollection) {
+        let time = CACurrentMediaTime()
+        guard !locked, time - lastFrame >= 0.15 else { return }
+        lastFrame = time
+        guard let rgb = data.synchronizedData(for: video) as? AVCaptureSynchronizedSampleBufferData,
+              !rgb.sampleBufferWasDropped,
+              let range = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData,
+              !range.depthDataWasDropped else {
+            samples = HeightSamples(); publish(.depth); return
+        }
+        let request = VNDetectHumanBodyPose3DRequest()
+        let handler = VNImageRequestHandler(cmSampleBuffer: rgb.sampleBuffer,
+            depthData: range.depthData, orientation: .right, options: [:])
+        do { try handler.perform([request]) }
+        catch { samples = HeightSamples(); publish(.failure); return }
+        guard let pose = request.results?.first,
+              let head = try? pose.pointInImage(.topHead),
+              let left = try? pose.pointInImage(.leftAnkle),
+              let right = try? pose.pointInImage(.rightAnkle),
+              [head,left,right].allSatisfy({ $0.x > 0 && $0.x < 1 && $0.y > 0.025 && $0.y < 0.99 }),
+              head.y > max(left.y, right.y) else {
+            samples = HeightSamples(); publish(.frame); return
+        }
+        let measured = pose.heightEstimation == .measured
+        if let meters = samples.add(pose.bodyHeight, measured: measured, time: time) {
+            locked = true
+            publish(.done(meters))
+            session.stopRunning()
+        } else { publish(measured ? .steady : .depth) }
     }
 }

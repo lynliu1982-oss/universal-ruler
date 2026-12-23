@@ -158,14 +158,11 @@ struct ARMeasureView: View {
                 // 脱开——放的点看着像自己冒出来的黄点，线也连不上。
                 .allowsHitTesting(false)
             }
-            if !showLevel, model.mode == .circle, !model.visualRims.isEmpty {
-                RimOverlay(rims: model.visualRims) { rim in model.measureRimHandler?(rim) }
-            }
 
             VStack {
                 // 顶部：左上菜单、右上清空（圆形半透明钮，苹果测距仪样式）。
                 // 激光测距只读距离，不需要菜单和清空（构建 43）。
-                if model.mode != .laser, model.mode != .circle {
+                if model.mode != .laser {
                 HStack {
                     Button {
                         showMenu = true
@@ -251,107 +248,18 @@ struct ARMeasureView: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 14)
                             .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
-                            // 锁定 / 手动三点（构建 54）
-                            HStack(spacing: 12) {
-                                if model.circleLocked {
-                                    Button("重新测量") { model.unlockCircle() }
-                                } else if model.detectedCircle != nil, !model.circleManualMode {
-                                    Button("选取此圆") { model.lockCircle() }
-                                }
-                                if model.circleManualMode {
-                                    Button("添加点 \(model.circleManualPoints.count)/3") { model.addCircleManualPoint() }
-                                    Button("自动识别") { model.setCircleManualMode(false) }
-                                } else if !model.circleLocked {
-                                    Button("手动三点") { model.setCircleManualMode(true) }
-                                }
-                            }
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(.black.opacity(0.65), in: Capsule())
-                            if !model.circleDebug.isEmpty {
-                                Text(model.circleDebug)
-                                    .font(.caption)
-                                    .foregroundStyle(.yellow)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(.black.opacity(0.55), in: Capsule())
-                            }
                         }
-                        // 圆测量读数（构建 50）：直径 + 周长。
-                        if model.mode == .circle {
-                            VStack(spacing: 4) {
-                                if let circle = model.detectedCircle {
-                                    Text("直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit))")
-                                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
-                                    Text("周长 \(formatArDistance(circle.circumferenceMeters, unit: model.unit)) · 面积 \(formatArArea(circle.areaSquareMeters, unit: model.unit))")
-                                        .font(.system(size: 20, weight: .semibold))
-                                } else {
-                                    Text(model.measuringRim ? "测量中…" : (model.visualRims.isEmpty ? "对准圆形物体" : "点选黄圈测量"))
-                                        .font(.system(size: 20, weight: .semibold))
-                                    Text(model.visualRims.isEmpty ? "正对着拍，边缘清楚识别更准" : "也可将目标移到画面中心后点测量")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.white.opacity(0.8))
-                                }
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 14)
-                            .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
-                            // 锁定 / 手动三点（构建 54）
-                            HStack(spacing: 12) {
-                                if model.circleLocked {
-                                    Button("重新测量") { model.unlockCircle() }
-                                } else if !model.visualRims.isEmpty, !model.circleManualMode {
-                                    Button("测量") {
-                                        let aim = model.currentReticleScreenPoint()
-                                        if let rim = model.visualRims.first(where: { $0.contains(aim) }) {
-                                            model.measureRimHandler?(rim)
-                                        } else if model.visualRims.count == 1, let rim = model.visualRims.first {
-                                            model.measureRimHandler?(rim)
-                                        } else {
-                                            model.updateCircleDebug("请点选要测量的黄圈")
-                                        }
-                                    }
-                                }
-                                if model.circleManualMode {
-                                    Button("添加点 \(model.circleManualPoints.count)/3") { model.addCircleManualPoint() }
-                                    Button("自动识别") { model.setCircleManualMode(false) }
-                                } else if !model.circleLocked {
-                                    Button("手动三点") { model.setCircleManualMode(true) }
-                                }
-                            }
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(.black.opacity(0.65), in: Capsule())
-                            if !model.circleDebug.isEmpty {
-                                Text(model.circleDebug)
-                                    .font(.caption)
-                                    .foregroundStyle(.yellow)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(.black.opacity(0.55), in: Capsule())
-                            }
-                        }
-                        if model.mode != .laser, model.mode != .circle, let shape = model.activeShapes.first {
+                        if model.mode != .laser, let shape = model.activeShapes.first {
                             Text("\(shape.kind.label) · 面积 \(formatArArea(shape.areaSquareMeters, unit: model.unit))")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.1))
                         }
-                        if model.mode != .laser, model.mode != .circle, let rect = model.detectedRectangle {
+                        if model.mode != .laser, let rect = model.detectedRectangle {
                             Text("矩形 \(formatArDistance(Double(rect.longSideMeters), unit: model.unit)) × \(formatArDistance(Double(rect.shortSideMeters), unit: model.unit)) · 面积 \(formatArArea(rect.areaSquareMeters, unit: model.unit))")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.35, green: 0.85, blue: 1.0))
                         }
-                        if model.mode != .laser, model.mode != .circle, let circle = model.detectedCircle {
-                            Text("圆形 直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit)) · 面积 \(formatArArea(circle.areaSquareMeters, unit: model.unit))")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.8, green: 0.6, blue: 1.0))
-                        }
-                        if model.mode != .laser, model.mode != .circle {
+                        if model.mode != .laser {
                         Text("本段 \(currentSegmentText) · 共 \(formatArDistance(model.totalMeters, unit: model.unit))")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
@@ -373,7 +281,7 @@ struct ARMeasureView: View {
                         }
 
                         // 撤销 / 放点 / 拍照（苹果测距仪样式）。激光模式不用。
-                        if model.mode != .laser, model.mode != .circle {
+                        if model.mode != .laser {
                         HStack {
                             Button {
                                 model.undo()
@@ -426,7 +334,7 @@ struct ARMeasureView: View {
                     }
 
                     // 底部药丸切换：测量 / 水平仪。激光模式不用。
-                    if model.mode != .laser, model.mode != .circle {
+                    if model.mode != .laser {
                     HStack(spacing: 0) {
                         Button {
                             showLevel = false
@@ -457,7 +365,7 @@ struct ARMeasureView: View {
                 .padding(.bottom, 16)
             }
         }
-        .navigationTitle(model.mode == .angle ? "量角器" : model.mode == .laser ? "激光测距" : model.mode == .circle ? "圆测量" : "AR 尺")
+        .navigationTitle(model.mode == .angle ? "量角器" : model.mode == .laser ? "激光测距" : "AR 尺")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showMenu) {
             ARMeasureMenuView(model: model)
@@ -477,13 +385,12 @@ struct ARMeasureView: View {
         return "—"
     }
 
-    /// 标签颜色：白（用户线段）、琥珀（补边/图形）、青（自动识别的矩形）、紫（自动识别的圆形）。
+    /// 标签颜色：白（用户线段）、琥珀（补边/图形）、青（自动识别的矩形）。
     private func labelColor(for tint: LabelTint) -> Color {
         switch tint {
         case .white: return .white
         case .amber: return Color(red: 0.95, green: 0.65, blue: 0.1)
         case .cyan: return Color(red: 0.35, green: 0.85, blue: 1.0)
-        case .purple: return Color(red: 0.8, green: 0.6, blue: 1.0)
         }
     }
 
@@ -613,7 +520,6 @@ private struct ARViewContainer: UIViewRepresentable {
     func makeCoordinator() -> ARCoordinator {
         let coordinator = ARCoordinator(model: model)
         model.capturePhotoHandler = { [weak coordinator] in coordinator?.capturePhoto() }
-        model.measureRimHandler = { [weak coordinator] rim in coordinator?.measureRim(rim) }
         return coordinator
     }
 
@@ -644,76 +550,9 @@ private struct ARViewContainer: UIViewRepresentable {
     static func dismantleUIView(_ uiView: ARView, coordinator: ARCoordinator) {
         coordinator.model.capturePhotoHandler = nil
         uiView.session.delegate = nil
-        coordinator.model.measureRimHandler = nil
-        coordinator.model.resetRimPreview()
         uiView.session.pause()
     }
 }
-
-private func visualRims(_ pixels: CVPixelBuffer, size: CGSize, display: CGAffineTransform) -> [VisualRim] {
-    var result: [VisualRim] = []
-    for polarity in [true, false] {
-        let request = VNDetectContoursRequest()
-        request.maximumImageDimension = 768
-        request.detectsDarkOnLight = polarity
-        try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
-        guard let observation = request.results?.first else { continue }
-        func visit(_ contour: VNContour) {
-            contour.childContours.forEach(visit)
-            let raw = contour.normalizedPoints
-            guard raw.count >= 12 else { return }
-            let count = min(160, raw.count)
-            let points = (0..<count).map { i -> CGPoint in
-                let p = raw[i * raw.count / count]
-                let q = CGPoint(x: CGFloat(p.x), y: 1-CGFloat(p.y)).applying(display)
-                return CGPoint(x: q.x*size.width, y: q.y*size.height)
-            }
-            guard let rim = VisualRim.fit(points),
-                  rim.points.allSatisfy({ CGRect(origin: .zero, size: size).contains($0) }),
-                  !result.contains(where: {
-                      hypot($0.center.x-rim.center.x,$0.center.y-rim.center.y) < 4 &&
-                      abs($0.radius-rim.radius) < 4
-                  }) else { return }
-            result.append(rim)
-        }
-        observation.topLevelContours.forEach(visit)
-    }
-    return Array(result.sorted { $0.radius > $1.radius }.prefix(12))
-}
-
-private func measureSelectedRim(_ rim: VisualRim, frame: ARFrame, size: CGSize,
-                                display: CGAffineTransform) -> DetectedCircle? {
-    guard let data = frame.sceneDepth else { return nil }
-    let map = data.depthMap
-    let dimensions = CGSize(width: CVPixelBufferGetWidth(map), height: CVPixelBufferGetHeight(map))
-    let camera = frame.camera
-    let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
-                                  imageSize: camera.imageResolution, depthSize: dimensions)
-    let samples = rim.points.compactMap { pt -> ArPoint? in
-        guard let p = reticleDepthPixel(screenPoint: pt, viewportSize: size,
-                                        displayTransform: display, depthSize: dimensions),
-              let z = depthSample(x: Int(p.x.rounded()), y: Int(p.y.rounded()), depthData: data),
-              z >= 0.05, z <= 5 else { return nil }
-        return unprojectDepthPoint(pixelX: Float(p.x), pixelY: Float(p.y), depth: z,
-                                   intrinsics: k, cameraTransform: camera.transform)
-    }
-    guard let fit = measureCircle3D(rimPoints: samples) else { return nil }
-    let circle = DetectedCircle(center: fit.center, radius: fit.radius, normal: fit.normal, source: .depth)
-    // Verify in the tap frame, never the current live ARView projection.
-    let inverse = camera.transform.inverse
-    let projected = circle.rimVertices(count: 48).compactMap { world -> CGPoint? in
-        let p = inverse * SIMD4<Float>(world, 1)
-        guard p.z < -0.01 else { return nil }
-        let q = k * SIMD3<Float>(p.x, -p.y, -p.z)
-        let uv = CGPoint(x: CGFloat(q.x/q.z)/dimensions.width,
-                         y: CGFloat(q.y/q.z)/dimensions.height).applying(display)
-        return CGPoint(x: uv.x*size.width, y: uv.y*size.height)
-    }
-    guard projected.count == 48, let check = VisualRim.fit(projected),
-          check.difference(from: rim) < 0.16 else { return nil }
-    return circle
-}
-
 
 private func checkedReticleSurface(
     data: ARDepthData, image: CVPixelBuffer, pixel: CGPoint, center: Float,
@@ -819,101 +658,13 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// 把点钉在真实表面上，ARKit 修正世界坐标时点跟着修正、不滑。
     private var pointAnchors: [String: ARAnchor] = [:]
 
-    // 自动识别（矩形 / 圆形）：Vision 在后台队列跑，结果带时间戳存下来，
+    // 自动识别（矩形）：Vision 在后台队列跑，结果带时间戳存下来，
     // 每帧只取新鲜的（0.5 秒内）做准星包含判定 + 停留计时。
     private let autoDetectQueue = DispatchQueue(label: "UniversalRuler.autoDetect", qos: .userInitiated)
     private var rectangleDetectionInFlight = false
     private var nextRectangleDetectionTime: TimeInterval = 0
-    private var circleDetectionInFlight = false
-    private var nextCircleDetectionTime: TimeInterval = 0
     private var rectangleCandidates: [AutoRectangleCandidate] = []
     private var rectangleCandidatesAt: TimeInterval = 0
-    private var circleCandidates: [DetectedCircle] = []
-    private var circleCandidatesAt: TimeInterval = 0
-
-    private var previewAt: TimeInterval = -1
-    private var previewPose: simd_float4x4?
-    private var previewSize = CGSize.zero
-    private var previewOrientation: UIInterfaceOrientation = .unknown
-
-    private func scanRims(_ frame: ARFrame, view: ARView, orientation: UIInterfaceOrientation) {
-        guard !model.circleLocked, !model.circleManualMode, !model.measuringRim else { return }
-        let size = view.bounds.size
-        if frame.timestamp - previewAt > 0.30 || size != previewSize || orientation != previewOrientation {
-            if !model.visualRims.isEmpty { model.visualRims = [] }
-        }
-        guard !circleDetectionInFlight, frame.timestamp >= nextCircleDetectionTime else { return }
-        circleDetectionInFlight = true
-        let stamp = frame.timestamp
-        nextCircleDetectionTime = stamp + 0.075
-        let display = frame.displayTransform(for: orientation, viewportSize: size)
-        let pixels = frame.capturedImage
-        let pose = frame.camera.transform
-        let generation = model.rimGeneration
-        autoDetectQueue.async { [weak self] in
-            let rims = visualRims(pixels, size: size, display: display)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.circleDetectionInFlight = false
-                guard self.model.rimGeneration == generation, let view = self.arView,
-                      view.bounds.size == size, let latest = view.session.currentFrame,
-                      latest.timestamp - stamp <= 0.30,
-                      case .normal = latest.camera.trackingState else { return }
-                if rims.isEmpty && stamp - self.previewAt < 0.14 { return }
-                self.previewAt = stamp
-                self.previewSize = size
-                self.previewOrientation = orientation
-                self.previewPose = pose
-                self.model.visualRims = rims
-            }
-        }
-    }
-
-    func measureRim(_ old: VisualRim) {
-        guard let view = arView, let frame = view.session.currentFrame,
-              !model.measuringRim, !model.circleManualMode, !model.circleLocked else { return }
-        let size = view.bounds.size
-        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
-        guard case .normal = frame.camera.trackingState, frame.timestamp - previewAt <= 0.30,
-              size == previewSize, orientation == previewOrientation, let pose = previewPose,
-              simd_distance(pose.columns.3, frame.camera.transform.columns.3) < 0.035,
-              simd_dot(pose.columns.2, frame.camera.transform.columns.2) > 0.998,
-              simd_dot(pose.columns.0, frame.camera.transform.columns.0) > 0.998 else {
-            model.visualRims = []
-            model.updateCircleDebug("画面已移动，请重新点选")
-            return
-        }
-        guard frame.sceneDepth != nil else {
-            model.updateCircleDebug(model.depthSupported ? "暂时没有深度数据，请重试" : "此设备请使用手动三点")
-            return
-        }
-        let display = frame.displayTransform(for: orientation, viewportSize: size)
-        model.rimGeneration += 1
-        let generation = model.rimGeneration
-        model.measuringRim = true
-        model.visualRims = []
-        model.updateCircleDebug("")
-        // Retain one tap frame only. Re-detect and unproject using this same frame.
-        autoDetectQueue.async { [weak self] in
-            let rims = visualRims(frame.capturedImage, size: size, display: display)
-            let ranked = rims.map { ($0, $0.difference(from: old)) }.sorted { $0.1 < $1.1 }
-            let match = ranked.first.flatMap { best -> VisualRim? in
-                guard best.1 < 0.22, ranked.count == 1 || ranked[1].1 - best.1 > 0.035 else { return nil }
-                return best.0
-            }
-            let circle = match.flatMap { measureSelectedRim($0, frame: frame, size: size, display: display) }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.model.rimGeneration == generation else { return }
-                self.model.measuringRim = false
-                if let circle {
-                    self.model.lockMeasuredRim(circle)
-                } else {
-                    self.model.updateCircleDebug(match == nil ? "轮廓已变化，请重新点选" : "深度不足，请换个角度再试")
-                }
-            }
-        }
-    }
-
     init(model: ARMeasureModel) {
         self.model = model
     }
@@ -930,20 +681,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         let camera = frame.camera
         guard case .normal = camera.trackingState else {
-            if !model.visualRims.isEmpty || model.measuringRim { model.resetRimPreview() }
             model.clearReticle()
             updateLabelOverlays(arView: arView)
             updateProtractorDiscs(arView: arView)
-            return
-        }
-        if model.mode == .circle && !model.circleManualMode {
-            let orientation = arView.window?.windowScene?.interfaceOrientation ?? .portrait
-            scanRims(frame, view: arView, orientation: orientation)
-            updateLabelOverlays(arView: arView)
-            if model.sceneVersion != lastBuiltSceneVersion {
-                rebuildScene(arView: arView)
-                lastBuiltSceneVersion = model.sceneVersion
-            }
             return
         }
         let cameraTransform = camera.transform
@@ -1012,21 +752,18 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---
         // nearSegment 在下面自动识别的门控里复用：准星附近有已量线段时，
-        // 只展示 L/U 形补边，不展示自动识别的矩形/圆形，两边互不干扰。
+        // 只展示 L/U 形补边，不展示自动识别的矩形，两边互不干扰。
         // 注意：这里直接读 model 的 segments 列表做点到线段距离，不经过
         // measurement（Model 内部的 findSegmentNear 只对 coordinator
         // 暴露 segments）。
         let nearSegment: ArSegment? = model.reticle.flatMap { nearestSegment(to: $0.position, in: model.segments) }
         model.updateActiveShapes(nearSegment: nearSegment)
 
-        // --- 自动识别：矩形 / 圆形（Vision + 激光雷达深度）---
+        // --- 自动识别：矩形（Vision + 激光雷达深度）---
         updateAutoRectangleDetection(
             frame: frame, arView: arView,
             orientation: orientation, displayTransform: displayTransform,
             plane: plane
-        )
-        updateAutoCircleDetection(
-            frame: frame, arView: arView, displayTransform: displayTransform
         )
         evaluateAutoDetection(arView: arView, now: frame.timestamp, shapesActive: nearSegment != nil)
 
@@ -1147,100 +884,15 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
-    /// 圆形检测：每 0.10 秒扫一次画面（构建 18，目标 10Hz；in-flight
-    /// 标志防重叠，轮廓检测较重、处理跟不上时自动降速）。Vision 没有圆形检测，用
-    /// VNDetectContoursRequest 找轮廓再最小二乘拟圆（model 层纯函数）；
-    /// 深浅两种极性轮流扫（一次深色在浅色上，下一次浅色在深色上），
-    /// 两种颜色的圆都能认。圆心 + 4 个圆周点取三维点的方式与矩形
-    /// 角点相同（深度优先，平面后备）。
-    private func updateAutoCircleDetection(
-        frame: ARFrame, arView: ARView, displayTransform: CGAffineTransform
-    ) {
-        guard model.mode == .length || model.mode == .circle,
-              model.mode == .circle || model.autoDetectSegments, !model.isEraseMode,
-              !model.circleLocked, !model.circleManualMode, !circleDetectionInFlight,
-              frame.timestamp >= nextCircleDetectionTime,
-              let depthData = frame.sceneDepth else { return }
-        circleDetectionInFlight = true
-        nextCircleDetectionTime = frame.timestamp + 0.10
-        let pixels = frame.capturedImage
-        let camera = frame.camera
-        let timestamp = frame.timestamp
-        let size = arView.bounds.size
-        let map = depthData.depthMap
-        let depthSize = CGSize(width: CVPixelBufferGetWidth(map), height: CVPixelBufferGetHeight(map))
-        let intrinsics = scaledDepthIntrinsics(
-            cameraIntrinsics: camera.intrinsics, imageSize: camera.imageResolution, depthSize: depthSize
-        )
-        let cameraTransform = camera.transform
-        autoDetectQueue.async { [weak self] in
-            var candidates: [DetectedCircle] = []
-            var contourCount = 0
-            for polarity in [true, false] {
-                let request = VNDetectContoursRequest()
-                request.detectsDarkOnLight = polarity
-                try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
-                guard let observation = request.results?.first else { continue }
-
-                func collect(_ contour: VNContour) {
-                    contour.childContours.forEach(collect)
-                    let rawPoints = contour.normalizedPoints
-                    guard rawPoints.count >= 12 else { return }
-                    let count = min(rawPoints.count, 64)
-                    let screenPoints = (0..<count).map { index -> CGPoint in
-                        let point = rawPoints[index * rawPoints.count / count]
-                        let view = CGPoint(x: CGFloat(point.x), y: 1 - CGFloat(point.y)).applying(displayTransform)
-                        return CGPoint(x: view.x * size.width, y: view.y * size.height)
-                    }
-                    guard let fit = fitCircle2D(points: screenPoints),
-                          isValidCircleFit(fit, points: screenPoints) else { return }
-                    contourCount += 1
-
-                    // 只沿轮廓取深度，杯口和盆口中间的深度落在另一层表面。
-                    let sampleCount = min(count, 32)
-                    let rimPoints = (0..<sampleCount).compactMap { index -> ArPoint? in
-                        let screenPoint = screenPoints[index * count / sampleCount]
-                        guard let pixel = reticleDepthPixel(
-                            screenPoint: screenPoint, viewportSize: size,
-                            displayTransform: displayTransform, depthSize: depthSize
-                        ), let depth = depthSample(x: Int(pixel.x.rounded()), y: Int(pixel.y.rounded()), depthData: depthData),
-                           depth >= 0.05, depth <= 5 else { return nil }
-                        return unprojectDepthPoint(
-                            pixelX: Float(pixel.x), pixelY: Float(pixel.y), depth: depth,
-                            intrinsics: intrinsics, cameraTransform: cameraTransform
-                        )
-                    }
-                    guard let measured = measureCircle3D(rimPoints: rimPoints) else { return }
-                    candidates.append(DetectedCircle(
-                        center: measured.center, radius: measured.radius, normal: measured.normal, source: .depth
-                    ))
-                }
-
-                observation.topLevelContours.forEach(collect)
-            }
-            let measuredCircles = candidates
-            let debugText = "轮廓 \(contourCount) 个 · 三维通过 \(measuredCircles.count) 个"
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.circleDetectionInFlight = false
-                self.circleCandidates = measuredCircles
-                self.circleCandidatesAt = timestamp
-                if self.model.mode == .circle { self.model.updateCircleDebug(debugText) }
-            }
-        }
-    }
-
     private func evaluateAutoDetection(arView: ARView, now: TimeInterval, shapesActive: Bool) {
-        guard model.mode == .length || model.mode == .circle, model.mode == .circle || model.autoDetectSegments,
+        guard model.mode == .length, model.autoDetectSegments,
               !model.isEraseMode, !shapesActive else {
             model.updateAutoRectangle(nil, now: now)
-            model.updateAutoCircle(nil, now: now)
             return
         }
-        let target = model.mode == .circle ? model.currentReticleScreenPoint() : model.reticle?.screenPoint
+        let target = model.reticle?.screenPoint
         guard let target else {
             model.updateAutoRectangle(nil, now: now)
-            model.updateAutoCircle(nil, now: now)
             return
         }
         var bestRect: AutoRectangleCandidate?
@@ -1258,23 +910,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
         model.updateAutoRectangle(bestRect, now: now)
 
-        var bestCircle: DetectedCircle?
-        var bestCircleArea: CGFloat = 0
-        if !model.circleLocked, !model.circleManualMode,
-           now - circleCandidatesAt < kAutoDetectCandidateFreshSeconds {
-            for candidate in circleCandidates {
-                let rim = candidate.rimVertices(count: 16)
-                let screen = rim.compactMap { arView.project($0) }
-                guard screen.count == rim.count, pointInPolygon(target, screen) else { continue }
-                let area = polygonArea(screen)
-                // 圆测量优先选套叠的外圈；AR 尺仍优先选小圈。
-                guard bestCircle == nil || (model.mode == .circle ? area > bestCircleArea : area < bestCircleArea)
-                else { continue }
-                bestCircleArea = area
-                bestCircle = candidate
-            }
-        }
-        model.updateAutoCircle(bestCircle, now: now)
     }
 
     // MARK: 命中转换
@@ -1393,16 +1028,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     text: "面积 \(formatArArea(rect.areaSquareMeters, unit: model.unit))",
                     point: point,
                     tint: .cyan
-                ))
-            }
-        }
-        if model.mode != .laser, let circle = model.detectedCircle {
-            if let point = projectIfVisible(arView: arView, world: circle.center) {
-                overlays.append(LabelOverlay(
-                    id: "circle-diameter",
-                    text: "直径 \(formatArDistance(Double(circle.diameterMeters), unit: model.unit)) · 周长 \(formatArDistance(circle.circumferenceMeters, unit: model.unit))",
-                    point: point,
-                    tint: .purple
                 ))
             }
         }
@@ -1576,7 +1201,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let amber = UnlitMaterial(color: UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1))
         // 自动识别的矩形（青）/ 圆形（紫），与用户白线、琥珀补边区分开。
         let cyan = UnlitMaterial(color: UIColor(red: 0.2, green: 0.75, blue: 1.0, alpha: 1))
-        let purple = UnlitMaterial(color: UIColor(red: 0.65, green: 0.45, blue: 1.0, alpha: 1))
 
         // 用户线段与端点圆点都画在 SwiftUI 覆盖层（构建 37）：
         // 虚线黄色细虚线、端点圆点同层同坐标。3D 里只留补边与
@@ -1596,18 +1220,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             for corner in rect.corners {
                 rootAnchor.addChild(sphereEntity(at: corner, radius: 0.005, material: cyan))
             }
-        }
-        if model.mode != .laser, let circle = model.detectedCircle {
-            // 圆环用 48 段细线逼近；直径线穿过圆心，便于一眼看出直径。
-            let rim = circle.rimVertices(count: 48)
-            for index in rim.indices {
-                let next = rim[(index + 1) % rim.count]
-                rootAnchor.addChild(lineEntity(from: rim[index], to: next, material: purple))
-            }
-            rootAnchor.addChild(lineEntity(
-                from: rim[0], to: rim[rim.count / 2], material: purple
-            ))
-            rootAnchor.addChild(sphereEntity(at: circle.center, radius: 0.006, material: purple))
         }
     }
 
@@ -1713,7 +1325,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         case .white: return .white
         case .amber: return UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1)
         case .cyan: return UIColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 1)
-        case .purple: return UIColor(red: 0.8, green: 0.6, blue: 1.0, alpha: 1)
         }
     }
 
@@ -1738,34 +1349,5 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             in: CGRect(x: rect.minX + padX, y: rect.minY + padY, width: textSize.width, height: textSize.height),
             withAttributes: [.font: font, .foregroundColor: color]
         )
-    }
-}
-
-private struct RimOverlay: View {
-    let rims: [VisualRim]
-    let select: (VisualRim) -> Void
-
-    var body: some View {
-        Canvas { context, _ in
-            for rim in rims {
-                var path = Path()
-                path.addLines(rim.points)
-                path.closeSubpath()
-                context.stroke(path, with: .color(.yellow), lineWidth: 2)
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture(coordinateSpace: .local) { point in
-            var best: VisualRim?
-            var distance = CGFloat.greatestFiniteMagnitude
-            for rim in rims {
-                let d = rim.points.map { hypot($0.x-point.x, $0.y-point.y) }.min() ?? .infinity
-                if d < distance && (d <= 14 || rim.contains(point)) {
-                    best = rim
-                    distance = d
-                }
-            }
-            if let best { select(best) }
-        }
     }
 }

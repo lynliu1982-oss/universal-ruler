@@ -452,113 +452,6 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertNil(measureRectangleCorners(corners))
     }
 
-    // MARK: 自动识别：圆形
-
-    func testFitCircleDiameter() {
-        // 屏幕上半径 100pt 的圆（24 个点 + ±0.5pt 噪声）。
-        var points: [CGPoint] = []
-        for i in 0..<24 {
-            let angle = Double(i) / 24 * 2 * Double.pi
-            let noise = (i % 2 == 0) ? 0.5 : -0.5
-            points.append(CGPoint(
-                x: 200 + (100 + noise) * cos(angle),
-                y: 200 + (100 + noise) * sin(angle)
-            ))
-        }
-        guard let fit = fitCircle2D(points: points) else {
-            return XCTFail("应拟合出圆")
-        }
-        XCTAssertTrue(isValidCircleFit(fit, points: points))
-        XCTAssertEqual(fit.center.x, 200, accuracy: 2)
-        XCTAssertEqual(fit.center.y, 200, accuracy: 2)
-        XCTAssertEqual(fit.radius, 100, accuracy: 2)
-
-        // 三维（构建 53）：只用圆周点反算。直径 20cm、平面倾斜的圆，
-        // 16 个圆周点，圆心应反算回 (0, 0.9, -0.6)。
-        let rim: [ArPoint] = (0..<16).map { i in
-            let a = Float(i) / 16 * 2 * Float.pi
-            return SIMD3<Float>(0.1 * cos(a), 0.9 + 0.05 * sin(a), -0.6 + 0.0866 * sin(a))
-        }
-        guard let measured = measureCircle3D(rimPoints: rim) else {
-            return XCTFail("应量出圆")
-        }
-        XCTAssertEqual(measured.radius, 0.1, accuracy: 0.002)
-        XCTAssertEqual(measured.center.x, 0, accuracy: 0.002)
-        XCTAssertEqual(measured.center.y, 0.9, accuracy: 0.002)
-        XCTAssertEqual(measured.center.z, -0.6, accuracy: 0.002)
-    }
-
-    func testFitCircleRejectsLine() {
-        // 12 个共线点：拟合矩阵奇异 → 拟不出圆。
-        let points = (0..<12).map { CGPoint(x: Double($0) * 10, y: 50) }
-        XCTAssertNil(fitCircle2D(points: points))
-    }
-
-    func testFitCircleRejectsEllipse() {
-        // 2:1 椭圆（长轴 100、短轴 50）：外接框不是正方形 → 不认。
-        var points: [CGPoint] = []
-        for i in 0..<24 {
-            let angle = Double(i) / 24 * 2 * Double.pi
-            points.append(CGPoint(x: 200 + 100 * cos(angle), y: 200 + 50 * sin(angle)))
-        }
-        guard let fit = fitCircle2D(points: points) else {
-            return XCTFail("椭圆应拟出一个圆（再由校验拒绝）")
-        }
-        XCTAssertFalse(isValidCircleFit(fit, points: points))
-    }
-
-    func testCircleTooSmall() {
-        // 直径 2cm（<3cm）→ 不认。
-        let rim: [ArPoint] = (0..<16).map { i in
-            let a = Float(i) / 16 * 2 * Float.pi
-            return SIMD3<Float>(0.01 * cos(a), 0.9, -0.6 + 0.01 * sin(a))
-        }
-        XCTAssertNil(measureCircle3D(rimPoints: rim))
-    }
-
-    func testCircleDropsOutlierRimPoint() {
-        // 一个圆周点深度打飞（抬高 10cm）→ 剔除后仍量出。
-        var rim: [ArPoint] = (0..<16).map { i in
-            let a = Float(i) / 16 * 2 * Float.pi
-            return SIMD3<Float>(0.1 * cos(a), 0.9, -0.6 + 0.1 * sin(a))
-        }
-        rim[0].y += 0.10
-        guard let measured = measureCircle3D(rimPoints: rim) else {
-            return XCTFail("剔除异常点后应量出圆")
-        }
-        XCTAssertEqual(measured.radius, 0.1, accuracy: 0.005)
-    }
-
-    func testCircleDwellToleratesMillimeterJitterButResetsForAnotherRim() {
-        let model = makeBuild31Model(mode: .circle)
-        func circle(x: Float, radius: Float) -> DetectedCircle {
-            DetectedCircle(center: ArPoint(x, 0, -1), radius: radius, normal: ArPoint(0, 0, 1), source: .depth)
-        }
-
-        model.updateAutoCircle(circle(x: 0.104, radius: 0.06), now: 10)
-        model.updateAutoCircle(circle(x: 0.106, radius: 0.06), now: 10.3)
-        XCTAssertNil(model.detectedCircle)
-        model.updateAutoCircle(circle(x: 0.106, radius: 0.06), now: 10.6)
-        XCTAssertNotNil(model.detectedCircle)
-
-        model.updateAutoCircle(circle(x: 0.106, radius: 0.10), now: 10.7)
-        XCTAssertNil(model.detectedCircle)
-        model.updateAutoCircle(circle(x: 0.105, radius: 0.10), now: 11.3)
-        XCTAssertEqual(model.detectedCircle?.radius ?? 0, 0.10, accuracy: 0.001)
-    }
-
-    func testCircleFromThreePoints() {
-        // 半径 10cm 圆上三点 → 反算半径 10cm；共线三点 → nil。
-        let pts: [ArPoint] = [0, 120, 240].map { deg in
-            let a = Float(deg) * Float.pi / 180
-            return SIMD3<Float>(0.1 * cos(a), 0.9, -0.6 + 0.1 * sin(a))
-        }
-        let circle = circleFromThreePoints(pts)
-        XCTAssertNotNil(circle)
-        XCTAssertEqual(circle?.radius ?? 0, 0.1, accuracy: 0.001)
-        XCTAssertNil(circleFromThreePoints([SIMD3<Float>(0, 0, 0), SIMD3<Float>(0.1, 0, 0), SIMD3<Float>(0.2, 0, 0)]))
-    }
-
     // MARK: 自动识别：停留计时 + 多边形
 
     func testAutoDetectDwellRequiresStableHalfSecond() {
@@ -713,7 +606,7 @@ final class ARMeasureMathTests: XCTestCase {
 
     func testAutoDetectSegmentsOffPersists() {
         // 自动识别线段开关只做持久化：关掉再进，开关仍是关的；
-        // 它只管矩形/圆形轮廓显示，不再给吸附提供目标。
+        // 它只管矩形轮廓显示，不再给吸附提供目标。
         let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
         defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
         let model = ARMeasureModel(defaults: defaults)
@@ -1194,7 +1087,7 @@ final class ARMeasureMathTests: XCTestCase {
 
     func testAngleModeNoAutoDetectedPoints() {
         // 量角模式不自动识别（构建 33，用户：选点时还有别的点自动
-        // 出现）：U 形补边、矩形/圆形识别都不发布，只显示用户选的点。
+        // 出现）：U 形补边、矩形识别都不发布，只显示用户选的点。
         let model = makeBuild31Model(mode: .angle)
         model.viewSize = CGSize(width: 400, height: 800)
         placePoints(model, [ArPoint(0, 0, -1), ArPoint(0.5, 0, -1)])
@@ -1207,7 +1100,7 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(recognizeShapes(model.segments).count, 1)
         model.updateActiveShapes(nearSegment: model.segments.first)
         XCTAssertTrue(model.activeShapes.isEmpty)
-        // 矩形 / 圆形候选送进来也不发布。
+        // 矩形候选送进来也不发布。
         let rect = AutoRectangleCandidate(
             corners: [ArPoint(0, 0, -1), ArPoint(0.5, 0, -1),
                       ArPoint(0.5, 0.3, -1), ArPoint(0, 0.3, -1)],
@@ -1216,14 +1109,6 @@ final class ARMeasureMathTests: XCTestCase {
         model.updateAutoRectangle(rect, now: 100)
         model.updateAutoRectangle(rect, now: 101)
         XCTAssertNil(model.detectedRectangle)
-        let circle = DetectedCircle(
-            center: ArPoint(0.25, 0.15, -1), radius: 0.15,
-            normal: ArPoint(0, 0, 1),
-            source: .depth
-        )
-        model.updateAutoCircle(circle, now: 100)
-        model.updateAutoCircle(circle, now: 101)
-        XCTAssertNil(model.detectedCircle)
     }
 
     func testLengthModeShowsNoAngles() {
@@ -1502,33 +1387,14 @@ final class ARMeasureMathTests: XCTestCase {
 }
 
 extension ARMeasureMathTests {
-    func testVisualRimWithoutDepthAndMovedFrame() throws {
-        func ellipse(_ offset: CGFloat, _ b: CGFloat) -> [CGPoint] {
-            (0..<96).map { i -> CGPoint in
-                let t = CGFloat(i) * 2 * .pi / 96
-                return CGPoint(x: 180 + offset + 80*cos(t), y: 280 + b*sin(t))
-            }
+    func testHeightOnlyLocksStableMeasuredSamples() {
+        var samples = HeightSamples()
+        for i in 0..<6 {
+            XCTAssertNil(samples.add(1.8, measured: false, time: Double(i)))
         }
-        let circle = try XCTUnwrap(VisualRim.fit(ellipse(0,80)))
-        let tilt = try XCTUnwrap(VisualRim.fit(ellipse(0,40)))
-        XCTAssertTrue(circle.contains(CGPoint(x: 180, y: 280)))
-        XCTAssertFalse(tilt.contains(CGPoint(x: 180, y: 350)))
-        let shifted = try XCTUnwrap(VisualRim.fit(ellipse(40,40)))
-        XCTAssertGreaterThan(shifted.difference(from: tilt), 0.22)
-        XCTAssertLessThan(tilt.difference(from: tilt), 0.01)
-        XCTAssertNil(VisualRim.fit(ellipse(0,6)))
-    }
-
-    func testMeasuredRimSurvivesPreviewLossUntilReset() {
-        let model = makeBuild31Model(mode: .circle)
-        let circle = DetectedCircle(center: ArPoint(0,0,-1), radius: 0.12,
-                                    normal: ArPoint(0,0,1), source: .depth)
-        model.lockMeasuredRim(circle)
-        model.updateAutoCircle(nil, now: 100)
-        XCTAssertTrue(model.circleLocked)
-        XCTAssertEqual(model.detectedCircle?.radius, circle.radius)
-        model.unlockCircle()
-        XCTAssertNil(model.detectedCircle)
-        XCTAssertFalse(model.circleLocked)
+        for i in 6..<10 { XCTAssertNil(samples.add(1.8, measured: true, time: Double(i))) }
+        XCTAssertEqual(samples.add(1.8, measured: true, time: 10), 1.8)
+        XCTAssertNil(samples.add(1.65, measured: true, time: 11))
+        XCTAssertNil(samples.add(1.65, measured: true, time: 14))
     }
 }
