@@ -539,11 +539,9 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         } catch { session.commitConfiguration(); publish(.failure); return }
         video.alwaysDiscardsLateVideoFrames = true
         depth.alwaysDiscardsLateDepthData = true
-        // Vision only returns a measured bodyHeight when the depth map carries camera
-        // calibration (intrinsics/extrinsics). AVFoundation delivers none unless asked.
-        if depth.isCameraCalibrationDataDeliverySupported {
-            depth.isCameraCalibrationDataDeliveryEnabled = true
-        }
+        // LiDAR depth on clothing is sparse; filtering fills holes so Vision is more
+        // likely to get usable depth on the body and return a measured height.
+        depth.isFilteringEnabled = true
         for output in [video as AVCaptureOutput, depth as AVCaptureOutput] {
             guard session.canAddOutput(output) else {
                 session.commitConfiguration(); publish(.failure); return
