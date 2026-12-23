@@ -34,7 +34,7 @@ jobs:
               token = jwt.encode({'iss': os.environ['ASC_ISSUER_ID'],
                   'iat': int(time.time()), 'exp': int(time.time()) + 900,
                   'aud': 'appstoreconnect-v1'}, os.environ['ASC_PRIVATE_KEY'],
-                  algorithm='ES259', headers={'kid': os.environ['ASC_KEY_ID']})
+                  algorithm='ES256', headers={'kid': os.environ['ASC_KEY_ID']})
               headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
               data = json.dumps(payload).encode() if payload is not None else None
               request = urllib.request.Request(url, data=data, headers=headers)
