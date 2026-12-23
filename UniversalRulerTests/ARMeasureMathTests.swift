@@ -1054,7 +1054,8 @@ final class ARMeasureMathTests: XCTestCase {
         let a = ArPoint(0, 0, -1)
         let b = ArPoint(0.3, 0, -1)
         let c = ArPoint(0.3, 0.3, -1)
-        placePoints(model, [a, b])
+        placePoints(model, [b, a])
+        XCTAssertEqual(model.pendingPoint, b)
         // 第一段完成：锚点在 B，等第二边。
         XCTAssertEqual(model.segments.count, 1)
         XCTAssertTrue(model.isChainActive)
@@ -1165,7 +1166,7 @@ final class ARMeasureMathTests: XCTestCase {
         // B → C，锚点退回 B 可重选第二边；再撤销删 A → B，锚点没了。
         let model = makeBuild31Model(mode: .angle)
         model.viewSize = CGSize(width: 400, height: 800)
-        placePoints(model, [ArPoint(0, 0, -1), ArPoint(0.3, 0, -1), ArPoint(0.3, 0.3, -1)])
+        placePoints(model, [ArPoint(0.3, 0, -1), ArPoint(0, 0, -1), ArPoint(0.3, 0.3, -1)])
         XCTAssertEqual(model.segments.count, 2)
         XCTAssertEqual(model.angles.count, 1)
         model.undo()
@@ -1176,6 +1177,8 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertTrue(model.isChainActive)
         model.undo()
         XCTAssertEqual(model.segments.count, 0)
+        XCTAssertEqual(model.pendingPoint, ArPoint(0.3, 0, -1))
+        model.undo()
         XCTAssertNil(model.pendingPoint)
         XCTAssertFalse(model.isChainActive)
     }

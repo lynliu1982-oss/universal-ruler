@@ -6,7 +6,9 @@ import UIKit
 struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) private var openURL
+    @AppStorage("rulerLanguage") private var language = ""
+    @State private var showLanguage = false
+    private var appLocale: Locale { language.isEmpty ? .autoupdatingCurrent : Locale(identifier: language) }
     @State private var showSubscriptions = false
 
     private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
@@ -25,24 +27,23 @@ struct ContentView: View {
                             .padding(.bottom, 7)
 
                         NavigationLink {
-                            ARMeasureView(mode: .length)
-                                .toolbar(.visible, for: .navigationBar)
+                            ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
+
                         } label: {
-                            ZStack(alignment: .topLeading) {
-                                ARHomeAnimation()
-                                    .aspectRatio(2, contentMode: .fill)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("AR Ruler").font(.title2.bold())
+                            Color.clear.aspectRatio(2, contentMode: .fit)
+                                .background { ARHomeAnimation().accessibilityHidden(true) }
+                                .overlay(alignment: .topLeading) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                    Text("AR Ruler").font(.title2.bold()).lineLimit(1)
                                     Text("Measure with your camera")
-                                        .font(.subheadline)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                        .font(.subheadline).lineLimit(2)
+                                    }.dynamicTypeSize(...DynamicTypeSize.large)
+                                    .minimumScaleFactor(0.65)
+                                    .padding(.horizontal, 12).padding(.top, 8)
+                                    .frame(width: max(1, min(geometry.size.width - 24, 560) * 0.55), alignment: .leading)
+                                    .frame(height: max(1, min(geometry.size.width - 24, 560) * 0.215), alignment: .topLeading)
+                                    .foregroundStyle(Color(red: 0.10, green: 0.26, blue: 0.17))
                                 }
-                                .foregroundStyle(Color(red: 0.10, green: 0.26, blue: 0.17))
-                                .padding(17)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .frame(height: max(185, min(geometry.size.width - 24, 560) * 0.53))
                             .clipShape(RoundedRectangle(cornerRadius: 22))
                             .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.78), lineWidth: 1) }
                             .contentShape(RoundedRectangle(cornerRadius: 22))
@@ -66,12 +67,24 @@ struct ContentView: View {
                                 HeightMeasureView().toolbar(.visible, for: .navigationBar)
                             }
                         }
+                        NavigationLink {
+                            LevelView().toolbar(.visible, for: .navigationBar)
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "level").font(.title).foregroundStyle(.orange)
+                                Text("Level").font(.title3.bold())
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.footnote.bold())
+                            }
+                            .foregroundStyle(ink).padding(20)
+                            .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 22)))
+                        }.buttonStyle(.plain)
                     }
-                    .frame(maxWidth: 560)
+                    .frame(width: max(1, min(geometry.size.width - 24, 560)))
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
                     .padding(.bottom, 20)
-                    .frame(maxWidth: .infinity)
+                    .frame(width: max(1, geometry.size.width))
                 }
                 .background {
                     LinearGradient(
@@ -85,7 +98,27 @@ struct ContentView: View {
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
             .manageSubscriptionsSheet(isPresented: $showSubscriptions)
-        }
+            .sheet(isPresented: $showLanguage) {
+                NavigationStack {
+                    List {
+                        Picker("Language", selection: $language) {
+                            Text("Follow System").tag("")
+                            Text(verbatim: "English").tag("en")
+                            Text(verbatim: "简体中文").tag("zh-Hans")
+                            Text(verbatim: "繁體中文").tag("zh-Hant")
+                            Text(verbatim: "日本語").tag("ja")
+                            Text(verbatim: "Deutsch").tag("de")
+                            Text(verbatim: "Français").tag("fr")
+                            Text(verbatim: "Español").tag("es")
+                            Text(verbatim: "Português").tag("pt")
+                            Text(verbatim: "한국어").tag("ko")
+                        }.pickerStyle(.inline)
+                    }
+                    .navigationTitle("Settings")
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showLanguage = false } } }
+                }.environment(\.locale, appLocale)
+            }
+        }.environment(\.locale, appLocale)
     }
 
     @ViewBuilder
@@ -126,8 +159,7 @@ struct ContentView: View {
                 showSubscriptions = true
             }
             headerButton("gearshape", label: "Settings", color: ink) {
-                guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-                openURL(url)
+                showLanguage = true
             }
         }
         .fixedSize()
@@ -154,8 +186,8 @@ struct ContentView: View {
                 Group {
                     if image == "HeightTool" {
                         HStack(spacing: 3) {
-                            Image(systemName: "figure.stand").font(.system(size: 78))
-                            Image(systemName: "arrow.up.and.down").font(.system(size: 52)).foregroundStyle(.orange)
+                            Image(systemName: "figure.stand").font(.system(size: 64))
+                            Image(systemName: "arrow.up.and.down").font(.system(size: 42)).foregroundStyle(.orange)
                         }.foregroundStyle(ink)
                     } else {
                         Image(image).resizable().scaledToFit()
@@ -279,13 +311,12 @@ private struct HeightMeasureView: View {
     @State private var state: HeightState = .frame
     var body: some View {
         GeometryReader { size in
-            ZStack {
-                Color.black
+            ZStack(alignment: .bottom) {
+                Color.black.ignoresSafeArea()
                 if phase == .active && size.size.height > size.size.width {
-                    HeightCamera(status: $state).id(generation)
+                    HeightCamera(status: $state).id(generation).ignoresSafeArea()
                 }
-                VStack {
-                    Spacer()
+                VStack(spacing: 12) {
                     if size.size.height <= size.size.width {
                         Text("Hold your phone upright")
                     } else {
@@ -315,7 +346,11 @@ private struct HeightMeasureView: View {
                 .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
                 .padding()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+
         }
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationTitle("Height").navigationBarTitleDisplayMode(.inline)
         .onChange(of: phase) { _, new in if new != .active { state = .frame } }
     }
@@ -341,7 +376,7 @@ private struct HeightCamera: UIViewRepresentable {
     func makeCoordinator() -> HeightCapture { HeightCapture($status) }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
-        view.preview.videoGravity = .resizeAspect
+        view.preview.videoGravity = .resizeAspectFill
         view.preview.session = context.coordinator.session
         context.coordinator.start()
         return view

@@ -22,7 +22,7 @@ struct ARMeasureView: View {
     @StateObject private var model: ARMeasureModel
     @State private var showMenu = false
     /// 底部药丸切换：false = 测量（测距仪 / 量角器），true = 水平仪。
-    @State private var showLevel = false
+
 
     init(mode: ARMeasureMode = .length) {
         _model = StateObject(wrappedValue: ARMeasureModel(mode: mode))
@@ -30,16 +30,8 @@ struct ARMeasureView: View {
 
     var body: some View {
         ZStack {
-            ARViewContainer(model: model)
-
-            // 水平仪：黑底盖住相机画面，底部药丸仍可切回测量。
-            if showLevel {
-                Color.black.ignoresSafeArea()
-                LevelView()
-            }
-
-            // 测量覆盖层（水平仪时隐藏）：圆盘准星、黄色细虚线、药丸标签、量角器圆盘。
-            if !showLevel {
+            ZStack {
+                ARViewContainer(model: model)
                 ZStack {
                     if let reticle = model.reticle {
                         // 圆盘跟点走（构建 48，用户定）：点在哪钉哪，
@@ -151,13 +143,9 @@ struct ARMeasureView: View {
                             .position(disc.degreesPoint)
                     }
                 }
-                // 覆盖层必须和 ARView 同框（都在安全区内）：所有覆盖层
-                // 坐标都是 ARView 坐标系（project 投影、准星中心）。
-                // 构建 35 前这里 ignoresSafeArea，覆盖层变全屏坐标，
-                // 准星/虚线/标签整体上移一个导航栏高度，与 3D 端点小球
-                // 脱开——放的点看着像自己冒出来的黄点，线也连不上。
+
                 .allowsHitTesting(false)
-            }
+            }.ignoresSafeArea()
 
             VStack {
                 // 顶部：左上菜单、右上清空（圆形半透明钮，苹果测距仪样式）。
@@ -189,10 +177,10 @@ struct ARMeasureView: View {
                 }
 
                 // 提示 / 落点来源（测量时才显示）。
-                if !showLevel {
+
                     VStack(spacing: 4) {
                         if model.isOutOfRange {
-                            Text("超出测距范围，建议 5 米以内")
+                            Text("Stay within 5 m")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
@@ -200,14 +188,14 @@ struct ARMeasureView: View {
                                 .background(Color.red.opacity(0.85), in: Capsule())
                         }
                         if let message = model.message {
-                            Text(message)
+                            Text(LocalizedStringKey(message))
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(Color(red: 0.95, green: 0.65, blue: 0.1).opacity(0.9), in: Capsule())
                         } else if model.reticle == nil {
-                            Text("移动手机，对准平面或物体表面")
+                            Text("Move your phone and aim at a surface")
                                 .font(.system(size: 14))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
@@ -215,32 +203,32 @@ struct ARMeasureView: View {
                                 .background(.black.opacity(0.55), in: Capsule())
                         }
                         if let reticle = model.reticle {
-                            Text(reticle.source.label)
+                            Text(LocalizedStringKey(reticle.source.label))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.white.opacity(0.7))
                         }
                     }
-                }
+
 
                 Spacer()
 
                 // 底部控制。
                 VStack(spacing: 12) {
-                    if !showLevel {
+
                         // 激光测距读数（构建 43）：与 AR 尺同一个准星
                         // 落点，显示手机到落点的距离。
                         if model.mode == .laser {
                             VStack(spacing: 4) {
-                                Text("手机到准星所指表面")
+                                Text("Distance to target")
                                     .font(.subheadline)
                                 if let distance = model.laserDistanceMeters {
-                                    Text(String(format: "%.2f 米", distance))
+                                    Text(String(format: "%.2f m", distance))
                                         .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
-                                    Text(String(format: "%.1f 厘米", distance * 100))
+                                    Text(String(format: "%.1f cm", distance * 100))
                                         .font(.system(size: 16, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.8))
                                 } else {
-                                    Text("未测到距离，请靠近或换个角度")
+                                    Text("Move closer or try another angle")
                                         .font(.system(size: 20, weight: .semibold))
                                 }
                             }
@@ -250,17 +238,24 @@ struct ARMeasureView: View {
                             .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
                         }
                         if model.mode != .laser, let shape = model.activeShapes.first {
-                            Text("\(shape.kind.label) · 面积 \(formatArArea(shape.areaSquareMeters, unit: model.unit))")
+                            Text(formatArArea(shape.areaSquareMeters, unit: model.unit))
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.1))
                         }
                         if model.mode != .laser, let rect = model.detectedRectangle {
-                            Text("矩形 \(formatArDistance(Double(rect.longSideMeters), unit: model.unit)) × \(formatArDistance(Double(rect.shortSideMeters), unit: model.unit)) · 面积 \(formatArArea(rect.areaSquareMeters, unit: model.unit))")
+                            Text("\(formatArDistance(Double(rect.longSideMeters), unit: model.unit)) × \(formatArDistance(Double(rect.shortSideMeters), unit: model.unit)) · \(formatArArea(rect.areaSquareMeters, unit: model.unit))")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.35, green: 0.85, blue: 1.0))
                         }
-                        if model.mode != .laser {
-                        Text("本段 \(currentSegmentText) · 共 \(formatArDistance(model.totalMeters, unit: model.unit))")
+                        if model.mode == .angle && !model.isEraseMode {
+                            Text(LocalizedStringKey(model.pendingPoint == nil ? "Select the vertex first" :
+                                model.isChainActive ? "Select the second endpoint" : "Select the first endpoint"))
+                                .font(.headline).foregroundStyle(.black)
+                                .multilineTextAlignment(.center).padding(.horizontal, 16).padding(.vertical, 10)
+                                .background(.yellow, in: Capsule())
+                        }
+                        if model.mode == .length {
+                        Text("\(currentSegmentText)  ·  Σ \(formatArDistance(model.totalMeters, unit: model.unit))")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
@@ -270,7 +265,7 @@ struct ARMeasureView: View {
 
                         // 量角模式链条激活时：断开按钮，下一段另起。
                         if model.isChainActive {
-                            Button("断开") {
+                            Button("End segment") {
                                 model.breakChain()
                             }
                             .font(.system(size: 15, weight: .semibold))
@@ -331,41 +326,14 @@ struct ARMeasureView: View {
                         }
                         .padding(.horizontal, 24)
                         }
-                    }
 
-                    // 底部药丸切换：测量 / 水平仪。激光模式不用。
-                    if model.mode != .laser {
-                    HStack(spacing: 0) {
-                        Button {
-                            showLevel = false
-                        } label: {
-                            Label(model.mode == .angle ? "量角器" : "测距仪", systemImage: model.mode == .angle ? "angle" : "ruler")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(!showLevel ? Color.white.opacity(0.25) : Color.clear, in: Capsule())
-                        }
-                        Button {
-                            showLevel = true
-                        } label: {
-                            Label("水平仪", systemImage: "circle.dotted")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .background(showLevel ? Color.white.opacity(0.25) : Color.clear, in: Capsule())
-                        }
-                    }
-                    .padding(4)
-                    .frame(width: 280)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    }
                 }
                 .padding(.bottom, 16)
             }
         }
-        .navigationTitle(model.mode == .angle ? "量角器" : model.mode == .laser ? "激光测距" : "AR 尺")
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .navigationTitle(LocalizedStringKey(model.mode == .angle ? "Protractor" : model.mode == .laser ? "Laser Distance" : "AR Ruler"))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showMenu) {
             ARMeasureMenuView(model: model)
@@ -412,30 +380,28 @@ private struct ARMeasureMenuView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("单位") {
-                    Picker("单位", selection: $model.unit) {
-                        Text("厘米").tag(RulerUnit.cm)
-                        Text("英寸").tag(RulerUnit.inch)
+                Section("Units") {
+                    Picker("Units", selection: $model.unit) {
+                        Text("cm").tag(RulerUnit.cm)
+                        Text("in").tag(RulerUnit.inch)
                     }
                     .pickerStyle(.segmented)
                 }
-                Section("工具") {
-                    Toggle("橡皮擦", isOn: Binding(
+                Section("Tools") {
+                    Toggle("Eraser", isOn: Binding(
                         get: { model.isEraseMode },
                         set: { newValue in if newValue != model.isEraseMode { model.toggleEraseMode() } }
                     ))
                 }
                 Section {
-                    Toggle("自动吸附端点", isOn: $model.autoSnapEndpoints)
-                    Toggle("自动识别线段", isOn: $model.autoDetectSegments)
-                    Toggle("同一平面检查", isOn: $model.samePlaneCheck)
+                    Toggle("Snap to endpoints", isOn: $model.autoSnapEndpoints)
+                    Toggle("Detect lines", isOn: $model.autoDetectSegments)
+                    Toggle("Check for a shared plane", isOn: $model.samePlaneCheck)
                 } header: {
-                    Text("设置")
-                } footer: {
-                    Text("开关立即生效，重启 App 后设置还在。")
+                    Text("Settings")
                 }
             }
-            .navigationTitle("菜单")
+            .navigationTitle("Menu")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
@@ -475,7 +441,7 @@ private final class LevelModel: ObservableObject {
     }
 }
 
-private struct LevelView: View {
+struct LevelView: View {
     @StateObject private var level = LevelModel()
 
     var body: some View {
@@ -500,13 +466,17 @@ private struct LevelView: View {
                 Text(level.degreesText)
                     .font(.system(size: 48, weight: .bold))
                     .foregroundStyle(level.isLevel ? .green : .white)
-                Text(level.isLevel ? "水平" : "把手机顶边放平")
+                Text(LocalizedStringKey(level.isLevel ? "Level" : "Keep the top edge horizontal"))
                     .font(.system(size: 15))
                     .foregroundStyle(.white.opacity(0.7))
             }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+        .navigationTitle("Level")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .onAppear { level.start() }
         .onDisappear { level.stop() }
     }
@@ -814,12 +784,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     func session(_ session: ARSession, didFailWithError error: Error) {
         model.clearReticle()
-        model.setMessage("AR 会话出错，请返回重进")
+        model.setMessage("Reopen AR to try again")
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
         model.clearReticle()
-        model.setMessage("AR 会话被打断")
+        model.setMessage("AR interrupted")
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
@@ -1004,7 +974,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             if let point = projectIfVisible(arView: arView, world: shape.center) {
                 overlays.append(LabelOverlay(
                     id: "shape-\(shape.id)",
-                    text: "\(shape.kind.label) \(formatArArea(shape.areaSquareMeters, unit: model.unit))",
+                        text: formatArArea(shape.areaSquareMeters, unit: model.unit),
                     point: point,
                     tint: .amber
                 ))
@@ -1025,7 +995,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             if let point = projectIfVisible(arView: arView, world: rect.center) {
                 overlays.append(LabelOverlay(
                     id: "rect-area",
-                    text: "面积 \(formatArArea(rect.areaSquareMeters, unit: model.unit))",
+                        text: formatArArea(rect.areaSquareMeters, unit: model.unit),
                     point: point,
                     tint: .cyan
                 ))
@@ -1252,12 +1222,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// snapshot 是异步回调（iOS 17 的 RealityKit 没有同步返回 UIImage 的版本）。
     func capturePhoto() {
         guard let arView else {
-            model.setMessage("拍照失败，再试一次")
+            model.setMessage("Capture failed. Try again.")
             return
         }
         arView.snapshot(saveToHDR: false) { [weak self] image in
             guard let self, let image else {
-                self?.model.setMessage("拍照失败，再试一次")
+                self?.model.setMessage("Capture failed. Try again.")
                 return
             }
             let finalImage = self.drawMeasurementOverlay(on: image)
@@ -1265,7 +1235,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
             }) { [weak self] success, _ in
                 DispatchQueue.main.async {
-                    self?.model.setMessage(success ? "已保存到相册" : "保存失败")
+                    self?.model.setMessage(success ? "Saved to Photos" : "Save failed")
                 }
             }
         }
