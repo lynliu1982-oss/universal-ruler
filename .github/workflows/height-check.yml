@@ -10,4 +10,5 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - run: xcodebuild -version
       - run: xcodebuild -quiet -project UniversalRuler.xcodeproj -target UniversalRuler -target UniversalRulerTests -configuration Debug -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
