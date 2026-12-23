@@ -1482,3 +1482,20 @@ extension ARMeasureMathTests {
         XCTAssertEqual(Set(widths(near, near)).count, 1)
     }
 }
+
+extension ARMeasureMathTests {
+    func testWhiteDotsStayOnVisibleSegmentTips() {
+        let tip = CGPoint(x: 300, y: 200)
+        func visible(_ z: Float, _ pixel: CGPoint, _ other: CGPoint = .zero) -> Bool {
+            visibleSegmentTip(ArPoint(0,0,z), cameraTransform: matrix_identity_float4x4,
+                              tip: tip, otherTip: other, bounds: CGRect(x: 0, y: 0, width: 400, height: 800),
+                              project: { _ in pixel })
+        }
+        XCTAssertTrue(visible(-1, tip))
+        XCTAssertFalse(visible(1, tip))
+        XCTAssertFalse(visible(-0.01, tip))
+        XCTAssertFalse(visible(-1, CGPoint(x: 401, y: 200)))
+        XCTAssertFalse(visible(-1, CGPoint(x: 240, y: 200)))
+        XCTAssertFalse(visible(-1, tip, tip))
+    }
+}

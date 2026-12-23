@@ -990,13 +990,19 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             return SegmentLineOverlay.scale(1 / CGFloat(max(0.05, forwardDepth(world, cameraTransform: camera.transform))))
         }
         for segment in model.segments {
-            if let point = projectIfVisible(arView: arView, world: segment.from) {
-                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-from", point: point, isPending: false, scale: dotScale(segment.from)))
-            }
-            if let point = projectIfVisible(arView: arView, world: segment.to) {
-                dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-to", point: point, isPending: false, scale: dotScale(segment.to)))
-            }
             if let (from, to, start, end) = clippedScreenSegment(arView: arView, from: segment.from, to: segment.to) {
+                // Only actual endpoints of a visible stroke can have white dots.
+                if let pose = arView.session.currentFrame?.camera.transform {
+                    func appendDot(_ world: ArPoint, _ tip: CGPoint, _ suffix: String, _ scale: CGFloat) {
+                        guard visibleSegmentTip(world, cameraTransform: pose, tip: tip,
+                                                otherTip: suffix == "from" ? to : from,
+                                                bounds: arView.bounds, project: { arView.project($0) }) else { return }
+                        dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-\(suffix)", point: tip,
+                                                       isPending: false, scale: scale))
+                    }
+                    appendDot(segment.from, from, "from", start)
+                    appendDot(segment.to, to, "to", end)
+                }
                 lines.append(SegmentLineOverlay(id: "seg-\(segment.id)", from: from, to: to, startScale: start, endScale: end))
                 overlays.append(LabelOverlay(
                     id: "seg-\(segment.id)",
@@ -1096,7 +1102,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         // 端点到镜头后面时，先在 3D 里裁到相机前方一小段处，
         // 否则投影会翻到对面或直接失败，整条线就没了。
         if let cameraTransform = arView.session.currentFrame?.camera.transform {
-            let nearDepth: Float = 0.05
+            let nearDepth = segmentNearDepth
             let da = forwardDepth(a, cameraTransform: cameraTransform)
             let db = forwardDepth(b, cameraTransform: cameraTransform)
             if da < nearDepth, db < nearDepth { return nil }

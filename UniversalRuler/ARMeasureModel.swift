@@ -2315,3 +2315,14 @@ func projectedDisc(at point: ArPoint, normal: ArPoint, camera: ArPoint,
     guard diameter.isFinite, diameter > 0 else { return (72, 0) }
     return (min(128, max(28, diameter)), atan2(Double(b.y - a.y), Double(b.x - a.x)))
 }
+
+let segmentNearDepth: Float = 0.05
+
+func visibleSegmentTip(_ world: ArPoint, cameraTransform: simd_float4x4,
+                       tip: CGPoint, otherTip: CGPoint, bounds: CGRect,
+                       project: (ArPoint) -> CGPoint?) -> Bool {
+    guard forwardDepth(world, cameraTransform: cameraTransform) >= segmentNearDepth,
+          tip.distance(to: otherTip) > 0, bounds.contains(tip),
+          let pixel = project(world), bounds.contains(pixel) else { return false }
+    return pixel.distance(to: tip) <= 0.5
+}
