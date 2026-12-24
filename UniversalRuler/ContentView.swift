@@ -520,7 +520,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         session.addInput(input)
         if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
         let formats = camera.formats.filter {
-            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= 1920 &&
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= 1280 &&
             !$0.supportedDepthDataFormats.isEmpty && !$0.isVideoBinned
         }
         guard let format = formats.last,
@@ -561,7 +561,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
     func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
                                 didOutput data: AVCaptureSynchronizedDataCollection) {
         let time = CACurrentMediaTime()
-        guard !locked, time - lastFrame >= 0.15 else { return }
+        guard !locked, time - lastFrame >= 0.25 else { return }
         let interval = lastFrame == -.infinity ? 0 : time - lastFrame
         lastFrame = time
         var d = HeightDebug()
@@ -574,8 +574,9 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
               !rgb.sampleBufferWasDropped,
               let range = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData,
               !range.depthDataWasDropped else {
-            samples = HeightSamples(); publish(.depth)
-            d.depth = "dropped"; d.samples = "0/5"; d.spread = "-"; updateDebug(d); return
+            // 丢帧不清零、不改状态（构建 65）：深度帧常被同步器丢，
+            // 以前一丢就清样本并报 depth，永远凑不满。
+            d.depth = "dropped"; updateDebug(d); return
         }
         d.calib = range.depthData.cameraCalibrationData == nil ? "none" : "yes"
         let request = VNDetectHumanBodyPose3DRequest()
