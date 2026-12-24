@@ -1505,6 +1505,7 @@ struct ManualHeightView: View {
                     Color.clear.frame(width: 60)
                 }.padding(.bottom, 28)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("手动测身高").navigationBarTitleDisplayMode(.inline)
     }
@@ -1590,6 +1591,7 @@ struct ObjectMeasureView: View {
                     }
                 }.padding(.bottom, 28)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("测物体").navigationBarTitleDisplayMode(.inline)
     }
