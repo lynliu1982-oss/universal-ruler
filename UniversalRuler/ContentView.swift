@@ -1108,7 +1108,7 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
             let seg = VNGeneratePersonSegmentationRequest()
             seg.qualityLevel = .balanced
             seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
-            let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .leftMirrored, options: [:])
+            let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
             try? handler.perform([seg])
             if let mask = seg.results?.first?.pixelBuffer, let img = makeMaskImage(mask) {
                 DispatchQueue.main.async { [weak self] in
