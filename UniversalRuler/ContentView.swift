@@ -847,13 +847,19 @@ struct ContourHeightView: View {
     @State private var samples: [Double] = []
     @State private var topMark: CGPoint? = nil
     @State private var bottomMark: CGPoint? = nil
+    @State private var maskImage: UIImage? = nil
     @State private var generation = 0
 
     var body: some View {
         ZStack {
             ContourPreview(info: $info, result: $result, samples: $samples,
-                           topMark: $topMark, bottomMark: $bottomMark)
+                           topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage)
                 .id(generation).ignoresSafeArea()
+            // 轮廓标出（构建 78）：人以外压暗半透明，轮廓一眼可见；锁定后是中位数那帧
+            if let maskImage {
+                Image(uiImage: maskImage).resizable().scaledToFill()
+                    .ignoresSafeArea().allowsHitTesting(false).opacity(0.55)
+            }
             if developerMode {
                 Canvas { ctx, size in
                     func pt(_ p: CGPoint) -> CGPoint {
@@ -887,7 +893,7 @@ struct ContourHeightView: View {
                                 .font(.system(.body, design: .monospaced))
                         }
                     }
-                    Button("重新测量") { result = nil; samples = []; generation += 1 }
+                    Button("重新测量") { result = nil; samples = []; maskImage = nil; generation += 1 }
                         .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
                 }
                 .multilineTextAlignment(.center).foregroundStyle(.white)
@@ -905,8 +911,9 @@ private struct ContourPreview: UIViewRepresentable {
     @Binding var samples: [Double]
     @Binding var topMark: CGPoint?
     @Binding var bottomMark: CGPoint?
+    @Binding var maskImage: UIImage?
     func makeCoordinator() -> ContourCapture {
-        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark)
+        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage)
     }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
@@ -938,12 +945,38 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
     private let samples: Binding<[Double]>
     private let topMark: Binding<CGPoint?>
     private let bottomMark: Binding<CGPoint?>
+    private let maskImage: Binding<UIImage?>
+    private var masks: [UIImage?] = []
 
     init(info: Binding<String>, result: Binding<Double?>, samples: Binding<[Double]>,
-         topMark: Binding<CGPoint?>, bottomMark: Binding<CGPoint?>) {
+         topMark: Binding<CGPoint?>, bottomMark: Binding<CGPoint?>, maskImage: Binding<UIImage?>) {
         self.info = info; self.result = result; self.samples = samples
-        self.topMark = topMark; self.bottomMark = bottomMark
+        self.topMark = topMark; self.bottomMark = bottomMark; self.maskImage = maskImage
         super.init()
+    }
+
+    // 轮廓图：人以外黑色半透明，人以内透明
+    private func makeMaskImage(_ mask: CVPixelBuffer) -> UIImage? {
+        CVPixelBufferLockBaseAddress(mask, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+        let w = CVPixelBufferGetWidth(mask), h = CVPixelBufferGetHeight(mask)
+        let stride = CVPixelBufferGetBytesPerRow(mask)
+        guard let base = CVPixelBufferGetBaseAddress(mask) else { return nil }
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<w where row[x] <= 127 {
+                let i = (y * w + x) * 4
+                rgba[i + 3] = 160
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(rgba) as CFData),
+              let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+                               bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return nil }
+        return UIImage(cgImage: cg, scale: 1, orientation: .right)
     }
 
     func start() {
@@ -1125,12 +1158,14 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
             publish(info: String(format: "读数不合理 %.0f cm", height * 100), top: topN, bottom: botN); return
         }
         readings.append(height)
-        if readings.count > 5 { readings.removeFirst() }
+        masks.append(makeMaskImage(mask))
+        if readings.count > 5 { readings.removeFirst(); masks.removeFirst() }
         let spread = (readings.max() ?? 0) - (readings.min() ?? 0)
         let snapshot = readings
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
             self.samples.wrappedValue = snapshot
+            if let m = self.masks.last ?? nil { self.maskImage.wrappedValue = m }
             self.topMark.wrappedValue = topN
             self.bottomMark.wrappedValue = botN
             self.info.wrappedValue = "站直别动"
@@ -1138,9 +1173,12 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         if readings.count == 5, spread <= 0.04 {
             locked = true
             let median = readings.sorted()[2]
+            // 定格中位数那帧的轮廓（构建 78）
+            let medianMask = masks[readings.firstIndex(of: median) ?? 2]
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.active else { return }
                 self.result.wrappedValue = median
+                if let medianMask { self.maskImage.wrappedValue = medianMask }
             }
         }
     }
