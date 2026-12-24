@@ -581,7 +581,13 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         d.samples = "\(samples.count)/5"
         d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
         guard let depthData = latestDepth, time - latestDepthTime <= 0.5 else {
-            d.depth = "waiting"; updateDebug(d); return
+            // 认人和深度解耦（构建 66）：没深度也先认人，反馈不假报没人。
+            d.depth = "waiting"
+            let poseOnly = VNDetectHumanBodyPoseRequest()
+            let h = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
+            try? h.perform([poseOnly])
+            d.pose = poseOnly.results?.isEmpty == false ? "person (no depth)" : "no person"
+            updateDebug(d); return
         }
         d.calib = depthData.cameraCalibrationData == nil ? "none" : "yes"
         let request = VNDetectHumanBodyPose3DRequest()
