@@ -1464,21 +1464,26 @@ struct ObjectMeasureView: View {
     @State private var points = 0
     @State private var dims: (Double, Double)? = nil
     @State private var generation = 0
+    @State private var closeSignal = 0
     var body: some View {
         ZStack {
-            ObjectMeasureAR(height: $height, points: $points, dims: $dims).id(generation).ignoresSafeArea()
+            ObjectMeasureAR(height: $height, points: $points, dims: $dims, closeSignal: closeSignal).id(generation).ignoresSafeArea()
             VStack {
                 Spacer()
                 VStack(spacing: 10) {
-                    if points < 4 {
-                        Text("点物体底面第 \(points + 1) 个角（共 4 个）").font(.title3.bold())
+                    if dims == nil {
+                        Text("依次点底面各角（已点 \(points) 个），点完按闭合").font(.title3.bold())
+                        if points >= 3 {
+                            Button("闭合底面") { closeSignal += 1 }
+                                .buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black)
+                        }
                     } else if let dims {
                         Text(String(format: "长 %.0f  宽 %.0f  高 %.0f cm", dims.0 * 100, dims.1 * 100, height * 100))
                             .font(.title2.bold())
                         Slider(value: $height, in: 0.05...3)
                         Text("拉高度到物体顶面")
                     }
-                    Button("重新测量") { points = 0; dims = nil; generation += 1 }
+                    Button("重新测量") { points = 0; dims = nil; closeSignal = 0; generation += 1 }
                         .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
                 }
                 .multilineTextAlignment(.center).foregroundStyle(.white)
@@ -1494,6 +1499,7 @@ private struct ObjectMeasureAR: UIViewRepresentable {
     @Binding var height: Double
     @Binding var points: Int
     @Binding var dims: (Double, Double)?
+    let closeSignal: Int
     func makeCoordinator() -> ObjectMeasureCoordinator { ObjectMeasureCoordinator(height: $height, points: $points, dims: $dims) }
     func makeUIView(context: Context) -> ARView {
         let view = ARView(frame: .zero)
@@ -1505,7 +1511,7 @@ private struct ObjectMeasureAR: UIViewRepresentable {
         context.coordinator.arView = view
         return view
     }
-    func updateUIView(_ view: ARView, context: Context) { context.coordinator.rebuild() }
+    func updateUIView(_ view: ARView, context: Context) { context.coordinator.closeSignal = closeSignal; context.coordinator.rebuild() }
     static func dismantleUIView(_ view: ARView, coordinator: ObjectMeasureCoordinator) { view.session.pause() }
 }
 
@@ -1516,26 +1522,28 @@ private final class ObjectMeasureCoordinator: NSObject {
     weak var arView: ARView?
     private var corners: [SIMD3<Float>] = []
     private var anchor: AnchorEntity?
+    var closeSignal = 0
+    private var closed = false
     init(height: Binding<Double>, points: Binding<Int>, dims: Binding<(Double, Double)?>) {
         _height = height; _points = points; _dims = dims
     }
     @objc func tapped(_ gesture: UITapGestureRecognizer) {
-        guard let arView, corners.count < 4 else { return }
+        guard let arView, !closed else { return }
         let point = gesture.location(in: arView)
         guard let hit = arView.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal).first
                 ?? arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else { return }
         let p = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
         corners.append(p)
         points = corners.count
-        if corners.count == 4 {
-            let l = Double(simd_distance(corners[0], corners[1]))
-            let w = Double(simd_distance(corners[1], corners[2]))
-            dims = (l, w)
-        }
         rebuild()
     }
     func rebuild() {
         guard let arView else { return }
+        if closeSignal > 0, !closed, corners.count >= 3 {
+            closed = true
+            let xs = corners.map { $0.x }, zs = corners.map { $0.z }
+            dims = (Double((xs.max() ?? 0) - (xs.min() ?? 0)), Double((zs.max() ?? 0) - (zs.min() ?? 0)))
+        }
         anchor?.removeFromParent()
         guard !corners.isEmpty else { return }
         let anchor = AnchorEntity(world: .zero)
@@ -1557,12 +1565,12 @@ private final class ObjectMeasureCoordinator: NSObject {
         if corners.count >= 2 {
             for i in 0..<(corners.count - 1) { line(corners[i], corners[i + 1]) }
         }
-        if corners.count == 4 {
-            line(corners[3], corners[0])
+        if closed {
+            line(corners[corners.count - 1], corners[0])
             let tops = corners.map { $0 + SIMD3<Float>(0, Float(height), 0) }
-            for i in 0..<4 {
+            for i in 0..<corners.count {
                 line(corners[i], tops[i])
-                line(tops[i], tops[(i + 1) % 4])
+                line(tops[i], tops[(i + 1) % corners.count])
                 dot(tops[i])
             }
         }
