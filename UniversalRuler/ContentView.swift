@@ -1009,7 +1009,7 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { return nil }
-        return UIImage(cgImage: cg, scale: 1, orientation: front ? .leftMirrored : .right)
+        return UIImage(cgImage: cg, scale: 1, orientation: front ? .upMirrored : .up)
     }
 
     func start() {
