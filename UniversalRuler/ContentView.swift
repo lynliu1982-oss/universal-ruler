@@ -1465,9 +1465,10 @@ private struct PlusButton: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: "plus").font(.system(size: 34, weight: .bold))
-                .foregroundStyle(.black).frame(width: 84, height: 84)
-                .background(.yellow, in: Circle())
+            Circle().stroke(.white, lineWidth: 3)
+                .background(Circle().fill(Color.white.opacity(0.15)))
+                .frame(width: 76, height: 76)
+                .overlay(Image(systemName: "plus").font(.system(size: 26, weight: .semibold)).foregroundStyle(.white))
         }
     }
 }
