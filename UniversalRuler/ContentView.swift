@@ -1381,9 +1381,11 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
 import ARKit
 import RealityKit
 
-private func discEntity(color: UIColor, radius: Float = 0.45) -> ModelEntity {
-    ModelEntity(mesh: .generateBox(width: radius * 2, height: 0.01, depth: radius * 2, cornerRadius: radius),
-                materials: [SimpleMaterial(color: color, isMetallic: false)])
+private func discEntity(color: UIColor, radius: Float = 0.35) -> ModelEntity {
+    let e = ModelEntity(mesh: .generateSphere(radius: radius),
+                        materials: [SimpleMaterial(color: color, isMetallic: false)])
+    e.scale = SIMD3<Float>(1, 0.02, 1)
+    return e
 }
 private func dotEntity(color: UIColor = .yellow) -> ModelEntity {
     ModelEntity(mesh: .generateSphere(radius: 0.015), materials: [SimpleMaterial(color: color, isMetallic: false)])
