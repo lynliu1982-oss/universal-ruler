@@ -858,7 +858,7 @@ struct ContourHeightView: View {
             // 轮廓标出（构建 78）：人以外压暗半透明，轮廓一眼可见；锁定后是中位数那帧
             if let maskImage {
                 Image(uiImage: maskImage).resizable().scaledToFill()
-                    .ignoresSafeArea().allowsHitTesting(false)
+                    .ignoresSafeArea().allowsHitTesting(false).opacity(0.55)
             }
             if developerMode {
                 Canvas { ctx, size in
@@ -967,8 +967,7 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
             let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
             for x in 0..<w where row[x] <= 127 {
                 let i = (y * w + x) * 4
-                rgba[i] = 64; rgba[i + 1] = 64; rgba[i + 2] = 64 // 灰色半透明 50%（构建 79）
-                rgba[i + 3] = 128
+                rgba[i + 3] = 160
             }
         }
         guard let provider = CGDataProvider(data: Data(rgba) as CFData),

@@ -57,12 +57,12 @@ struct ARMeasureView: View {
                                 .position(reticle.screenPoint)
                         }
                     } else {
-                        // A screen-space aim only. Never reuse a stale world hit.
+                        // 找不到标的（构建 80，用户定）：锚点变灰、透明度 50%
                         ZStack {
-                            Circle().stroke(.white, lineWidth: 2).frame(width: 48, height: 48)
-                            Circle().fill(.white).frame(width: 8, height: 8)
-                                .overlay(Circle().stroke(.black.opacity(0.8), lineWidth: 1))
+                            Circle().stroke(.gray, lineWidth: 2).frame(width: 48, height: 48)
+                            Circle().fill(.gray).frame(width: 8, height: 8)
                         }
+                        .opacity(0.5)
                         .shadow(color: .black, radius: 2)
                         .position(model.aimScreenPoint)
                     }
