@@ -1444,10 +1444,10 @@ private final class ManualHeightCoordinator: NSObject {
         guard let hit = arView.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal).first
                 ?? arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else { return }
         let anchor = AnchorEntity(world: hit.worldTransform)
-        let ground = ModelEntity(mesh: .generateCylinder(height: 0.01, radius: 0.45),
+        let ground = ModelEntity(mesh: .generateBox(width: 0.9, height: 0.01, depth: 0.9, cornerRadius: 0.45),
                                  materials: [SimpleMaterial(color: UIColor.yellow.withAlphaComponent(0.35), isMetallic: false)])
         anchor.addChild(ground)
-        let top = ModelEntity(mesh: .generateCylinder(height: 0.01, radius: 0.45),
+        let top = ModelEntity(mesh: .generateBox(width: 0.9, height: 0.01, depth: 0.9, cornerRadius: 0.45),
                               materials: [SimpleMaterial(color: UIColor.cyan.withAlphaComponent(0.35), isMetallic: false)])
         top.position.y = Float(height)
         anchor.addChild(top)
