@@ -317,6 +317,7 @@ private struct HeightMeasureView: View {
     @State private var state: HeightState = .frame
     @State private var debug = HeightDebug()
     @State private var humanTest = false
+    @State private var frontTest = false
     @AppStorage("developerMode") private var developerMode = false
     var body: some View {
         GeometryReader { size in
@@ -365,6 +366,12 @@ private struct HeightMeasureView: View {
                         humanTest.toggle()
                     }
                     .buttonStyle(.borderedProminent).tint(humanTest ? .green : .gray)
+                    if humanTest {
+                        Button(frontTest ? "前置摄像头（点切后置）" : "后置摄像头（点切前置）") {
+                            frontTest.toggle()
+                        }
+                        .buttonStyle(.borderedProminent).tint(.blue)
+                    }
                     Picker("Body Measure", selection: $mode) {
                         Text("Height").tag(BodyMode.height)
                         Text("Arm span").tag(BodyMode.span)
@@ -374,6 +381,10 @@ private struct HeightMeasureView: View {
                     .onChange(of: mode) { _, _ in state = .frame; generation += 1 }
                     .onChange(of: humanTest) { _, v in
                         UserDefaults.standard.set(v, forKey: "humanTest")
+                        state = .frame; generation += 1
+                    }
+                    .onChange(of: frontTest) { _, v in
+                        UserDefaults.standard.set(v, forKey: "frontTest")
                         state = .frame; generation += 1
                     }
                 }
@@ -555,8 +566,13 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     }
 
     func start() {
-        guard let camera = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
-        else { publish(.unsupported); return }
+        // 人形框只看画面不用雷达（构建 76）：测试模式可切前置
+        let useFront = UserDefaults.standard.bool(forKey: "humanTest")
+            && UserDefaults.standard.bool(forKey: "frontTest")
+        let camera = useFront
+            ? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            : AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+        guard let camera else { publish(.unsupported); return }
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
@@ -581,6 +597,18 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
               session.canAddInput(input) else { publish(.failure); return }
         session.beginConfiguration()
         session.addInput(input)
+        // 前置测试：只要画面，不要深度（构建 76）
+        if camera.position == .front {
+            video.alwaysDiscardsLateVideoFrames = true
+            guard session.canAddOutput(video) else {
+                session.commitConfiguration(); publish(.failure); return
+            }
+            session.addOutput(video)
+            session.commitConfiguration()
+            video.setSampleBufferDelegate(self, queue: queue)
+            session.startRunning()
+            return
+        }
         if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
         let formats = camera.formats.filter {
             CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= 1280 &&
