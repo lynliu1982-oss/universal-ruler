@@ -1189,6 +1189,14 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         let time = CACurrentMediaTime()
         guard !locked, time - lastFrame >= 0.25 else { return }
         lastFrame = time
+        // 人形框前置把关（构建 93）
+        let rectReq = VNDetectHumanRectanglesRequest()
+        rectReq.upperBodyOnly = false
+        let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
+        try? rh.perform([rectReq])
+        guard rectReq.results?.isEmpty == false else {
+            publish(info: "没识别到人"); return
+        }
         if front {
             let seg = VNGeneratePersonSegmentationRequest()
             seg.qualityLevel = .balanced
