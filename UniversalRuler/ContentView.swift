@@ -743,6 +743,21 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         guard pointsInFrame, head.y > max(left.y, right.y) else {
             samples = HeightSamples(); publish(.frame); updateDebug(d); return
         }
+        // 超过 4.5 米深度不可靠，不采样（构建 88）
+        let dmap = depthData.depthDataMap
+        CVPixelBufferLockBaseAddress(dmap, .readOnly)
+        let dw = CVPixelBufferGetWidth(dmap), dh = CVPixelBufferGetHeight(dmap)
+        let dstride = CVPixelBufferGetBytesPerRow(dmap)
+        let dbase = CVPixelBufferGetBaseAddress(dmap)!
+        let dx = min(dw - 1, max(0, Int(Double(head.x) * Double(dw))))
+        let dy = min(dh - 1, max(0, Int((1 - Double(head.y)) * Double(dh))))
+        let headDepth = Double(dbase.advanced(by: dy * dstride + dx * 4)
+            .assumingMemoryBound(to: Float32.self).pointee)
+        CVPixelBufferUnlockBaseAddress(dmap, .readOnly)
+        if headDepth > 4.5 {
+            d.pose = String(format: "太远了（%.1f 米），站到 4 米内", headDepth)
+            publish(.depth); updateDebug(d); return
+        }
         let measured = pose.heightEstimation == .measured
         finish(pose.bodyHeight, measured: measured, time: time)
         d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
