@@ -714,6 +714,16 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             }
             return
         }
+        // 先认框（构建 91）：没人形框，三维不跑，小物体误读挡在门外
+        let rectReq = VNDetectHumanRectanglesRequest()
+        rectReq.upperBodyOnly = false
+        let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
+        try? rh.perform([rectReq])
+        guard let box = rectReq.results?.max(by: { $0.confidence < $1.confidence })?.boundingBox else {
+            d.pose = "人形框：没人，不测"
+            publish(.frame); updateDebug(d); return
+        }
+        d.humanBox = box
         do { try handler.perform([request]) }
         catch { samples = HeightSamples(); publish(.failure); return }
         d.pose = request.results?.isEmpty == false ? "识别到人" : "没识别到人"
@@ -742,6 +752,17 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         }
         guard pointsInFrame, head.y > max(left.y, right.y) else {
             samples = HeightSamples(); publish(.frame); updateDebug(d); return
+        }
+        // 框内比例把关（构建 91）：头贴框顶、脚贴框底、跨度占框高六成以上，
+        // 框角落里的小人三维点不算
+        let boxH = box.height
+        let headInBox = head.y > box.maxY - boxH * 0.25 && head.y < box.maxY + boxH * 0.1
+        let feetInBox = min(left.y, right.y) < box.minY + boxH * 0.25
+        let spanOK = (head.y - min(left.y, right.y)) > boxH * 0.6
+        let xInBox = [head, left, right].allSatisfy { $0.x > box.minX - box.width * 0.2 && $0.x < box.maxX + box.width * 0.2 }
+        guard headInBox, feetInBox, spanOK, xInBox else {
+            d.pose = "三维点不在人形框比例内，不测"
+            publish(.frame); updateDebug(d); return
         }
         // 超过 4.5 米深度不可靠，不采样（构建 88）
         let dmap = depthData.depthDataMap
