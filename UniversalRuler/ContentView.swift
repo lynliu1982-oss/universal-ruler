@@ -1388,7 +1388,7 @@ private func discEntity(color: UIColor, radius: Float = 0.35) -> ModelEntity {
     return e
 }
 private func dotEntity(color: UIColor = .white) -> ModelEntity {
-    ModelEntity(mesh: .generateSphere(radius: 0.015), materials: [SimpleMaterial(color: color, isMetallic: false)])
+    ModelEntity(mesh: .generateSphere(radius: 0.01), materials: [UnlitMaterial(color: color)])
 }
 private func lineEntity(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: UIColor = .yellow) -> ModelEntity? {
     let len = simd_distance(a, b)
