@@ -1402,6 +1402,8 @@ private func lineEntity(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: UIColor = .
 private final class AimEngine: NSObject, ARSessionDelegate {
     weak var arView: ARView?
     var onAim: ((SIMD3<Float>?) -> Void)?
+    var cameraPos: SIMD3<Float> = .zero
+    var cameraDir: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
     private var aimDot: ModelEntity?
     private var anchor: AnchorEntity?
     func start(_ view: ARView) {
@@ -1421,6 +1423,9 @@ private final class AimEngine: NSObject, ARSessionDelegate {
     }
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard let arView else { return }
+        let t = frame.camera.transform
+        cameraPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        cameraDir = -SIMD3<Float>(t.columns.2.x, t.columns.2.y, t.columns.2.z)
         let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
         let hit = arView.raycast(from: center, allowing: .existingPlaneGeometry, alignment: .any).first
             ?? arView.raycast(from: center, allowing: .estimatedPlane, alignment: .any).first
@@ -1522,9 +1527,13 @@ struct ManualHeightView: View {
     }
     private func aimUpdated(_ p: SIMD3<Float>?) {
         aim = p
-        guard let ground, result == nil, let p else { return }
-        // 升降盘只取瞄点高度，横向锁在地面盘正上方，垂直穿过身体
-        let h = max(0, Double(p.y - ground.y))
+        guard let ground, result == nil else { return }
+        // 高度按瞄准方向在地面盘距离处的高度算，盖子跟瞄点同高
+        let dx = ground.x - engine.cameraPos.x, dz = ground.z - engine.cameraPos.z
+        let dist = sqrt(dx * dx + dz * dz)
+        let horiz = sqrt(engine.cameraDir.x * engine.cameraDir.x + engine.cameraDir.z * engine.cameraDir.z)
+        let aimY = horiz > 0.01 ? engine.cameraPos.y + engine.cameraDir.y / horiz * dist : ground.y
+        let h = max(0, Double(aimY - ground.y))
         liveHeight = h
         topDisc?.position = SIMD3<Float>(ground.x, ground.y + Float(h), ground.z)
     }
@@ -1603,8 +1612,12 @@ struct ObjectMeasureView: View {
     }
     private func aimUpdated(_ p: SIMD3<Float>?) {
         aim = p
-        guard closed, let p, let base = corners.first else { return }
-        let h = Double(p.y - base.y)
+        guard closed, let base = corners.first else { return }
+        let dx = base.x - engine.cameraPos.x, dz = base.z - engine.cameraPos.z
+        let dist = sqrt(dx * dx + dz * dz)
+        let horiz = sqrt(engine.cameraDir.x * engine.cameraDir.x + engine.cameraDir.z * engine.cameraDir.z)
+        let aimY = horiz > 0.01 ? engine.cameraPos.y + engine.cameraDir.y / horiz * dist : base.y
+        let h = Double(aimY - base.y)
         liveHeight = abs(h)
         topGroup?.position.y = Float(h)
     }
