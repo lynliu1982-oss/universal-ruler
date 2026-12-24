@@ -624,7 +624,11 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: VNPoint) -> Bool in
             point.x > 0 && point.x < 1 && point.y > 0.01 && point.y < 0.995
         }
-        guard pointsInFrame, head.y > max(left.y, right.y) else {
+        // 合理性门（构建 70）：没人时 Vision 会把水槽等物认成人、报 25cm。
+        // 身高须在 0.8–2.3 米，头脚纵向须占画面 40% 以上。
+        let spanOK = head.y - min(left.y, right.y) > 0.4
+        let heightOK = pose.bodyHeight > 0.8 && pose.bodyHeight < 2.3
+        guard pointsInFrame, head.y > max(left.y, right.y), spanOK, heightOK else {
             samples = HeightSamples(); publish(.frame); updateDebug(d); return
         }
         let measured = pose.heightEstimation == .measured
