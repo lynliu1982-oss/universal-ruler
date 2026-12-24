@@ -1544,10 +1544,10 @@ struct ManualHeightView: View {
         guard let aim else { return }
         if ground == nil {
             ground = aim
-            let g = discEntity(color: UIColor.yellow.withAlphaComponent(0.4))
+            let g = discEntity(color: UIColor.white.withAlphaComponent(0.35))
             g.position = aim
             engine.add(g)
-            let t = discEntity(color: UIColor.cyan.withAlphaComponent(0.4))
+            let t = discEntity(color: UIColor.white.withAlphaComponent(0.35))
             t.position = aim
             engine.add(t)
             topDisc = t
