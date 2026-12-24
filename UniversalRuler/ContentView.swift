@@ -719,11 +719,12 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         rectReq.upperBodyOnly = false
         let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
         try? rh.perform([rectReq])
-        guard let box = rectReq.results?.max(by: { $0.confidence < $1.confidence })?.boundingBox else {
+        guard let bestRect = rectReq.results?.max(by: { $0.confidence < $1.confidence }), bestRect.confidence > 0.5 else {
             d.pose = "人形框：没人，不测"
             publish(.frame); updateDebug(d); return
         }
-        d.humanBox = box
+        let box = bestRect.boundingBox
+        d.humanBox = box; d.humanConf = bestRect.confidence
         do { try handler.perform([request]) }
         catch { samples = HeightSamples(); publish(.failure); return }
         d.pose = request.results?.isEmpty == false ? "识别到人" : "没识别到人"
