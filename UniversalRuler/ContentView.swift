@@ -848,6 +848,7 @@ struct ContourHeightView: View {
     @State private var topMark: CGPoint? = nil
     @State private var bottomMark: CGPoint? = nil
     @State private var maskImage: UIImage? = nil
+    @State private var contourFront = false
     @State private var generation = 0
 
     var body: some View {
@@ -858,7 +859,7 @@ struct ContourHeightView: View {
             // 轮廓标出（构建 78）：人以外压暗半透明，轮廓一眼可见；锁定后是中位数那帧
             if let maskImage {
                 Image(uiImage: maskImage).resizable().scaledToFill()
-                    .ignoresSafeArea().allowsHitTesting(false).opacity(0.55)
+                    .ignoresSafeArea().allowsHitTesting(false)
             }
             if developerMode {
                 Canvas { ctx, size in
@@ -893,7 +894,14 @@ struct ContourHeightView: View {
                                 .font(.system(.body, design: .monospaced))
                         }
                     }
-                    Button("重新测量") { result = nil; samples = []; maskImage = nil; generation += 1 }
+                    HStack {
+                        Button("重新测量") { result = nil; samples = []; maskImage = nil; generation += 1 }
+                        Button(contourFront ? "前置（点切后置）" : "后置（点切前置）") {
+                            contourFront.toggle()
+                            UserDefaults.standard.set(contourFront, forKey: "contourFront")
+                            result = nil; samples = []; maskImage = nil; generation += 1
+                        }
+                    }
                         .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
                 }
                 .multilineTextAlignment(.center).foregroundStyle(.white)
@@ -963,11 +971,18 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         let stride = CVPixelBufferGetBytesPerRow(mask)
         guard let base = CVPixelBufferGetBaseAddress(mask) else { return nil }
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        func isPerson(_ x: Int, _ y: Int) -> Bool {
+            guard x >= 0, x < w, y >= 0, y < h else { return false }
+            return base.advanced(by: y * stride + x).assumingMemoryBound(to: UInt8.self).pointee > 127
+        }
         for y in 0..<h {
-            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
-            for x in 0..<w where row[x] <= 127 {
-                let i = (y * w + x) * 4
-                rgba[i + 3] = 160
+            for x in 0..<w where isPerson(x, y) {
+                // 边界像素画黄线（加粗：邻域 2 像素内有非人）
+                let edge = !isPerson(x - 2, y) || !isPerson(x + 2, y) || !isPerson(x, y - 2) || !isPerson(x, y + 2)
+                if edge {
+                    let i = (y * w + x) * 4
+                    rgba[i] = 255; rgba[i + 1] = 220; rgba[i + 2] = 0; rgba[i + 3] = 255
+                }
             }
         }
         guard let provider = CGDataProvider(data: Data(rgba) as CFData),
@@ -976,14 +991,18 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { return nil }
-        return UIImage(cgImage: cg, scale: 1, orientation: .right)
+        let front = UserDefaults.standard.bool(forKey: "contourFront")
+        return UIImage(cgImage: cg, scale: 1, orientation: front ? .leftMirrored : .right)
     }
 
     func start() {
         motion.deviceMotionUpdateInterval = 1.0 / 30
         motion.startDeviceMotionUpdates()
-        guard let camera = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
-        else { publish(info: "需要带激光雷达的后置摄像头"); return }
+        let front = UserDefaults.standard.bool(forKey: "contourFront")
+        let camera = front
+            ? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            : AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+        guard let camera else { publish(info: "摄像头不可用"); return }
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self, granted else { self?.publish(info: "没相机权限"); return }
             self.queue.async { self.configure(camera) }
@@ -1006,6 +1025,17 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         else { publish(info: "相机不可用"); return }
         session.beginConfiguration()
         session.addInput(input)
+        if camera.position == .front {
+            video.alwaysDiscardsLateVideoFrames = true
+            guard session.canAddOutput(video) else {
+                session.commitConfiguration(); publish(info: "相机不可用"); return
+            }
+            session.addOutput(video)
+            session.commitConfiguration()
+            video.setSampleBufferDelegate(self, queue: queue)
+            session.startRunning()
+            return
+        }
         if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
         let formats = camera.formats.filter {
             CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= 1280 &&
@@ -1058,6 +1088,23 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         let time = CACurrentMediaTime()
         guard !locked, time - lastFrame >= 0.25 else { return }
         lastFrame = time
+        if UserDefaults.standard.bool(forKey: "contourFront") {
+            let seg = VNGeneratePersonSegmentationRequest()
+            seg.qualityLevel = .balanced
+            seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .leftMirrored, options: [:])
+            try? handler.perform([seg])
+            if let mask = seg.results?.first?.pixelBuffer, let img = makeMaskImage(mask) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.active else { return }
+                    self.maskImage.wrappedValue = img
+                    self.info.wrappedValue = "前置只描轮廓，测高请切后置"
+                }
+            } else {
+                publish(info: "没识别到人")
+            }
+            return
+        }
         guard let depthData = latestDepth, time - latestDepthTime <= 0.5,
               let calib = depthData.cameraCalibrationData else {
             publish(info: "等深度…"); return
