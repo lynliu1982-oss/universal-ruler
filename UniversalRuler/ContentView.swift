@@ -916,6 +916,40 @@ struct ContourHeightView: View {
                 }
                 .ignoresSafeArea().allowsHitTesting(false)
             }
+            // 定格后身高尺（构建 92）：人旁边宽的一侧画竖尺+身高标注
+            if let result, let t = topMark, let b = bottomMark {
+                Canvas { ctx, size in
+                    let iw: CGFloat = 720, ih: CGFloat = 1280
+                    let scale = max(size.width / iw, size.height / ih)
+                    let ox = (size.width - iw * scale) / 2, oy = (size.height - ih * scale) / 2
+                    func pt(_ p: CGPoint) -> CGPoint {
+                        CGPoint(x: ox + p.x * iw * scale, y: oy + (1 - p.y) * ih * scale)
+                    }
+                    let top = pt(t), bot = pt(b)
+                    let midX = (top.x + bot.x) / 2
+                    let rulerX = midX < size.width / 2 ? min(size.width - 56, midX + 110) : max(56, midX - 110)
+                    var line = Path()
+                    line.move(to: CGPoint(x: rulerX, y: top.y))
+                    line.addLine(to: CGPoint(x: rulerX, y: bot.y))
+                    ctx.stroke(line, with: .color(.yellow), lineWidth: 3)
+                    let totalCm = result * 100
+                    let steps = max(1, Int(totalCm / 10))
+                    for i in 0...steps {
+                        let frac = Double(i * 10) / totalCm
+                        guard frac <= 1 else { break }
+                        let y = bot.y - (bot.y - top.y) * frac
+                        var tick = Path()
+                        tick.move(to: CGPoint(x: rulerX - 8, y: y))
+                        tick.addLine(to: CGPoint(x: rulerX + 8, y: y))
+                        ctx.stroke(tick, with: .color(.yellow), lineWidth: 2)
+                        ctx.draw(Text("\(i * 10)").font(.system(size: 11, weight: .bold)).foregroundStyle(.yellow),
+                                 at: CGPoint(x: rulerX + (rulerX < size.width / 2 ? 26 : -26), y: y))
+                    }
+                    ctx.draw(Text(String(format: "%.0f cm", totalCm))
+                                .font(.system(size: 22, weight: .bold)).foregroundStyle(.yellow),
+                             at: CGPoint(x: rulerX, y: top.y - 22))
+                }.ignoresSafeArea().allowsHitTesting(false)
+            }
             if developerMode {
                 Canvas { ctx, size in
                     func pt(_ p: CGPoint) -> CGPoint {
