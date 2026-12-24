@@ -1378,7 +1378,7 @@ import ARKit
 import RealityKit
 
 struct ManualHeightView: View {
-    @State private var height: Double = 1.7
+    @State private var height: Double = 0
     @State private var placed = false
     @State private var generation = 0
     var body: some View {
@@ -1391,7 +1391,7 @@ struct ManualHeightView: View {
                         .font(.largeTitle.bold())
                     if placed {
                         Text("往上拉圆盘，直到盘面与头顶相平")
-                        Slider(value: $height, in: 0.3...2.3)
+                        Slider(value: $height, in: 0...2.3)
                         Button("重新定地面") { placed = false; generation += 1 }
                             .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
                     }
