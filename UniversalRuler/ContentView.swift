@@ -887,13 +887,14 @@ struct ContourHeightView: View {
     @State private var maskImage: UIImage? = nil
     @State private var contourFront = false
     @State private var frozenFrame: UIImage? = nil
+    @State private var contourBox: CGRect? = nil
     @State private var generation = 0
 
     var body: some View {
         ZStack {
             ContourPreview(info: $info, result: $result, samples: $samples,
                            topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage,
-                           frozenFrame: $frozenFrame, front: contourFront)
+                           frozenFrame: $frozenFrame, contourBox: $contourBox, front: contourFront)
                 .id(generation).ignoresSafeArea()
             // 测完定格（构建 89）：锁定帧画面停在屏幕上，轮廓压在上面
             if let frozenFrame {
@@ -914,6 +915,17 @@ struct ContourHeightView: View {
                         .clipped()
                 }
                 .ignoresSafeArea().allowsHitTesting(false)
+            }
+            if developerMode, let box = contourBox {
+                Canvas { ctx, size in
+                    let iw: CGFloat = 720, ih: CGFloat = 1280
+                    let scale = max(size.width / iw, size.height / ih)
+                    let ox = (size.width - iw * scale) / 2, oy = (size.height - ih * scale) / 2
+                    let bx = contourFront ? 1 - box.maxX : box.minX
+                    let r = CGRect(x: ox + bx * iw * scale, y: oy + (1 - box.maxY) * ih * scale,
+                                   width: box.width * iw * scale, height: box.height * ih * scale)
+                    ctx.stroke(Path(r), with: .color(.green), lineWidth: 3)
+                }.ignoresSafeArea().allowsHitTesting(false)
             }
             // 定格后身高尺（构建 92）：人旁边宽的一侧画竖尺+身高标注
             if let result, let t = topMark, let b = bottomMark {
@@ -1009,9 +1021,10 @@ private struct ContourPreview: UIViewRepresentable {
     @Binding var bottomMark: CGPoint?
     @Binding var maskImage: UIImage?
     @Binding var frozenFrame: UIImage?
+    @Binding var contourBox: CGRect?
     let front: Bool
     func makeCoordinator() -> ContourCapture {
-        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage, frozenFrame: $frozenFrame, front: front)
+        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage, frozenFrame: $frozenFrame, contourBox: $contourBox, front: front)
     }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
@@ -1047,14 +1060,16 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
     private var masks: [UIImage?] = []
     private let front: Bool
     private let frozenFrame: Binding<UIImage?>
+    private let contourBox: Binding<CGRect?>
     private var lastFrameImage: UIImage?
 
     init(info: Binding<String>, result: Binding<Double?>, samples: Binding<[Double]>,
          topMark: Binding<CGPoint?>, bottomMark: Binding<CGPoint?>, maskImage: Binding<UIImage?>,
-         frozenFrame: Binding<UIImage?>, front: Bool) {
+         frozenFrame: Binding<UIImage?>, contourBox: Binding<CGRect?>, front: Bool) {
         self.info = info; self.result = result; self.samples = samples
         self.topMark = topMark; self.bottomMark = bottomMark; self.maskImage = maskImage
         self.frozenFrame = frozenFrame
+        self.contourBox = contourBox
         self.front = front
         super.init()
     }
@@ -1193,9 +1208,11 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         rectReq.upperBodyOnly = false
         let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
         try? rh.perform([rectReq])
-        guard rectReq.results?.isEmpty == false else {
+        guard let bestBox = rectReq.results?.max(by: { $0.confidence < $1.confidence })?.boundingBox else {
+            DispatchQueue.main.async { [weak self] in self?.contourBox.wrappedValue = nil }
             publish(info: "没识别到人"); return
         }
+        DispatchQueue.main.async { [weak self] in self?.contourBox.wrappedValue = bestBox }
         if front {
             let seg = VNGeneratePersonSegmentationRequest()
             seg.qualityLevel = .balanced
