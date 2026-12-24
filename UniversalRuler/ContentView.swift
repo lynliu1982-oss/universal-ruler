@@ -452,13 +452,14 @@ private struct HeightCamera: UIViewRepresentable {
     }
 }
 
-private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDelegate {
+private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
     let session = AVCaptureSession()
     private static let captureQueue = DispatchQueue(label: "ruler.height", qos: .userInitiated)
     private var queue: DispatchQueue { Self.captureQueue }
     private let video = AVCaptureVideoDataOutput()
     private let depth = AVCaptureDepthDataOutput()
-    private var sync: AVCaptureDataOutputSynchronizer?
+    private var latestDepth: AVDepthData?
+    private var latestDepthTime = -Double.infinity
     private var samples = HeightSamples()
     private var active = true // main queue only
     private var locked = false
@@ -507,9 +508,9 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         active = false
         queue.async {
             self.locked = true
-            self.sync?.setDelegate(nil, queue: nil)
+            self.video.setSampleBufferDelegate(nil, queue: nil)
+            self.depth.setDelegate(nil, callbackQueue: nil)
             self.session.stopRunning()
-            self.sync = nil
         }
     }
 
@@ -551,15 +552,24 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         if let c = video.connection(with: .video), c.isCameraIntrinsicMatrixDeliverySupported {
             c.isCameraIntrinsicMatrixDeliveryEnabled = true
         }
-        sync = AVCaptureDataOutputSynchronizer(dataOutputs: [video, depth])
-        sync?.setDelegate(self, queue: queue)
+        // 手动配对（构建 66）：不用系统同步器，画面帧到达时取最近一帧深度，
+        // 容差放宽到 0.5 秒；人站着不动，深度晚一点不影响结果，最后取中位数。
+        video.setSampleBufferDelegate(self, queue: queue)
+        depth.setDelegate(self, callbackQueue: queue)
         session.commitConfiguration()
         session.startRunning()
         if !session.isRunning { publish(.failure) }
     }
 
-    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
-                                didOutput data: AVCaptureSynchronizedDataCollection) {
+    func depthDataOutput(_ output: AVCaptureDepthDataOutput,
+                         didOutput depthData: AVDepthData, timestamp: CMTime,
+                         connection: AVCaptureConnection) {
+        latestDepth = depthData
+        latestDepthTime = CACurrentMediaTime()
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
         let time = CACurrentMediaTime()
         guard !locked, time - lastFrame >= 0.25 else { return }
         let interval = lastFrame == -.infinity ? 0 : time - lastFrame
@@ -570,21 +580,16 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         d.samples = "\(samples.count)/5"
         d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
-        guard let rgb = data.synchronizedData(for: video) as? AVCaptureSynchronizedSampleBufferData,
-              !rgb.sampleBufferWasDropped,
-              let range = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData,
-              !range.depthDataWasDropped else {
-            // 丢帧不清零、不改状态（构建 65）：深度帧常被同步器丢，
-            // 以前一丢就清样本并报 depth，永远凑不满。
-            d.depth = "dropped"; updateDebug(d); return
+        guard let depthData = latestDepth, time - latestDepthTime <= 0.5 else {
+            d.depth = "waiting"; updateDebug(d); return
         }
-        d.calib = range.depthData.cameraCalibrationData == nil ? "none" : "yes"
+        d.calib = depthData.cameraCalibrationData == nil ? "none" : "yes"
         let request = VNDetectHumanBodyPose3DRequest()
-        let handler = VNImageRequestHandler(cmSampleBuffer: rgb.sampleBuffer,
-            depthData: range.depthData, orientation: .right, options: [:])
+        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer,
+            depthData: depthData, orientation: .right, options: [:])
         if mode != .height {
             do {
-                let meters = try width(handler, depth: range.depthData)
+                let meters = try width(handler, depth: depthData)
                 finish(meters, measured: true, time: time)
                 d.pose = "width ok"; d.height = String(format: "%.1f cm", Double(meters * 100))
                 d.samples = "\(samples.count)/5"; updateDebug(d)
