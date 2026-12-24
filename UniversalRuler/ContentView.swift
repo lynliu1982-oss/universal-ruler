@@ -860,8 +860,13 @@ struct ContourHeightView: View {
                 .id(generation).ignoresSafeArea()
             // 轮廓标出（构建 78）：人以外压暗半透明，轮廓一眼可见；锁定后是中位数那帧
             if let maskImage {
-                Image(uiImage: maskImage).resizable().scaledToFill()
-                    .ignoresSafeArea().allowsHitTesting(false)
+                GeometryReader { geo in
+                    Image(uiImage: maskImage).resizable()
+                        .aspectRatio(720.0 / 1280.0, contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
+                .ignoresSafeArea().allowsHitTesting(false)
             }
             if developerMode {
                 Canvas { ctx, size in
@@ -973,9 +978,15 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         let stride = CVPixelBufferGetBytesPerRow(mask)
         guard let base = CVPixelBufferGetBaseAddress(mask) else { return nil }
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        func isPerson(_ x: Int, _ y: Int) -> Bool {
+        func rawPerson(_ x: Int, _ y: Int) -> Bool {
             guard x >= 0, x < w, y >= 0, y < h else { return false }
             return base.advanced(by: y * stride + x).assumingMemoryBound(to: UInt8.self).pointee > 127
+        }
+        func isPerson(_ x: Int, _ y: Int) -> Bool {
+            guard rawPerson(x, y) else { return false }
+            var n = 0
+            for dy in -2...2 { for dx in -2...2 where rawPerson(x + dx, y + dy) { n += 1 } }
+            return n >= 12 // 孤立噪点（花斑）不算人
         }
         for y in 0..<h {
             for x in 0..<w where isPerson(x, y) {
