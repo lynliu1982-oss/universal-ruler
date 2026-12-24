@@ -866,14 +866,25 @@ struct ContourHeightView: View {
     @State private var bottomMark: CGPoint? = nil
     @State private var maskImage: UIImage? = nil
     @State private var contourFront = false
+    @State private var frozenFrame: UIImage? = nil
     @State private var generation = 0
 
     var body: some View {
         ZStack {
             ContourPreview(info: $info, result: $result, samples: $samples,
                            topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage,
-                           front: contourFront)
+                           frozenFrame: $frozenFrame, front: contourFront)
                 .id(generation).ignoresSafeArea()
+            // 测完定格（构建 89）：锁定帧画面停在屏幕上，轮廓压在上面
+            if let frozenFrame {
+                GeometryReader { geo in
+                    Image(uiImage: frozenFrame).resizable()
+                        .aspectRatio(720.0 / 1280.0, contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
+                .ignoresSafeArea().allowsHitTesting(false)
+            }
             // 轮廓标出（构建 78）：人以外压暗半透明，轮廓一眼可见；锁定后是中位数那帧
             if let maskImage {
                 GeometryReader { geo in
@@ -918,11 +929,11 @@ struct ContourHeightView: View {
                         }
                     }
                     HStack {
-                        Button("重新测量") { result = nil; samples = []; maskImage = nil; generation += 1 }
+                        Button("重新测量") { result = nil; samples = []; maskImage = nil; frozenFrame = nil; generation += 1 }
                         Button(contourFront ? "前置（点切后置）" : "后置（点切前置）") {
                             contourFront.toggle()
                             UserDefaults.standard.set(contourFront, forKey: "contourFront")
-                            result = nil; samples = []; maskImage = nil; generation += 1
+                            result = nil; samples = []; maskImage = nil; frozenFrame = nil; generation += 1
                         }
                     }
                         .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
@@ -943,9 +954,10 @@ private struct ContourPreview: UIViewRepresentable {
     @Binding var topMark: CGPoint?
     @Binding var bottomMark: CGPoint?
     @Binding var maskImage: UIImage?
+    @Binding var frozenFrame: UIImage?
     let front: Bool
     func makeCoordinator() -> ContourCapture {
-        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage, front: front)
+        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage, frozenFrame: $frozenFrame, front: front)
     }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
@@ -980,12 +992,15 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
     private let maskImage: Binding<UIImage?>
     private var masks: [UIImage?] = []
     private let front: Bool
+    private let frozenFrame: Binding<UIImage?>
+    private var lastFrameImage: UIImage?
 
     init(info: Binding<String>, result: Binding<Double?>, samples: Binding<[Double]>,
          topMark: Binding<CGPoint?>, bottomMark: Binding<CGPoint?>, maskImage: Binding<UIImage?>,
-         front: Bool) {
+         frozenFrame: Binding<UIImage?>, front: Bool) {
         self.info = info; self.result = result; self.samples = samples
         self.topMark = topMark; self.bottomMark = bottomMark; self.maskImage = maskImage
+        self.frozenFrame = frozenFrame
         self.front = front
         super.init()
     }
@@ -1241,6 +1256,12 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
         readings.append(height)
         masks.append(makeMaskImage(mask))
+        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            let ci = CIImage(cvPixelBuffer: pb)
+            if let cg = CIContext().createCGImage(ci, from: ci.extent) {
+                lastFrameImage = UIImage(cgImage: cg, scale: 1, orientation: .right)
+            }
+        }
         if readings.count > 5 { readings.removeFirst(); masks.removeFirst() }
         let spread = (readings.max() ?? 0) - (readings.min() ?? 0)
         let snapshot = readings
@@ -1254,12 +1275,15 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         }
         if readings.count == 5, spread <= 0.04 {
             locked = true
+            session.stopRunning()
             let median = readings.sorted()[2]
+            let frozen = lastFrameImage
             // 定格中位数那帧的轮廓（构建 78）
             let medianMask = masks[readings.firstIndex(of: median) ?? 2]
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.active else { return }
                 self.result.wrappedValue = median
+                if let frozen { self.frozenFrame.wrappedValue = frozen }
                 if let medianMask { self.maskImage.wrappedValue = medianMask }
             }
         }
