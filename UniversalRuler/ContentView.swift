@@ -1234,9 +1234,10 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         // 反投影到相机坐标（画面竖版：宽高互换，内参按参考尺寸缩放）
         let intr = calib.intrinsicMatrix
         let ref = calib.intrinsicMatrixReferenceDimensions
-        let imgW = Double(ref.height), imgH = Double(ref.width) // 竖版
-        let fx = Double(intr.columns.0.x) * (imgH / Double(ref.width)) * (imgW / imgH)
-        let fy = Double(intr.columns.1.y) * (imgW / Double(ref.height)) * (imgH / imgW)
+        // 竖版画面 720x1280：横版内参 fx/fy 互换后按参考尺寸缩放（构建 90 修正）
+        let imgW = 720.0, imgH = 1280.0
+        let fx = Double(intr.columns.1.y) * (imgW / Double(ref.height))
+        let fy = Double(intr.columns.0.x) * (imgH / Double(ref.width))
         let cx0 = imgW / 2, cy0 = imgH / 2
         func unproject(_ p: CGPoint, _ z: Double) -> SIMD3<Double> {
             let px = Double(p.x) * imgW, py = (1 - Double(p.y)) * imgH
