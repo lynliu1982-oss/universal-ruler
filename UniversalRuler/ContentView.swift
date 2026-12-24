@@ -400,7 +400,7 @@ private struct HeightMeasureView: View {
                 debugPanel.padding(.top, 58).padding(.leading, 8) // 常显（构建 65）：认不出时能看到卡在哪
             }
             .overlay {
-                if humanTest, let box = debug.humanBox {
+                if (humanTest || developerMode), let box = debug.humanBox {
                     Canvas { ctx, size in
                         let iw: CGFloat = 720, ih: CGFloat = 1280
                         let scale = max(size.width / iw, size.height / ih)
@@ -465,9 +465,7 @@ private struct HeightMeasureView: View {
             Text("深度 \(debug.estimate)  中位数 \(debug.height)")
             Text("采样 \(debug.samples)")
             Text("波动 \(debug.spread) 厘米（窗口内）")
-            if humanTest {
-                Text(debug.humanBox == nil ? "人形框：没人" : String(format: "人形框：有人 置信度 %.2f", debug.humanConf))
-            }
+            Text(debug.humanBox == nil ? "人形框：没人" : String(format: "人形框：有人 置信度 %.2f", debug.humanConf))
         }
         .font(.system(size: 13, weight: .medium, design: .monospaced))
         .foregroundStyle(.green)
