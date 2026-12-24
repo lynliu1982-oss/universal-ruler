@@ -73,6 +73,9 @@ struct ContentView: View {
                             tool("手动测身高", detail: "点地面拉圆盘到头顶", image: "HeightTool") {
                                 ManualHeightView().toolbar(.visible, for: .navigationBar)
                             }
+                            tool("测物体", detail: "地面四点拉长宽高", image: "HeightTool") {
+                                ObjectMeasureView().toolbar(.visible, for: .navigationBar)
+                            }
                         }
                         NavigationLink {
                             LevelView().toolbar(.visible, for: .navigationBar)
@@ -1453,4 +1456,117 @@ private final class ManualHeightCoordinator: NSObject {
         placed = true
     }
     func updateHeight() { topDisc?.position.y = Float(height) }
+}
+
+// MARK: - 测物体（构建 99）：地面点 4 点成矩形，往上拉高度
+struct ObjectMeasureView: View {
+    @State private var height: Double = 0.75
+    @State private var points = 0
+    @State private var dims: (Double, Double)? = nil
+    @State private var generation = 0
+    var body: some View {
+        ZStack {
+            ObjectMeasureAR(height: $height, points: $points, dims: $dims).id(generation).ignoresSafeArea()
+            VStack {
+                Spacer()
+                VStack(spacing: 10) {
+                    if points < 4 {
+                        Text("点物体底面第 \(points + 1) 个角（共 4 个）").font(.title3.bold())
+                    } else if let dims {
+                        Text(String(format: "长 %.0f  宽 %.0f  高 %.0f cm", dims.0 * 100, dims.1 * 100, height * 100))
+                            .font(.title2.bold())
+                        Slider(value: $height, in: 0.05...3)
+                        Text("拉高度到物体顶面")
+                    }
+                    Button("重新测量") { points = 0; dims = nil; generation += 1 }
+                        .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                }
+                .multilineTextAlignment(.center).foregroundStyle(.white)
+                .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+                .padding()
+            }
+        }
+        .navigationTitle("测物体").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ObjectMeasureAR: UIViewRepresentable {
+    @Binding var height: Double
+    @Binding var points: Int
+    @Binding var dims: (Double, Double)?
+    func makeCoordinator() -> ObjectMeasureCoordinator { ObjectMeasureCoordinator(height: $height, points: $points, dims: $dims) }
+    func makeUIView(context: Context) -> ARView {
+        let view = ARView(frame: .zero)
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
+        view.session.run(config)
+        view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(ObjectMeasureCoordinator.tapped(_:))))
+        context.coordinator.arView = view
+        return view
+    }
+    func updateUIView(_ view: ARView, context: Context) { context.coordinator.rebuild() }
+    static func dismantleUIView(_ view: ARView, coordinator: ObjectMeasureCoordinator) { view.session.pause() }
+}
+
+private final class ObjectMeasureCoordinator: NSObject {
+    @Binding var height: Double
+    @Binding var points: Int
+    @Binding var dims: (Double, Double)?
+    weak var arView: ARView?
+    private var corners: [SIMD3<Float>] = []
+    private var anchor: AnchorEntity?
+    init(height: Binding<Double>, points: Binding<Int>, dims: Binding<(Double, Double)?>) {
+        _height = height; _points = points; _dims = dims
+    }
+    @objc func tapped(_ gesture: UITapGestureRecognizer) {
+        guard let arView, corners.count < 4 else { return }
+        let point = gesture.location(in: arView)
+        guard let hit = arView.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal).first
+                ?? arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else { return }
+        let p = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
+        corners.append(p)
+        points = corners.count
+        if corners.count == 4 {
+            let l = Double(simd_distance(corners[0], corners[1]))
+            let w = Double(simd_distance(corners[1], corners[2]))
+            dims = (l, w)
+        }
+        rebuild()
+    }
+    func rebuild() {
+        guard let arView else { return }
+        anchor?.removeFromParent()
+        guard !corners.isEmpty else { return }
+        let anchor = AnchorEntity(world: .zero)
+        let mat = SimpleMaterial(color: .yellow, isMetallic: false)
+        func dot(_ p: SIMD3<Float>) {
+            let e = ModelEntity(mesh: .generateSphere(radius: 0.015), materials: [mat])
+            e.position = p; anchor.addChild(e)
+        }
+        func line(_ a: SIMD3<Float>, _ b: SIMD3<Float>) {
+            let mid = (a + b) / 2
+            let len = simd_distance(a, b)
+            guard len > 0.001 else { return }
+            let e = ModelEntity(mesh: .generateBox(width: 0.008, height: 0.008, depth: len), materials: [mat])
+            e.position = mid
+            e.look(at: b, from: mid, relativeTo: nil)
+            anchor.addChild(e)
+        }
+        for p in corners { dot(p) }
+        if corners.count >= 2 {
+            for i in 0..<(corners.count - 1) { line(corners[i], corners[i + 1]) }
+        }
+        if corners.count == 4 {
+            line(corners[3], corners[0])
+            let tops = corners.map { $0 + SIMD3<Float>(0, Float(height), 0) }
+            for i in 0..<4 {
+                line(corners[i], tops[i])
+                line(tops[i], tops[(i + 1) % 4])
+                dot(tops[i])
+            }
+        }
+        arView.scene.addAnchor(anchor)
+        self.anchor = anchor
+    }
 }
