@@ -479,20 +479,25 @@ struct LevelView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                (level.isLevel ? Color.green : Color.black).ignoresSafeArea()
+                // 背景用主页同款渐变（构建 68）：浅绿到奶油黄
+                LinearGradient(colors: level.isLevel
+                    ? [Color(red: 0.16, green: 0.62, blue: 0.30), Color(red: 0.35, green: 0.78, blue: 0.42)]
+                    : [Color(red: 0.82, green: 0.90, blue: 0.79), Color(red: 0.96, green: 0.96, blue: 0.89), Color(red: 1.0, green: 0.95, blue: 0.84)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .ignoresSafeArea()
                     .animation(.easeOut(duration: 0.25), value: level.isLevel)
                 Canvas { ctx, size in draw(ctx, size) }
                     .ignoresSafeArea()
                 Text("\(Int(level.angle.rounded()))°")
                     .font(.system(size: 64, weight: .light))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(level.isLevel ? .white : Color(red: 0.08, green: 0.25, blue: 0.15))
                     .rotationEffect(.degrees(level.flatness > 0.5 ? 0 : -level.roll))
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
             }
         }
         .navigationTitle("Level")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarColorScheme(.dark, for: .navigationBar)
+        .toolbarColorScheme(.light, for: .navigationBar)
         .onAppear { level.start() }
         .onDisappear { level.stop() }
     }
@@ -506,7 +511,7 @@ struct LevelView: View {
         while x < size.width { grid.move(to: CGPoint(x: x, y: 0)); grid.addLine(to: CGPoint(x: x, y: size.height)); x += step }
         var y = c.y.truncatingRemainder(dividingBy: step)
         while y < size.height { grid.move(to: CGPoint(x: 0, y: y)); grid.addLine(to: CGPoint(x: size.width, y: y)); y += step }
-        ctx.stroke(grid, with: .color(.white.opacity(level.isLevel ? 0.12 : 0.07)), lineWidth: 1)
+        ctx.stroke(grid, with: .color((level.isLevel ? Color.white : Color(red: 0.08, green: 0.25, blue: 0.15)).opacity(level.isLevel ? 0.14 : 0.08)), lineWidth: 1)
 
         let flat = level.flatness
         if flat < 0.98 { drawLiquid(ctx, size, c, alpha: 1 - flat) }
@@ -526,7 +531,7 @@ struct LevelView: View {
         liquid.addLine(to: CGPoint(x: p2.x + n.x * L, y: p2.y + n.y * L))
         liquid.addLine(to: CGPoint(x: p1.x + n.x * L, y: p1.y + n.y * L))
         liquid.closeSubpath()
-        let base: Color = level.isLevel ? .green : Color(white: 0.13)
+        let base: Color = level.isLevel ? Color(red: 0.10, green: 0.50, blue: 0.24) : Color(red: 0.13, green: 0.38, blue: 0.24)
         ctx.fill(liquid, with: .linearGradient(
             Gradient(colors: [base.opacity(0.95 * alpha), base.opacity(0.55 * alpha)]),
             startPoint: c, endPoint: CGPoint(x: c.x + n.x * 300, y: c.y + n.y * 300)))
@@ -537,7 +542,7 @@ struct LevelView: View {
         for sx in [CGFloat(48), size.width - 48] {
             var tick = Path()
             tick.move(to: CGPoint(x: sx - 16, y: c.y)); tick.addLine(to: CGPoint(x: sx + 16, y: c.y))
-            ctx.stroke(tick, with: .color(.white.opacity(0.9 * alpha)), lineWidth: 2.5)
+            ctx.stroke(tick, with: .color((level.isLevel ? Color.white : Color(red: 0.08, green: 0.25, blue: 0.15)).opacity(0.9 * alpha)), lineWidth: 2.5)
         }
     }
 
@@ -579,8 +584,8 @@ struct LevelView: View {
     }
 
     private func dropletColor(_ alpha: Double, light: Bool = false) -> Color {
-        if level.isLevel { return (light ? Color(red: 0.45, green: 1, blue: 0.55) : .green).opacity(alpha) }
-        return Color(white: light ? 0.30 : 0.16).opacity(alpha)
+        if level.isLevel { return (light ? Color(red: 0.55, green: 1, blue: 0.65) : Color(red: 0.16, green: 0.72, blue: 0.34)).opacity(alpha) }
+        return (light ? Color(red: 0.30, green: 0.58, blue: 0.40) : Color(red: 0.13, green: 0.38, blue: 0.24)).opacity(alpha)
     }
 }
 
