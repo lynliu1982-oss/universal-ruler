@@ -856,7 +856,8 @@ struct ContourHeightView: View {
     var body: some View {
         ZStack {
             ContourPreview(info: $info, result: $result, samples: $samples,
-                           topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage)
+                           topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage,
+                           front: contourFront)
                 .id(generation).ignoresSafeArea()
             // 轮廓标出（构建 78）：人以外压暗半透明，轮廓一眼可见；锁定后是中位数那帧
             if let maskImage {
@@ -927,8 +928,9 @@ private struct ContourPreview: UIViewRepresentable {
     @Binding var topMark: CGPoint?
     @Binding var bottomMark: CGPoint?
     @Binding var maskImage: UIImage?
+    let front: Bool
     func makeCoordinator() -> ContourCapture {
-        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage)
+        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark, maskImage: $maskImage, front: front)
     }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
@@ -962,11 +964,14 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
     private let bottomMark: Binding<CGPoint?>
     private let maskImage: Binding<UIImage?>
     private var masks: [UIImage?] = []
+    private let front: Bool
 
     init(info: Binding<String>, result: Binding<Double?>, samples: Binding<[Double]>,
-         topMark: Binding<CGPoint?>, bottomMark: Binding<CGPoint?>, maskImage: Binding<UIImage?>) {
+         topMark: Binding<CGPoint?>, bottomMark: Binding<CGPoint?>, maskImage: Binding<UIImage?>,
+         front: Bool) {
         self.info = info; self.result = result; self.samples = samples
         self.topMark = topMark; self.bottomMark = bottomMark; self.maskImage = maskImage
+        self.front = front
         super.init()
     }
 
@@ -1004,14 +1009,12 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { return nil }
-        let front = UserDefaults.standard.bool(forKey: "contourFront")
         return UIImage(cgImage: cg, scale: 1, orientation: front ? .leftMirrored : .right)
     }
 
     func start() {
         motion.deviceMotionUpdateInterval = 1.0 / 30
         motion.startDeviceMotionUpdates()
-        let front = UserDefaults.standard.bool(forKey: "contourFront")
         let camera = front
             ? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
             : AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
@@ -1101,7 +1104,7 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         let time = CACurrentMediaTime()
         guard !locked, time - lastFrame >= 0.25 else { return }
         lastFrame = time
-        if UserDefaults.standard.bool(forKey: "contourFront") {
+        if front {
             let seg = VNGeneratePersonSegmentationRequest()
             seg.qualityLevel = .balanced
             seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
