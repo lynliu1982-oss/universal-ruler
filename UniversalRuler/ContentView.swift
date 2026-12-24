@@ -1640,8 +1640,8 @@ struct ObjectMeasureView: View {
         let group = Entity()
         for i in 0..<corners.count {
             let a = corners[i], b = corners[(i + 1) % corners.count]
-            if let line = lineEntity(a, b, color: .cyan) { group.addChild(line) }
-            let dot = dotEntity(color: .cyan); dot.position = a; group.addChild(dot)
+            if let line = lineEntity(a, b) { group.addChild(line) }
+            let dot = dotEntity(color: .white); dot.position = a; group.addChild(dot)
         }
         engine.add(group)
         topGroup = group
