@@ -316,6 +316,7 @@ private struct HeightMeasureView: View {
     @State private var generation = 0
     @State private var state: HeightState = .frame
     @State private var debug = HeightDebug()
+    @State private var humanTest = false
     @AppStorage("developerMode") private var developerMode = false
     var body: some View {
         GeometryReader { size in
@@ -360,6 +361,10 @@ private struct HeightMeasureView: View {
                                 .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
                         }
                     }
+                    Button(humanTest ? "人形框测试：开（点关）" : "人形框测试") {
+                        humanTest.toggle()
+                    }
+                    .buttonStyle(.borderedProminent).tint(humanTest ? .green : .gray)
                     Picker("Body Measure", selection: $mode) {
                         Text("Height").tag(BodyMode.height)
                         Text("Arm span").tag(BodyMode.span)
@@ -367,6 +372,10 @@ private struct HeightMeasureView: View {
                     }
                     .pickerStyle(.segmented).environment(\.colorScheme, .dark)
                     .onChange(of: mode) { _, _ in state = .frame; generation += 1 }
+                    .onChange(of: humanTest) { _, v in
+                        UserDefaults.standard.set(v, forKey: "humanTest")
+                        state = .frame; generation += 1
+                    }
                 }
                 .multilineTextAlignment(.center).foregroundStyle(.white)
                 .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
@@ -375,6 +384,24 @@ private struct HeightMeasureView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .topLeading) {
                 debugPanel.padding(.top, 58).padding(.leading, 8) // 常显（构建 65）：认不出时能看到卡在哪
+            }
+            .overlay {
+                if humanTest, let box = debug.humanBox {
+                    Canvas { ctx, size in
+                        let iw: CGFloat = 720, ih: CGFloat = 1280
+                        let scale = max(size.width / iw, size.height / ih)
+                        let ox = (size.width - iw * scale) / 2, oy = (size.height - ih * scale) / 2
+                        let r = CGRect(x: ox + box.minX * iw * scale,
+                                       y: oy + (1 - box.maxY) * ih * scale,
+                                       width: box.width * iw * scale,
+                                       height: box.height * ih * scale)
+                        ctx.stroke(Path(r), with: .color(.green), lineWidth: 3)
+                        ctx.draw(Text(String(format: "人 %.2f", debug.humanConf))
+                            .font(.system(size: 16, weight: .bold)).foregroundStyle(.green),
+                            at: CGPoint(x: r.minX + 30, y: max(20, r.minY - 14)))
+                    }
+                    .ignoresSafeArea().allowsHitTesting(false)
+                }
             }
             .overlay {
                 // 开发者模式才标出测的标的物（构建 71）：关节点+连线+名称
@@ -422,6 +449,9 @@ private struct HeightMeasureView: View {
             Text("深度 \(debug.estimate)  中位数 \(debug.height)")
             Text("采样 \(debug.samples)")
             Text("波动 \(debug.spread) 厘米（窗口内）")
+            if humanTest {
+                Text(debug.humanBox == nil ? "人形框：没人" : String(format: "人形框：有人 置信度 %.2f", debug.humanConf))
+            }
         }
         .font(.system(size: 13, weight: .medium, design: .monospaced))
         .foregroundStyle(.green)
@@ -455,6 +485,8 @@ private struct HeightDebug: Equatable {
     var calib = "-"
     var spread = "-"
     var marks: [Mark] = []
+    var humanBox: CGRect? = nil
+    var humanConf: Float = 0
     struct Mark: Equatable { var name: String; var x: Double; var y: Double }
 }
 
@@ -606,6 +638,18 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         lastFrame = time
         var d = HeightDebug()
         d.device = deviceInfo
+        // 人形框测试（构建 75）：后置摄像头，单独判有没有人
+        if UserDefaults.standard.bool(forKey: "humanTest") {
+            let rectReq = VNDetectHumanRectanglesRequest()
+            rectReq.upperBodyOnly = false
+            let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
+            try? rh.perform([rectReq])
+            if let best = rectReq.results?.max(by: { $0.confidence < $1.confidence }) {
+                d.humanBox = best.boundingBox; d.humanConf = best.confidence
+            }
+            d.pose = d.humanBox == nil ? "人形框：没人" : "人形框：有人"
+            updateDebug(d); return
+        }
         d.depth = "正常"
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
