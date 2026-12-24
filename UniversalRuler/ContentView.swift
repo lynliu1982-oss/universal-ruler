@@ -1453,10 +1453,12 @@ private struct AimARView: UIViewRepresentable {
 
 private struct AimOverlay: View {
     var body: some View {
-        ZStack {
-            Circle().stroke(.white, lineWidth: 2).frame(width: 72, height: 72)
-            Circle().fill(.white).frame(width: 8, height: 8)
-        }.allowsHitTesting(false)
+        GeometryReader { geo in
+            ZStack {
+                Circle().stroke(.white, lineWidth: 2).frame(width: 72, height: 72)
+                Circle().fill(.white).frame(width: 8, height: 8)
+            }.position(x: geo.size.width / 2, y: geo.size.height / 2)
+        }.ignoresSafeArea().allowsHitTesting(false)
     }
 }
 private struct PlusButton: View {
