@@ -1197,6 +1197,10 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
         guard let zt, let zb else {
             publish(info: "深度没测到，站近一点", top: topN, bottom: botN); return
         }
+        // 超过 4.5 米深度不可靠，不采样（构建 87）
+        guard zt < 4.5, zb < 4.5 else {
+            publish(info: String(format: "太远了（%.1f 米），请站到 4 米内", max(zt, zb)), top: topN, bottom: botN); return
+        }
         // 反投影到相机坐标（画面竖版：宽高互换，内参按参考尺寸缩放）
         let intr = calib.intrinsicMatrix
         let ref = calib.intrinsicMatrixReferenceDimensions
