@@ -67,6 +67,9 @@ struct ContentView: View {
                             tool("Body Measure", detail: "Measure with LiDAR", image: "HeightTool") {
                                 HeightMeasureView().toolbar(.visible, for: .navigationBar)
                             }
+                            tool("轮廓测身高", detail: "轮廓头顶脚底实测", image: "HeightTool") {
+                                ContourHeightView().toolbar(.visible, for: .navigationBar)
+                            }
                         }
                         NavigationLink {
                             LevelView().toolbar(.visible, for: .navigationBar)
@@ -830,5 +833,315 @@ private extension HeightCapture {
         let first = try endpoint(a, body.recognizedPoint(.leftElbow), body.recognizedPoint(.leftWrist), a.x < b.x, za)
         let second = try endpoint(b, body.recognizedPoint(.rightElbow), body.recognizedPoint(.rightWrist), b.x < a.x, zb)
         return simd_distance(first, second)
+    }
+}
+
+// MARK: - 轮廓测身高（构建 77）：人体分割轮廓头顶/脚底 + 雷达深度实测
+import Vision
+import CoreMotion
+
+struct ContourHeightView: View {
+    @AppStorage("developerMode") private var developerMode = false
+    @State private var info = "站到画面里，头脚都要入镜"
+    @State private var result: Double? = nil
+    @State private var samples: [Double] = []
+    @State private var topMark: CGPoint? = nil
+    @State private var bottomMark: CGPoint? = nil
+    @State private var generation = 0
+
+    var body: some View {
+        ZStack {
+            ContourPreview(info: $info, result: $result, samples: $samples,
+                           topMark: $topMark, bottomMark: $bottomMark)
+                .id(generation).ignoresSafeArea()
+            if developerMode {
+                Canvas { ctx, size in
+                    func pt(_ p: CGPoint) -> CGPoint {
+                        let iw: CGFloat = 720, ih: CGFloat = 1280
+                        let scale = max(size.width / iw, size.height / ih)
+                        let ox = (size.width - iw * scale) / 2, oy = (size.height - ih * scale) / 2
+                        return CGPoint(x: ox + p.x * iw * scale, y: oy + (1 - p.y) * ih * scale)
+                    }
+                    if let t = topMark, let b = bottomMark {
+                        var line = Path(); line.move(to: pt(t)); line.addLine(to: pt(b))
+                        ctx.stroke(line, with: .color(.yellow), lineWidth: 2)
+                        for (p, name) in [(t, "头顶"), (b, "脚底")] {
+                            let q = pt(p)
+                            ctx.fill(Path(ellipseIn: CGRect(x: q.x - 7, y: q.y - 7, width: 14, height: 14)), with: .color(.red))
+                            ctx.draw(Text(name).font(.system(size: 14, weight: .bold)).foregroundStyle(.yellow),
+                                     at: CGPoint(x: q.x + 34, y: q.y))
+                        }
+                    }
+                }.ignoresSafeArea().allowsHitTesting(false)
+            }
+            VStack {
+                Spacer()
+                VStack(spacing: 8) {
+                    if let result {
+                        Text(String(format: "%.0f cm", result * 100)).font(.largeTitle.bold())
+                        Text("轮廓实测（5 次中位数）")
+                    } else {
+                        Text(info)
+                        if !samples.isEmpty {
+                            Text("采样 " + samples.map { String(format: "%.0f", $0 * 100) }.joined(separator: " ") + " (\(samples.count)/5)")
+                                .font(.system(.body, design: .monospaced))
+                        }
+                    }
+                    Button("重新测量") { result = nil; samples = []; generation += 1 }
+                        .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                }
+                .multilineTextAlignment(.center).foregroundStyle(.white)
+                .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+                .padding()
+            }
+        }
+        .navigationTitle("轮廓测身高").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ContourPreview: UIViewRepresentable {
+    @Binding var info: String
+    @Binding var result: Double?
+    @Binding var samples: [Double]
+    @Binding var topMark: CGPoint?
+    @Binding var bottomMark: CGPoint?
+    func makeCoordinator() -> ContourCapture {
+        ContourCapture(info: $info, result: $result, samples: $samples, topMark: $topMark, bottomMark: $bottomMark)
+    }
+    func makeUIView(context: Context) -> HeightPreview {
+        let view = HeightPreview()
+        view.preview.videoGravity = .resizeAspectFill
+        view.preview.session = context.coordinator.session
+        context.coordinator.start()
+        return view
+    }
+    func updateUIView(_ view: HeightPreview, context: Context) {}
+    static func dismantleUIView(_ view: HeightPreview, coordinator: ContourCapture) {
+        coordinator.stop(); view.preview.session = nil
+    }
+}
+
+private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "ruler.contour", qos: .userInitiated)
+    private let video = AVCaptureVideoDataOutput()
+    private let depth = AVCaptureDepthDataOutput()
+    private var latestDepth: AVDepthData?
+    private var latestDepthTime = -Double.infinity
+    private var lastFrame = -Double.infinity
+    private var readings: [Double] = []
+    private var locked = false
+    private var active = true
+    private let motion = CMMotionManager()
+    private let info: Binding<String>
+    private let result: Binding<Double?>
+    private let samples: Binding<[Double]>
+    private let topMark: Binding<CGPoint?>
+    private let bottomMark: Binding<CGPoint?>
+
+    init(info: Binding<String>, result: Binding<Double?>, samples: Binding<[Double]>,
+         topMark: Binding<CGPoint?>, bottomMark: Binding<CGPoint?>) {
+        self.info = info; self.result = result; self.samples = samples
+        self.topMark = topMark; self.bottomMark = bottomMark
+        super.init()
+    }
+
+    func start() {
+        motion.deviceMotionUpdateInterval = 1.0 / 30
+        motion.startDeviceMotionUpdates()
+        guard let camera = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+        else { publish(info: "需要带激光雷达的后置摄像头"); return }
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            guard let self, granted else { self?.publish(info: "没相机权限"); return }
+            self.queue.async { self.configure(camera) }
+        }
+    }
+
+    func stop() {
+        active = false
+        motion.stopDeviceMotionUpdates()
+        queue.async {
+            self.locked = true
+            self.video.setSampleBufferDelegate(nil, queue: nil)
+            self.depth.setDelegate(nil, callbackQueue: nil)
+            self.session.stopRunning()
+        }
+    }
+
+    private func configure(_ camera: AVCaptureDevice) {
+        guard let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input)
+        else { publish(info: "相机不可用"); return }
+        session.beginConfiguration()
+        session.addInput(input)
+        if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
+        let formats = camera.formats.filter {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width <= 1280 &&
+            !$0.supportedDepthDataFormats.isEmpty && !$0.isVideoBinned
+        }
+        guard let format = formats.last,
+              let map = format.supportedDepthDataFormats.last(where: {
+                  CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DepthFloat16
+              }) ?? format.supportedDepthDataFormats.last else {
+            session.commitConfiguration(); publish(info: "不支持"); return
+        }
+        do {
+            try camera.lockForConfiguration()
+            camera.activeFormat = format
+            camera.activeDepthDataFormat = map
+            camera.unlockForConfiguration()
+        } catch { session.commitConfiguration(); publish(info: "相机不可用"); return }
+        video.alwaysDiscardsLateVideoFrames = true
+        depth.alwaysDiscardsLateDepthData = true
+        depth.isFilteringEnabled = true
+        for output in [video as AVCaptureOutput, depth as AVCaptureOutput] {
+            guard session.canAddOutput(output) else {
+                session.commitConfiguration(); publish(info: "相机不可用"); return
+            }
+            session.addOutput(output)
+        }
+        session.commitConfiguration()
+        video.setSampleBufferDelegate(self, queue: queue)
+        depth.setDelegate(self, callbackQueue: queue)
+        session.startRunning()
+    }
+
+    func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData,
+                         timestamp: CMTime, connection: AVCaptureConnection) {
+        latestDepth = depthData
+        latestDepthTime = CACurrentMediaTime()
+    }
+
+    private func publish(info text: String? = nil, top: CGPoint? = nil, bottom: CGPoint? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active else { return }
+            if let text { self.info.wrappedValue = text }
+            self.topMark.wrappedValue = top
+            self.bottomMark.wrappedValue = bottom
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        let time = CACurrentMediaTime()
+        guard !locked, time - lastFrame >= 0.25 else { return }
+        lastFrame = time
+        guard let depthData = latestDepth, time - latestDepthTime <= 0.5,
+              let calib = depthData.cameraCalibrationData else {
+            publish(info: "等深度…"); return
+        }
+        // 人体分割轮廓
+        let seg = VNGeneratePersonSegmentationRequest()
+        seg.qualityLevel = .balanced
+        seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
+        try? handler.perform([seg])
+        guard let mask = seg.results?.first?.pixelBuffer else {
+            publish(info: "没识别到人"); return
+        }
+        // 轮廓最高/最低行（每行至少 3 个像素算数，防噪点）
+        CVPixelBufferLockBaseAddress(mask, .readOnly)
+        let mw = CVPixelBufferGetWidth(mask), mh = CVPixelBufferGetHeight(mask)
+        let stride = CVPixelBufferGetBytesPerRow(mask)
+        guard let base = CVPixelBufferGetBaseAddress(mask) else {
+            CVPixelBufferUnlockBaseAddress(mask, .readOnly); return
+        }
+        func rowInfo(_ y: Int) -> (count: Int, cx: Double) {
+            var count = 0; var sum = 0
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<mw where row[x] > 127 { count += 1; sum += x }
+            return (count, count > 0 ? Double(sum) / Double(count) : 0)
+        }
+        var topY: Int? = nil, bottomY: Int? = nil
+        var topX = 0.0, bottomX = 0.0
+        for y in 0..<mh {
+            let r = rowInfo(y)
+            if r.count >= 3 { topY = y; topX = r.cx; break }
+        }
+        for y in (0..<mh).reversed() {
+            let r = rowInfo(y)
+            if r.count >= 3 { bottomY = y; bottomX = r.cx; break }
+        }
+        CVPixelBufferUnlockBaseAddress(mask, .readOnly)
+        guard let ty = topY, let by = bottomY, by > ty else {
+            publish(info: "没识别到人"); return
+        }
+        // 归一化坐标（Vision: 原点左下）
+        let topN = CGPoint(x: topX / Double(mw), y: 1 - Double(ty) / Double(mh))
+        let botN = CGPoint(x: bottomX / Double(mw), y: 1 - Double(by) / Double(mh))
+        guard topN.y < 0.995, botN.y > 0.005 else {
+            publish(info: "头脚要完整入镜，退后一点", top: topN, bottom: botN); return
+        }
+        // 两点深度（深度图坐标系与画面同向，取 5x5 中位数）
+        let dmap = depthData.depthDataMap
+        CVPixelBufferLockBaseAddress(dmap, .readOnly)
+        let dw = CVPixelBufferGetWidth(dmap), dh = CVPixelBufferGetHeight(dmap)
+        let dstride = CVPixelBufferGetBytesPerRow(dmap)
+        let isFloat16 = CVPixelBufferGetPixelFormatType(dmap) == kCVPixelFormatType_DepthFloat16
+        func depthAt(_ p: CGPoint) -> Double? {
+            guard let dbase = CVPixelBufferGetBaseAddress(dmap) else { return nil }
+            let cx = Int(p.x * Double(dw)), cy = Int((1 - p.y) * Double(dh))
+            var vals: [Double] = []
+            for dy in -2...2 { for dx in -2...2 {
+                let x = min(max(cx + dx, 0), dw - 1), y = min(max(cy + dy, 0), dh - 1)
+                let v: Double
+                if isFloat16 {
+                    let ptr = dbase.advanced(by: y * dstride + x * 2).assumingMemoryBound(to: Float16.self)
+                    v = Double(ptr.pointee)
+                } else {
+                    let ptr = dbase.advanced(by: y * dstride + x * 4).assumingMemoryBound(to: Float32.self)
+                    v = Double(ptr.pointee)
+                }
+                if v > 0.2, v < 8 { vals.append(v) }
+            } }
+            guard !vals.isEmpty else { return nil }
+            return vals.sorted()[vals.count / 2]
+        }
+        let zt = depthAt(topN), zb = depthAt(botN)
+        CVPixelBufferUnlockBaseAddress(dmap, .readOnly)
+        guard let zt, let zb else {
+            publish(info: "深度没测到，站近一点", top: topN, bottom: botN); return
+        }
+        // 反投影到相机坐标（画面竖版：宽高互换，内参按参考尺寸缩放）
+        let intr = calib.intrinsicMatrix
+        let ref = calib.intrinsicMatrixReferenceDimensions
+        let imgW = Double(ref.height), imgH = Double(ref.width) // 竖版
+        let fx = Double(intr.columns.0.x) * (imgH / Double(ref.width)) * (imgW / imgH)
+        let fy = Double(intr.columns.1.y) * (imgW / Double(ref.height)) * (imgH / imgW)
+        let cx0 = imgW / 2, cy0 = imgH / 2
+        func unproject(_ p: CGPoint, _ z: Double) -> SIMD3<Double> {
+            let px = Double(p.x) * imgW, py = (1 - Double(p.y)) * imgH
+            return SIMD3((px - cx0) / fx * z, -(py - cy0) / fy * z, -z)
+        }
+        let pt = unproject(topN, zt), pb = unproject(botN, zb)
+        // 竖直高度：差向量投影到重力反方向（相机坐标近似：用设备重力）
+        var height = simd_length(pt - pb)
+        if let g = motion.deviceMotion?.gravity {
+            // 设备坐标到相机坐标近似：x 右、y 上、z 朝向观察者
+            let up = SIMD3<Double>(-g.x, -g.y, -g.z)
+            let len = simd_length(up)
+            if len > 0.5 { height = abs(simd_dot(pt - pb, up / len)) }
+        }
+        guard height > 0.5, height < 2.5 else {
+            publish(info: String(format: "读数不合理 %.0f cm", height * 100), top: topN, bottom: botN); return
+        }
+        readings.append(height)
+        if readings.count > 5 { readings.removeFirst() }
+        let spread = (readings.max() ?? 0) - (readings.min() ?? 0)
+        let snapshot = readings
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.active else { return }
+            self.samples.wrappedValue = snapshot
+            self.topMark.wrappedValue = topN
+            self.bottomMark.wrappedValue = botN
+            self.info.wrappedValue = "站直别动"
+        }
+        if readings.count == 5, spread <= 0.04 {
+            locked = true
+            let median = readings.sorted()[2]
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.active else { return }
+                self.result.wrappedValue = median
+            }
+        }
     }
 }
