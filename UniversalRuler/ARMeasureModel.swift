@@ -2293,17 +2293,16 @@ struct HeightSamples {
         return sorted[sorted.count - 1] - sorted[0]
     }
     mutating func add(_ meters: Float, measured: Bool, time: Double) -> Float? {
-        guard measured, meters.isFinite, meters > 0 else {
-            self = HeightSamples()
-            return nil
-        }
-        if time - last > 1 || time <= last { readings.removeAll() }
+        // 没测到深度的一帧不清零已攒样本（构建 65）：以前一帧
+        // notMeasured 就全清，永远凑不满 5 次。
+        guard measured, meters.isFinite, meters > 0 else { return nil }
+        if time - last > 2 || time <= last { readings.removeAll() }
         last = time
         readings.append(meters)
         if readings.count > 5 { readings.removeFirst() }
         guard readings.count == 5 else { return nil }
         let sorted = readings.sorted()
-        return sorted[4] - sorted[0] <= 0.02 ? sorted[2] : nil
+        return sorted[4] - sorted[0] <= 0.04 ? sorted[2] : nil
     }
 }
 

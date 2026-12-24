@@ -374,7 +374,7 @@ private struct HeightMeasureView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .topLeading) {
-                if developerMode { debugPanel.padding(.top, 58).padding(.leading, 8) }
+                debugPanel.padding(.top, 58).padding(.leading, 8) // 常显（构建 65）：认不出时能看到卡在哪
             }
 
         }
@@ -395,7 +395,7 @@ private struct HeightMeasureView: View {
             Text("spread \(debug.spread) cm")
             Text(debug.device)
         }
-        .font(.system(size: 10, weight: .medium, design: .monospaced))
+        .font(.system(size: 13, weight: .medium, design: .monospaced))
         .foregroundStyle(.green)
         .padding(7)
         .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
@@ -610,7 +610,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         d.estimate = pose.heightEstimation == .measured ? "measured" : "notMeasured"
         d.height = String(format: "%.1f cm", Double(pose.bodyHeight * 100))
         let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: VNPoint) -> Bool in
-            point.x > 0 && point.x < 1 && point.y > 0.025 && point.y < 0.99
+            point.x > 0 && point.x < 1 && point.y > 0.01 && point.y < 0.995
         }
         guard pointsInFrame, head.y > max(left.y, right.y) else {
             samples = HeightSamples(); publish(.frame); updateDebug(d); return
