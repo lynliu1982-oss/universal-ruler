@@ -386,13 +386,13 @@ private struct HeightMeasureView: View {
 
     private var debugPanel: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("state \(debug.state)")
-            Text("pose \(debug.pose)")
-            Text("pts \(debug.points)")
-            Text("est \(debug.estimate)  h \(debug.height)")
-            Text("samples \(debug.samples)")
-            Text("depth \(debug.depth)  \(debug.fps)  calib \(debug.calib)")
-            Text("spread \(debug.spread) cm")
+            Text("状态 \(debug.state)")
+            Text("认人 \(debug.pose)")
+            Text("头脚位置 \(debug.points)")
+            Text("深度 \(debug.estimate)  身高 \(debug.height)")
+            Text("采样 \(debug.samples)")
+            Text("深度帧 \(debug.depth)  \(debug.fps)  校准 \(debug.calib)")
+            Text("波动 \(debug.spread) 厘米")
             Text(debug.device)
         }
         .font(.system(size: 13, weight: .medium, design: .monospaced))
@@ -479,7 +479,7 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
             self.status.wrappedValue = value
-            self.debug.wrappedValue.state = String(describing: value)
+            self.debug.wrappedValue.state = ["frame":"等全身入镜","steady":"站直别动","depth":"没测到深度","unsupported":"不支持","denied":"没相机权限","failure":"相机不可用"].first { String(describing: value).hasPrefix($0.key) }?.value ?? "已测出"
         }
     }
 
@@ -576,20 +576,20 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         lastFrame = time
         var d = HeightDebug()
         d.device = deviceInfo
-        d.depth = "ok"
+        d.depth = "正常"
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         d.samples = "\(samples.count)/5"
         d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
         guard let depthData = latestDepth, time - latestDepthTime <= 0.5 else {
             // 认人和深度解耦（构建 66）：没深度也先认人，反馈不假报没人。
-            d.depth = "waiting"
+            d.depth = "等深度"
             let poseOnly = VNDetectHumanBodyPoseRequest()
             let h = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
             try? h.perform([poseOnly])
-            d.pose = poseOnly.results?.isEmpty == false ? "person (no depth)" : "no person"
+            d.pose = poseOnly.results?.isEmpty == false ? "识别到人（等深度）" : "没识别到人"
             updateDebug(d); return
         }
-        d.calib = depthData.cameraCalibrationData == nil ? "none" : "yes"
+        d.calib = depthData.cameraCalibrationData == nil ? "无" : "有"
         let request = VNDetectHumanBodyPose3DRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer,
             depthData: depthData, orientation: .right, options: [:])
@@ -597,19 +597,19 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             do {
                 let meters = try width(handler, depth: depthData)
                 finish(meters, measured: true, time: time)
-                d.pose = "width ok"; d.height = String(format: "%.1f cm", Double(meters * 100))
+                d.pose = "宽度识别到"; d.height = String(format: "%.1f cm", Double(meters * 100))
                 d.samples = "\(samples.count)/5"; updateDebug(d)
             } catch {
                 samples = HeightSamples()
                 publish(error is MissingDepth ? .depth : .frame)
-                d.pose = error is MissingDepth ? "width: no depth" : "width: no pose"
+                d.pose = error is MissingDepth ? "宽度：没深度" : "宽度：没识别到"
                 d.samples = "0/5"; updateDebug(d)
             }
             return
         }
         do { try handler.perform([request]) }
         catch { samples = HeightSamples(); publish(.failure); return }
-        d.pose = request.results?.isEmpty == false ? "person" : "no person"
+        d.pose = request.results?.isEmpty == false ? "识别到人" : "没识别到人"
         guard let pose = request.results?.first,
               let head = try? pose.pointInImage(.topHead),
               let left = try? pose.pointInImage(.leftAnkle),
@@ -619,7 +619,7 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         d.points = String(format: "h %.2f,%.2f  l %.2f,%.2f  r %.2f,%.2f",
                           Double(head.x), Double(head.y), Double(left.x), Double(left.y),
                           Double(right.x), Double(right.y))
-        d.estimate = pose.heightEstimation == .measured ? "measured" : "notMeasured"
+        d.estimate = pose.heightEstimation == .measured ? "实测" : "没测到"
         d.height = String(format: "%.1f cm", Double(pose.bodyHeight * 100))
         let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: VNPoint) -> Bool in
             point.x > 0 && point.x < 1 && point.y > 0.01 && point.y < 0.995
