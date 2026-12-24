@@ -437,78 +437,150 @@ private struct ARMeasureMenuView: View {
     }
 }
 
-// MARK: - 水平仪（构建 31）
+// MARK: - 水平仪（构建 68，仿苹果原生）
 
-/// 水平仪：陀螺仪读重力方向，显示手机横滚角；|角度| < 1° 时变绿。
-/// 只量横滚（顶边相对水平面的倾斜），保持简单。
+/// 苹果式水平仪：竖握是液面（液面始终保持水平，手机斜多少液面反斜多少），
+/// 平放是两滴液体，越平越靠近、合并成圆；0° 全屏变绿。
+/// 重力向量 60Hz 采样 + 指数平滑，液面/水滴带弹簧感，不跳帧。
 private final class LevelModel: ObservableObject {
-    @Published private(set) var tiltDegrees: Double = 0
-    @Published private(set) var isLevel: Bool = false
+    @Published private(set) var g = SIMD3<Double>(0, -1, 0) // 平滑后的重力
     private let motion = CMMotionManager()
+    private var seeded = false
 
-    /// 气泡横向偏移（pt）：顶边往右斜，气泡往左跑。
-    var bubbleOffset: CGFloat {
-        min(85, max(-85, CGFloat(tiltDegrees) * 3))
+    /// 平放程度 0=竖握 1=平放
+    var flatness: Double {
+        let z = abs(g.z)
+        return min(1, max(0, (z - 0.45) / 0.35))
     }
-
-    var degreesText: String {
-        String(format: "%.1f°", abs(tiltDegrees))
-    }
+    /// 竖握横滚角（度）
+    var roll: Double { atan2(g.x, -g.y) * 180 / .pi }
+    /// 平放总倾角（度）
+    var flatTilt: Double { acos(min(1, abs(g.z))) * 180 / .pi }
+    var angle: Double { flatness > 0.5 ? flatTilt : roll }
+    var isLevel: Bool { abs(angle) < 0.5 }
 
     func start() {
         guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
-        motion.deviceMotionUpdateInterval = 1.0 / 20.0
+        motion.deviceMotionUpdateInterval = 1.0 / 60.0
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
-            guard let gravity = data?.gravity else { return }
-            let tilt = atan2(gravity.x, -gravity.y) * 180 / .pi
-            self?.tiltDegrees = tilt
-            self?.isLevel = abs(tilt) < 1.0
+            guard let self, let gr = data?.gravity else { return }
+            let raw = SIMD3<Double>(gr.x, gr.y, gr.z)
+            if !self.seeded { self.g = raw; self.seeded = true; return }
+            // 指数平滑：跟手又不抖，液态感
+            self.g += (raw - self.g) * 0.22
         }
     }
-
-    func stop() {
-        motion.stopDeviceMotionUpdates()
-    }
+    func stop() { motion.stopDeviceMotionUpdates() }
 }
 
 struct LevelView: View {
     @StateObject private var level = LevelModel()
 
     var body: some View {
-        VStack(spacing: 32) {
-            Spacer()
+        GeometryReader { geo in
             ZStack {
-                Circle()
-                    .stroke(.white.opacity(0.7), lineWidth: 2)
-                    .frame(width: 200, height: 200)
-                Rectangle()
-                    .fill(.white.opacity(0.3))
-                    .frame(width: 200, height: 1)
-                Rectangle()
-                    .fill(.white.opacity(0.3))
-                    .frame(width: 1, height: 200)
-                Circle()
-                    .fill(level.isLevel ? .green : .white)
-                    .frame(width: 28, height: 28)
-                    .offset(x: level.bubbleOffset, y: 0)
+                (level.isLevel ? Color.green : Color.black).ignoresSafeArea()
+                    .animation(.easeOut(duration: 0.25), value: level.isLevel)
+                Canvas { ctx, size in draw(ctx, size) }
+                    .ignoresSafeArea()
+                Text("\(Int(level.angle.rounded()))°")
+                    .font(.system(size: 64, weight: .light))
+                    .foregroundStyle(.white)
+                    .rotationEffect(.degrees(level.flatness > 0.5 ? 0 : -level.roll))
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
             }
-            VStack(spacing: 8) {
-                Text(level.degreesText)
-                    .font(.system(size: 48, weight: .bold))
-                    .foregroundStyle(level.isLevel ? .green : .white)
-                Text(LocalizedStringKey(level.isLevel ? "Level" : "Keep the top edge horizontal"))
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white.opacity(0.7))
-            }
-            Spacer()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.ignoresSafeArea())
         .navigationTitle("Level")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .onAppear { level.start() }
         .onDisappear { level.stop() }
+    }
+
+    private func draw(_ ctx: GraphicsContext, _ size: CGSize) {
+        let c = CGPoint(x: size.width / 2, y: size.height / 2)
+        // 网格
+        var grid = Path()
+        let step: CGFloat = 72
+        var x = c.x.truncatingRemainder(dividingBy: step)
+        while x < size.width { grid.move(to: CGPoint(x: x, y: 0)); grid.addLine(to: CGPoint(x: x, y: size.height)); x += step }
+        var y = c.y.truncatingRemainder(dividingBy: step)
+        while y < size.height { grid.move(to: CGPoint(x: 0, y: y)); grid.addLine(to: CGPoint(x: size.width, y: y)); y += step }
+        ctx.stroke(grid, with: .color(.white.opacity(level.isLevel ? 0.12 : 0.07)), lineWidth: 1)
+
+        let flat = level.flatness
+        if flat < 0.98 { drawLiquid(ctx, size, c, alpha: 1 - flat) }
+        if flat > 0.02 { drawDroplets(ctx, size, c, alpha: flat) }
+    }
+
+    /// 竖握液面：液面线过中心、与真实水平面平行，线下是液体。
+    private func drawLiquid(_ ctx: GraphicsContext, _ size: CGSize, _ c: CGPoint, alpha: Double) {
+        let a = -level.roll * .pi / 180
+        let dir = CGPoint(x: cos(a), y: sin(a))
+        let n = CGPoint(x: -dir.y, y: dir.x) // 指向液体一侧（下方）
+        let L = hypot(size.width, size.height)
+        let p1 = CGPoint(x: c.x - dir.x * L, y: c.y - dir.y * L)
+        let p2 = CGPoint(x: c.x + dir.x * L, y: c.y + dir.y * L)
+        var liquid = Path()
+        liquid.move(to: p1); liquid.addLine(to: p2)
+        liquid.addLine(to: CGPoint(x: p2.x + n.x * L, y: p2.y + n.y * L))
+        liquid.addLine(to: CGPoint(x: p1.x + n.x * L, y: p1.y + n.y * L))
+        liquid.closeSubpath()
+        let base: Color = level.isLevel ? .green : Color(white: 0.13)
+        ctx.fill(liquid, with: .linearGradient(
+            Gradient(colors: [base.opacity(0.95 * alpha), base.opacity(0.55 * alpha)]),
+            startPoint: c, endPoint: CGPoint(x: c.x + n.x * 300, y: c.y + n.y * 300)))
+        // 液面高光线
+        var surface = Path(); surface.move(to: p1); surface.addLine(to: p2)
+        ctx.stroke(surface, with: .color(.white.opacity(0.55 * alpha)), lineWidth: 1.5)
+        // 两侧固定刻度
+        for sx in [CGFloat(48), size.width - 48] {
+            var tick = Path()
+            tick.move(to: CGPoint(x: sx - 16, y: c.y)); tick.addLine(to: CGPoint(x: sx + 16, y: c.y))
+            ctx.stroke(tick, with: .color(.white.opacity(0.9 * alpha)), lineWidth: 2.5)
+        }
+    }
+
+    /// 平放两滴：倾斜方向决定两滴分离方向，越平越合并；液态玻璃质感。
+    private func drawDroplets(_ ctx: GraphicsContext, _ size: CGSize, _ c: CGPoint, alpha: Double) {
+        let tilt = level.flatTilt
+        let sep = min(340, tilt * 14) // 分离距离
+        let mag = max(0.0001, hypot(level.g.x, level.g.y))
+        let ux = level.g.x / mag, uy = -level.g.y / mag
+        let r: CGFloat = 118
+        let c1 = CGPoint(x: c.x + ux * sep / 2, y: c.y + uy * sep / 2)
+        let c2 = CGPoint(x: c.x - ux * sep / 2, y: c.y - uy * sep / 2)
+        // 合并桥：两滴靠近时画液态连接（metaball 近似）
+        if sep < r * 2.2 && sep > 1 {
+            let w = r * sqrt(max(0, 1 - pow(sep / (r * 2.2), 2))) * 0.92
+            let px = -uy, py = ux
+            var bridge = Path()
+            bridge.move(to: CGPoint(x: c1.x + px * w, y: c1.y + py * w))
+            bridge.addQuadCurve(to: CGPoint(x: c2.x + px * w, y: c2.y + py * w),
+                                control: CGPoint(x: c.x + px * w * 0.55, y: c.y + py * w * 0.55))
+            bridge.addLine(to: CGPoint(x: c2.x - px * w, y: c2.y - py * w))
+            bridge.addQuadCurve(to: CGPoint(x: c1.x - px * w, y: c1.y - py * w),
+                                control: CGPoint(x: c.x - px * w * 0.55, y: c.y - py * w * 0.55))
+            bridge.closeSubpath()
+            ctx.fill(bridge, with: .color(dropletColor(alpha)))
+        }
+        for center in [c1, c2] {
+            let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+            ctx.fill(Path(ellipseIn: rect), with: .radialGradient(
+                Gradient(colors: [dropletColor(alpha, light: true), dropletColor(alpha)]),
+                center: CGPoint(x: center.x - r * 0.35, y: center.y - r * 0.4),
+                startRadius: 0, endRadius: r * 1.5))
+            // 边缘高光
+            ctx.stroke(Path(ellipseIn: rect), with: .color(.white.opacity(0.28 * alpha)), lineWidth: 1.2)
+            // 顶部反光
+            let hl = CGRect(x: center.x - r * 0.55, y: center.y - r * 0.82, width: r * 1.1, height: r * 0.42)
+            ctx.stroke(Path(ellipseIn: hl), with: .color(.white.opacity(0.10 * alpha)), lineWidth: 6)
+        }
+    }
+
+    private func dropletColor(_ alpha: Double, light: Bool = false) -> Color {
+        if level.isLevel { return (light ? Color(red: 0.45, green: 1, blue: 0.55) : .green).opacity(alpha) }
+        return Color(white: light ? 0.30 : 0.16).opacity(alpha)
     }
 }
 
