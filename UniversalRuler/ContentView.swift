@@ -1387,13 +1387,13 @@ private func discEntity(color: UIColor, radius: Float = 0.35) -> ModelEntity {
     e.scale = SIMD3<Float>(1, 0.02, 1)
     return e
 }
-private func dotEntity(color: UIColor = .yellow) -> ModelEntity {
+private func dotEntity(color: UIColor = .white) -> ModelEntity {
     ModelEntity(mesh: .generateSphere(radius: 0.015), materials: [SimpleMaterial(color: color, isMetallic: false)])
 }
 private func lineEntity(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: UIColor = .yellow) -> ModelEntity? {
     let len = simd_distance(a, b)
     guard len > 0.001 else { return nil }
-    let e = ModelEntity(mesh: .generateBox(width: 0.008, height: 0.008, depth: len),
+    let e = ModelEntity(mesh: .generateBox(width: 0.004, height: 0.004, depth: len),
                         materials: [SimpleMaterial(color: color, isMetallic: false)])
     e.position = (a + b) / 2
     e.look(at: b, from: (a + b) / 2, relativeTo: nil)
@@ -1418,7 +1418,7 @@ private final class AimEngine: NSObject, ARSessionDelegate {
         let anchor = AnchorEntity(world: .zero)
         view.scene.addAnchor(anchor)
         self.anchor = anchor
-        let dot = discEntity(color: UIColor.white.withAlphaComponent(0.85), radius: 0.06)
+        let dot = dotEntity(color: .white)
         dot.isEnabled = false
         anchor.addChild(dot)
         aimDot = dot
