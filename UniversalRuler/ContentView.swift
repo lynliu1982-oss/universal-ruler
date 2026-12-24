@@ -70,6 +70,9 @@ struct ContentView: View {
                             tool("轮廓测身高", detail: "轮廓头顶脚底实测", image: "HeightTool") {
                                 ContourHeightView().toolbar(.visible, for: .navigationBar)
                             }
+                            tool("手动测身高", detail: "点地面拉圆盘到头顶", image: "HeightTool") {
+                                ManualHeightView().toolbar(.visible, for: .navigationBar)
+                            }
                         }
                         NavigationLink {
                             LevelView().toolbar(.visible, for: .navigationBar)
@@ -1368,4 +1371,86 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
             }
         }
     }
+}
+
+// MARK: - 手动测身高（构建 97）：点地面定圆盘，往上拉圆盘到头顶
+import ARKit
+import RealityKit
+
+struct ManualHeightView: View {
+    @State private var height: Double = 1.7
+    @State private var placed = false
+    @State private var generation = 0
+    var body: some View {
+        ZStack {
+            ManualHeightAR(height: $height, placed: $placed).id(generation).ignoresSafeArea()
+            VStack {
+                Spacer()
+                VStack(spacing: 10) {
+                    Text(placed ? String(format: "%.0f cm", height * 100) : "点被测人脚边的地面")
+                        .font(.largeTitle.bold())
+                    if placed {
+                        Text("往上拉圆盘，直到盘面与头顶相平")
+                        Slider(value: $height, in: 0.3...2.3)
+                        Button("重新定地面") { placed = false; generation += 1 }
+                            .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                    }
+                }
+                .multilineTextAlignment(.center).foregroundStyle(.white)
+                .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+                .padding()
+            }
+        }
+        .navigationTitle("手动测身高").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ManualHeightAR: UIViewRepresentable {
+    @Binding var height: Double
+    @Binding var placed: Bool
+    func makeCoordinator() -> ManualHeightCoordinator { ManualHeightCoordinator(height: $height, placed: $placed) }
+    func makeUIView(context: Context) -> ARView {
+        let view = ARView(frame: .zero)
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        view.session.run(config)
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(ManualHeightCoordinator.tapped(_:)))
+        view.addGestureRecognizer(tap)
+        context.coordinator.arView = view
+        return view
+    }
+    func updateUIView(_ view: ARView, context: Context) { context.coordinator.updateHeight() }
+    static func dismantleUIView(_ view: ARView, coordinator: ManualHeightCoordinator) { view.session.pause() }
+}
+
+private final class ManualHeightCoordinator: NSObject {
+    @Binding var height: Double
+    @Binding var placed: Bool
+    weak var arView: ARView?
+    private var anchor: AnchorEntity?
+    private var topDisc: ModelEntity?
+    init(height: Binding<Double>, placed: Binding<Bool>) {
+        _height = height; _placed = placed
+    }
+    @objc func tapped(_ gesture: UITapGestureRecognizer) {
+        guard let arView, !placed else { return }
+        let point = gesture.location(in: arView)
+        guard let hit = arView.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal).first
+                ?? arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else { return }
+        let anchor = AnchorEntity(world: hit.worldTransform)
+        let ground = ModelEntity(mesh: .generateCylinder(height: 0.01, radius: 0.45),
+                                 materials: [SimpleMaterial(color: UIColor.yellow.withAlphaComponent(0.35), isMetallic: false)])
+        anchor.addChild(ground)
+        let top = ModelEntity(mesh: .generateCylinder(height: 0.01, radius: 0.45),
+                              materials: [SimpleMaterial(color: UIColor.cyan.withAlphaComponent(0.35), isMetallic: false)])
+        top.position.y = Float(height)
+        anchor.addChild(top)
+        arView.scene.addAnchor(anchor)
+        self.anchor = anchor; self.topDisc = top
+        placed = true
+    }
+    func updateHeight() { topDisc?.position.y = Float(height) }
 }
