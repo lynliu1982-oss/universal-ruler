@@ -376,6 +376,36 @@ private struct HeightMeasureView: View {
             .overlay(alignment: .topLeading) {
                 debugPanel.padding(.top, 58).padding(.leading, 8) // 常显（构建 65）：认不出时能看到卡在哪
             }
+            .overlay {
+                // 开发者模式才标出测的标的物（构建 71）：关节点+连线+名称
+                if developerMode {
+                    Canvas { ctx, size in
+                        func pt(_ m: HeightDebug.Mark) -> CGPoint {
+                            // 画面 720x1280 竖版、预览铺满裁切的坐标换算
+                            let iw: CGFloat = 720, ih: CGFloat = 1280
+                            let scale = max(size.width / iw, size.height / ih)
+                            let ox = (size.width - iw * scale) / 2, oy = (size.height - ih * scale) / 2
+                            return CGPoint(x: ox + CGFloat(m.x) * iw * scale,
+                                           y: oy + CGFloat(1 - m.y) * ih * scale)
+                        }
+                        let byName = Dictionary(uniqueKeysWithValues: debug.marks.map { ($0.name, pt($0)) })
+                        for (a, b) in [("头","左肩"),("头","右肩"),("左肩","右肩"),("左肩","左髋"),("右肩","右髋"),("左髋","右髋"),("左髋","左脚"),("右髋","右脚")] {
+                            guard let pa = byName[a], let pb = byName[b] else { continue }
+                            var line = Path(); line.move(to: pa); line.addLine(to: pb)
+                            ctx.stroke(line, with: .color(.yellow.opacity(0.85)), lineWidth: 2)
+                        }
+                        for m in debug.marks {
+                            let p = pt(m)
+                            ctx.fill(Path(ellipseIn: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)),
+                                     with: .color(.red))
+                            ctx.draw(Text(m.name).font(.system(size: 12, weight: .bold)).foregroundStyle(.yellow),
+                                     at: CGPoint(x: p.x + 22, y: p.y))
+                        }
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
+            }
 
         }
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -426,6 +456,8 @@ private struct HeightDebug: Equatable {
     var device = "-"
     var calib = "-"
     var spread = "-"
+    var marks: [Mark] = []
+    struct Mark: Equatable { var name: String; var x: Double; var y: Double }
 }
 
 private final class HeightPreview: UIView {
@@ -615,6 +647,15 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
               let left = try? pose.pointInImage(.leftAnkle),
               let right = try? pose.pointInImage(.rightAnkle) else {
             samples = HeightSamples(); publish(.frame); updateDebug(d); return
+        }
+        d.marks = [("头", head), ("左脚", left), ("右脚", right)].map {
+            HeightDebug.Mark(name: $0.0, x: Double($0.1.x), y: Double($0.1.y))
+        }
+        if let ls = try? pose.pointInImage(.leftShoulder), let rs = try? pose.pointInImage(.rightShoulder),
+           let lh = try? pose.pointInImage(.leftHip), let rh = try? pose.pointInImage(.rightHip) {
+            d.marks += [("左肩", ls), ("右肩", rs), ("左髋", lh), ("右髋", rh)].map {
+                HeightDebug.Mark(name: $0.0, x: Double($0.1.x), y: Double($0.1.y))
+            }
         }
         d.points = String(format: "h %.2f,%.2f  l %.2f,%.2f  r %.2f,%.2f",
                           Double(head.x), Double(head.y), Double(left.x), Double(left.y),
