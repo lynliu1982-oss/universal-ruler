@@ -419,7 +419,7 @@ private struct HeightMeasureView: View {
             Text("状态 \(debug.state)")
             Text("认人 \(debug.pose)")
             Text("头脚位置 \(debug.points)")
-            Text("深度 \(debug.estimate)  身高 \(debug.height)")
+            Text("深度 \(debug.estimate)  中位数 \(debug.height)")
             Text("采样 \(debug.samples)")
             Text("波动 \(debug.spread) 厘米（窗口内）")
         }
@@ -670,6 +670,11 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         finish(pose.bodyHeight, measured: measured, time: time)
         d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
         d.spread = String(format: "%.1f", Double(samples.spread * 100))
+        // 身高显示中位数（构建 73）：与判定同一组数据，不显示最后一帧
+        if samples.count == 5 {
+            let sorted = samples.values.sorted()
+            d.height = String(format: "%.1f cm", Double(sorted[2] * 100))
+        }
         updateDebug(d) // 锁定后 captureOutput 直接返回，指标定格在这组数据
     }
 
