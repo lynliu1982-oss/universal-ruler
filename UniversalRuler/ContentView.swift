@@ -1376,205 +1376,261 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
     }
 }
 
-// MARK: - 手动测身高（构建 97）：点地面定圆盘，往上拉圆盘到头顶
+
+// MARK: - 手动测身高 / 测物体（构建 103）：AR 尺式瞄点 + 大加号定点
 import ARKit
 import RealityKit
 
-struct ManualHeightView: View {
-    @State private var height: Double = 0
-    @State private var placed = false
-    @State private var generation = 0
+private func discEntity(color: UIColor, radius: Float = 0.45) -> ModelEntity {
+    ModelEntity(mesh: .generateBox(width: radius * 2, height: 0.01, depth: radius * 2, cornerRadius: radius),
+                materials: [SimpleMaterial(color: color, isMetallic: false)])
+}
+private func dotEntity(color: UIColor = .yellow) -> ModelEntity {
+    ModelEntity(mesh: .generateSphere(radius: 0.015), materials: [SimpleMaterial(color: color, isMetallic: false)])
+}
+private func lineEntity(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: UIColor = .yellow) -> ModelEntity? {
+    let len = simd_distance(a, b)
+    guard len > 0.001 else { return nil }
+    let e = ModelEntity(mesh: .generateBox(width: 0.008, height: 0.008, depth: len),
+                        materials: [SimpleMaterial(color: color, isMetallic: false)])
+    e.position = (a + b) / 2
+    e.look(at: b, from: (a + b) / 2, relativeTo: nil)
+    return e
+}
+
+/// 瞄点引擎：每帧中心射线找落点，描点圆盘贴在落点上（跟 AR 尺一样）
+private final class AimEngine: NSObject, ARSessionDelegate {
+    weak var arView: ARView?
+    var onAim: ((SIMD3<Float>?) -> Void)?
+    private var aimDot: ModelEntity?
+    private var anchor: AnchorEntity?
+    func start(_ view: ARView) {
+        arView = view
+        view.session.delegate = self
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal, .vertical]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
+        view.session.run(config)
+        let anchor = AnchorEntity(world: .zero)
+        view.scene.addAnchor(anchor)
+        self.anchor = anchor
+        let dot = discEntity(color: UIColor.white.withAlphaComponent(0.85), radius: 0.06)
+        dot.isEnabled = false
+        anchor.addChild(dot)
+        aimDot = dot
+    }
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard let arView else { return }
+        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+        let hit = arView.raycast(from: center, allowing: .existingPlaneGeometry, alignment: .any).first
+            ?? arView.raycast(from: center, allowing: .estimatedPlane, alignment: .any).first
+        if let hit {
+            let p = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
+            aimDot?.position = p
+            aimDot?.isEnabled = true
+            onAim?(p)
+        } else {
+            aimDot?.isEnabled = false
+            onAim?(nil)
+        }
+    }
+    func add(_ entity: Entity) { anchor?.addChild(entity) }
+    func clear() {
+        anchor?.children.forEach { if $0 !== aimDot { $0.removeFromParent() } }
+    }
+}
+
+private struct AimARView: UIViewRepresentable {
+    let engine: AimEngine
+    func makeUIView(context: Context) -> ARView {
+        let view = ARView(frame: .zero)
+        engine.start(view)
+        return view
+    }
+    func updateUIView(_ view: ARView, context: Context) {}
+    static func dismantleUIView(_ view: ARView, coordinator: ()) { view.session.pause() }
+}
+
+private struct AimOverlay: View {
     var body: some View {
         ZStack {
-            ManualHeightAR(height: $height, placed: $placed).id(generation).ignoresSafeArea()
+            Circle().stroke(.white, lineWidth: 2).frame(width: 72, height: 72)
+            Circle().fill(.white).frame(width: 8, height: 8)
+        }.allowsHitTesting(false)
+    }
+}
+private struct PlusButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "plus").font(.system(size: 34, weight: .bold))
+                .foregroundStyle(.black).frame(width: 84, height: 84)
+                .background(.yellow, in: Circle())
+        }
+    }
+}
+
+struct ManualHeightView: View {
+    @StateObject private var model = ManualHeightModel()
+    var body: some View {
+        ZStack {
+            AimARView(engine: model.engine).ignoresSafeArea()
+            AimOverlay()
             VStack {
+                Text(model.prompt).font(.headline).foregroundStyle(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.black.opacity(0.65), in: Capsule()).padding(.top, 12)
                 Spacer()
-                VStack(spacing: 10) {
-                    Text(placed ? String(format: "%.0f cm", height * 100) : "点被测人脚边的地面")
-                        .font(.largeTitle.bold())
-                    if placed {
-                        Text("往上拉圆盘，直到盘面与头顶相平")
-                        Slider(value: $height, in: 0...2.3)
-                        Button("重新定地面") { placed = false; generation += 1 }
-                            .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
-                    }
+                if let h = model.result {
+                    Text(String(format: "身高 %.0f cm", h * 100)).font(.largeTitle.bold()).foregroundStyle(.white)
+                        .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+                } else if model.ground != nil {
+                    Text(String(format: "%.0f cm", model.liveHeight * 100)).font(.largeTitle.bold()).foregroundStyle(.white)
+                        .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
                 }
-                .multilineTextAlignment(.center).foregroundStyle(.white)
-                .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
-                .padding()
+                HStack(spacing: 24) {
+                    Button("重测") { model.reset() }
+                        .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                    PlusButton { model.confirm() }
+                    Color.clear.frame(width: 60)
+                }.padding(.bottom, 28)
             }
         }
         .navigationTitle("手动测身高").navigationBarTitleDisplayMode(.inline)
     }
 }
 
-private struct ManualHeightAR: UIViewRepresentable {
-    @Binding var height: Double
-    @Binding var placed: Bool
-    func makeCoordinator() -> ManualHeightCoordinator { ManualHeightCoordinator(height: $height, placed: $placed) }
-    func makeUIView(context: Context) -> ARView {
-        let view = ARView(frame: .zero)
-        let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.horizontal]
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-            config.sceneReconstruction = .mesh
+@MainActor private final class ManualHeightModel: ObservableObject {
+    let engine = AimEngine()
+    @Published var ground: SIMD3<Float>? = nil
+    @Published var liveHeight: Double = 0
+    @Published var result: Double? = nil
+    private var aim: SIMD3<Float>? = nil
+    private var topDisc: ModelEntity? = nil
+    var prompt: String {
+        if result != nil { return "测完了，点重测再来" }
+        if ground == nil { return "瞄准被测人脚边的地面，点加号" }
+        return "抬手机让圆盘升到头顶相平，点加号"
+    }
+    init() {
+        engine.onAim = { [weak self] p in
+            Task { @MainActor in self?.aimUpdated(p) }
         }
-        view.session.run(config)
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(ManualHeightCoordinator.tapped(_:)))
-        view.addGestureRecognizer(tap)
-        context.coordinator.arView = view
-        return view
     }
-    func updateUIView(_ view: ARView, context: Context) { context.coordinator.updateHeight() }
-    static func dismantleUIView(_ view: ARView, coordinator: ManualHeightCoordinator) { view.session.pause() }
+    private func aimUpdated(_ p: SIMD3<Float>?) {
+        aim = p
+        guard let ground, result == nil, let p else { return }
+        // 升降盘只取瞄点高度，横向锁在地面盘正上方，垂直穿过身体
+        let h = max(0, Double(p.y - ground.y))
+        liveHeight = h
+        topDisc?.position = SIMD3<Float>(ground.x, ground.y + Float(h), ground.z)
+    }
+    func confirm() {
+        if result != nil { return }
+        guard let aim else { return }
+        if ground == nil {
+            ground = aim
+            let g = discEntity(color: UIColor.yellow.withAlphaComponent(0.4))
+            g.position = aim
+            engine.add(g)
+            let t = discEntity(color: UIColor.cyan.withAlphaComponent(0.4))
+            t.position = aim
+            engine.add(t)
+            topDisc = t
+            liveHeight = 0
+        } else {
+            result = liveHeight
+        }
+    }
+    func reset() {
+        engine.clear()
+        ground = nil; result = nil; liveHeight = 0; topDisc = nil
+    }
 }
 
-private final class ManualHeightCoordinator: NSObject {
-    @Binding var height: Double
-    @Binding var placed: Bool
-    weak var arView: ARView?
-    private var anchor: AnchorEntity?
-    private var topDisc: ModelEntity?
-    init(height: Binding<Double>, placed: Binding<Bool>) {
-        _height = height; _placed = placed
-    }
-    @objc func tapped(_ gesture: UITapGestureRecognizer) {
-        guard let arView, !placed else { return }
-        let point = gesture.location(in: arView)
-        guard let hit = arView.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal).first
-                ?? arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else { return }
-        let anchor = AnchorEntity(world: hit.worldTransform)
-        let ground = ModelEntity(mesh: .generateBox(width: 0.9, height: 0.01, depth: 0.9, cornerRadius: 0.45),
-                                 materials: [SimpleMaterial(color: UIColor.yellow.withAlphaComponent(0.35), isMetallic: false)])
-        anchor.addChild(ground)
-        let top = ModelEntity(mesh: .generateBox(width: 0.9, height: 0.01, depth: 0.9, cornerRadius: 0.45),
-                              materials: [SimpleMaterial(color: UIColor.cyan.withAlphaComponent(0.35), isMetallic: false)])
-        top.position.y = Float(height)
-        anchor.addChild(top)
-        arView.scene.addAnchor(anchor)
-        self.anchor = anchor; self.topDisc = top
-        placed = true
-    }
-    func updateHeight() { topDisc?.position.y = Float(height) }
-}
-
-// MARK: - 测物体（构建 99）：地面点 4 点成矩形，往上拉高度
 struct ObjectMeasureView: View {
-    @State private var height: Double = 0.75
-    @State private var points = 0
-    @State private var dims: (Double, Double)? = nil
-    @State private var generation = 0
-    @State private var closeSignal = 0
+    @StateObject private var model = ObjectMeasureModel()
     var body: some View {
         ZStack {
-            ObjectMeasureAR(height: $height, points: $points, dims: $dims, closeSignal: closeSignal).id(generation).ignoresSafeArea()
+            AimARView(engine: model.engine).ignoresSafeArea()
+            AimOverlay()
             VStack {
+                Text(model.prompt).font(.headline).foregroundStyle(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.black.opacity(0.65), in: Capsule()).padding(.top, 12)
                 Spacer()
-                VStack(spacing: 10) {
-                    if dims == nil {
-                        Text("依次点底面各角（已点 \(points) 个），点完按闭合").font(.title3.bold())
-                        if points >= 3 {
-                            Button("闭合底面") { closeSignal += 1 }
-                                .buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black)
-                        }
-                    } else if let dims {
-                        Text(String(format: "长 %.0f  宽 %.0f  高 %.0f cm", dims.0 * 100, dims.1 * 100, height * 100))
-                            .font(.title2.bold())
-                        Slider(value: $height, in: -3...3)
-                        Text("往上拉顶面，往下拉底面")
-                    }
-                    Button("重新测量") { points = 0; dims = nil; closeSignal = 0; generation += 1 }
-                        .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                if let dims = model.dims {
+                    Text(String(format: "长 %.0f  宽 %.0f  高 %.0f cm", dims.0 * 100, dims.1 * 100, model.liveHeight * 100))
+                        .font(.title2.bold()).foregroundStyle(.white)
+                        .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
                 }
-                .multilineTextAlignment(.center).foregroundStyle(.white)
-                .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
-                .padding()
+                HStack(spacing: 24) {
+                    Button("重测") { model.reset() }
+                        .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                    PlusButton { model.confirm() }
+                    if model.corners.count >= 3 && !model.closed {
+                        Button("闭合") { model.close() }
+                            .buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black)
+                    } else {
+                        Color.clear.frame(width: 60)
+                    }
+                }.padding(.bottom, 28)
             }
         }
         .navigationTitle("测物体").navigationBarTitleDisplayMode(.inline)
     }
 }
 
-private struct ObjectMeasureAR: UIViewRepresentable {
-    @Binding var height: Double
-    @Binding var points: Int
-    @Binding var dims: (Double, Double)?
-    let closeSignal: Int
-    func makeCoordinator() -> ObjectMeasureCoordinator { ObjectMeasureCoordinator(height: $height, points: $points, dims: $dims) }
-    func makeUIView(context: Context) -> ARView {
-        let view = ARView(frame: .zero)
-        let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.horizontal]
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
-        view.session.run(config)
-        view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(ObjectMeasureCoordinator.tapped(_:))))
-        context.coordinator.arView = view
-        return view
+@MainActor private final class ObjectMeasureModel: ObservableObject {
+    let engine = AimEngine()
+    @Published var corners: [SIMD3<Float>] = []
+    @Published var closed = false
+    @Published var dims: (Double, Double)? = nil
+    @Published var liveHeight: Double = 0
+    private var aim: SIMD3<Float>? = nil
+    private var topGroup: Entity? = nil
+    var prompt: String {
+        if !closed { return "瞄准底面第 \(corners.count + 1) 个角，点加号（走动依次点）" }
+        return "抬/降手机让顶面与物体顶相平，点加号定高"
     }
-    func updateUIView(_ view: ARView, context: Context) { context.coordinator.closeSignal = closeSignal; context.coordinator.rebuild() }
-    static func dismantleUIView(_ view: ARView, coordinator: ObjectMeasureCoordinator) { view.session.pause() }
-}
-
-private final class ObjectMeasureCoordinator: NSObject {
-    @Binding var height: Double
-    @Binding var points: Int
-    @Binding var dims: (Double, Double)?
-    weak var arView: ARView?
-    private var corners: [SIMD3<Float>] = []
-    private var anchor: AnchorEntity?
-    var closeSignal = 0
-    private var closed = false
-    init(height: Binding<Double>, points: Binding<Int>, dims: Binding<(Double, Double)?>) {
-        _height = height; _points = points; _dims = dims
+    init() {
+        engine.onAim = { [weak self] p in
+            Task { @MainActor in self?.aimUpdated(p) }
+        }
     }
-    @objc func tapped(_ gesture: UITapGestureRecognizer) {
-        guard let arView, !closed else { return }
-        let point = gesture.location(in: arView)
-        guard let hit = arView.raycast(from: point, allowing: .existingPlaneGeometry, alignment: .horizontal).first
-                ?? arView.raycast(from: point, allowing: .estimatedPlane, alignment: .horizontal).first else { return }
-        let p = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
-        corners.append(p)
-        points = corners.count
-        rebuild()
+    private func aimUpdated(_ p: SIMD3<Float>?) {
+        aim = p
+        guard closed, let p, let base = corners.first else { return }
+        let h = Double(p.y - base.y)
+        liveHeight = abs(h)
+        topGroup?.position.y = Float(h)
     }
-    func rebuild() {
-        guard let arView else { return }
-        if closeSignal > 0, !closed, corners.count >= 3 {
-            closed = true
-            let xs = corners.map { $0.x }, zs = corners.map { $0.z }
-            dims = (Double((xs.max() ?? 0) - (xs.min() ?? 0)), Double((zs.max() ?? 0) - (zs.min() ?? 0)))
+    func confirm() {
+        guard let aim else { return }
+        if !closed {
+            if let last = corners.last, let line = lineEntity(last, aim) { engine.add(line) }
+            let dot = dotEntity(); dot.position = aim; engine.add(dot)
+            corners.append(aim)
         }
-        anchor?.removeFromParent()
-        guard !corners.isEmpty else { return }
-        let anchor = AnchorEntity(world: .zero)
-        let mat = SimpleMaterial(color: .yellow, isMetallic: false)
-        func dot(_ p: SIMD3<Float>) {
-            let e = ModelEntity(mesh: .generateSphere(radius: 0.015), materials: [mat])
-            e.position = p; anchor.addChild(e)
+    }
+    func close() {
+        guard corners.count >= 3, !closed else { return }
+        closed = true
+        if let line = lineEntity(corners[corners.count - 1], corners[0]) { engine.add(line) }
+        let xs = corners.map { $0.x }, zs = corners.map { $0.z }
+        dims = (Double((xs.max() ?? 0) - (xs.min() ?? 0)), Double((zs.max() ?? 0) - (zs.min() ?? 0)))
+        let group = Entity()
+        for i in 0..<corners.count {
+            let a = corners[i], b = corners[(i + 1) % corners.count]
+            if let line = lineEntity(a, b, color: .cyan) { group.addChild(line) }
+            let dot = dotEntity(color: .cyan); dot.position = a; group.addChild(dot)
         }
-        func line(_ a: SIMD3<Float>, _ b: SIMD3<Float>) {
-            let mid = (a + b) / 2
-            let len = simd_distance(a, b)
-            guard len > 0.001 else { return }
-            let e = ModelEntity(mesh: .generateBox(width: 0.008, height: 0.008, depth: len), materials: [mat])
-            e.position = mid
-            e.look(at: b, from: mid, relativeTo: nil)
-            anchor.addChild(e)
-        }
-        for p in corners { dot(p) }
-        if corners.count >= 2 {
-            for i in 0..<(corners.count - 1) { line(corners[i], corners[i + 1]) }
-        }
-        if closed {
-            line(corners[corners.count - 1], corners[0])
-            let tops = corners.map { $0 + SIMD3<Float>(0, Float(height), 0) }
-            for i in 0..<corners.count {
-                line(corners[i], tops[i])
-                line(tops[i], tops[(i + 1) % corners.count])
-                dot(tops[i])
-            }
-        }
-        arView.scene.addAnchor(anchor)
-        self.anchor = anchor
+        engine.add(group)
+        topGroup = group
+        liveHeight = 0
+    }
+    func reset() {
+        engine.clear()
+        corners = []; closed = false; dims = nil; liveHeight = 0; topGroup = nil
     }
 }
