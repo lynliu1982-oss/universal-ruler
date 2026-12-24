@@ -1583,12 +1583,7 @@ struct ObjectMeasureView: View {
                     Button("重测") { model.reset() }
                         .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
                     PlusButton { model.confirm() }
-                    if model.corners.count >= 3 && !model.closed {
-                        Button("闭合") { model.close() }
-                            .buttonStyle(.borderedProminent).tint(.green).foregroundStyle(.black)
-                    } else {
-                        Color.clear.frame(width: 60)
-                    }
+                    Color.clear.frame(width: 60)
                 }.padding(.bottom, 28)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1603,10 +1598,13 @@ struct ObjectMeasureView: View {
     @Published var closed = false
     @Published var dims: (Double, Double)? = nil
     @Published var liveHeight: Double = 0
+    @Published var fixed = false
     private var aim: SIMD3<Float>? = nil
     private var topGroup: Entity? = nil
+    private var box: ModelEntity? = nil
     var prompt: String {
-        if !closed { return "瞄准底面第 \(corners.count + 1) 个角，点加号（走动依次点）" }
+        if fixed { return "测完了，点重测再来" }
+        if !closed { return corners.count >= 3 ? "继续点角，瞄回第一个点自动闭合" : "瞄准底面第 \(corners.count + 1) 个角，点加号" }
         return "抬/降手机让顶面与物体顶相平，点加号定高"
     }
     init() {
@@ -1621,17 +1619,27 @@ struct ObjectMeasureView: View {
         let dist = sqrt(dx * dx + dz * dz)
         let horiz = sqrt(engine.cameraDir.x * engine.cameraDir.x + engine.cameraDir.z * engine.cameraDir.z)
         let aimY = horiz > 0.01 ? engine.cameraPos.y + engine.cameraDir.y / horiz * dist : base.y
+        guard !fixed else { return }
         let h = Double(aimY - base.y)
         liveHeight = abs(h)
         topGroup?.position.y = Float(h)
+        if let box, let dims {
+            let xs = corners.map { $0.x }, zs = corners.map { $0.z }
+            box.scale = SIMD3<Float>(Float(dims.0), Float(max(abs(h), 0.001)), Float(dims.1))
+            box.position = SIMD3<Float>(((xs.min() ?? 0) + (xs.max() ?? 0)) / 2, base.y + Float(h) / 2, ((zs.min() ?? 0) + (zs.max() ?? 0)) / 2)
+        }
     }
     func confirm() {
+        if closed { fixed = true; return }
         guard let aim else { return }
-        if !closed {
-            if let last = corners.last, let line = lineEntity(last, aim) { engine.add(line) }
-            let dot = dotEntity(); dot.position = aim; engine.add(dot)
-            corners.append(aim)
+        // 吸附第一个点自动闭合（同 AR 尺吸附逻辑）
+        if corners.count >= 3, let first = corners.first {
+            let d = simd_distance(aim, first)
+            if d < 0.08 { close(); return }
         }
+        if let last = corners.last, let line = lineEntity(last, aim) { engine.add(line) }
+        let dot = dotEntity(); dot.position = aim; engine.add(dot)
+        corners.append(aim)
     }
     func close() {
         guard corners.count >= 3, !closed else { return }
@@ -1647,10 +1655,14 @@ struct ObjectMeasureView: View {
         }
         engine.add(group)
         topGroup = group
+        let b = ModelEntity(mesh: .generateBox(width: 1, height: 1, depth: 1),
+                            materials: [SimpleMaterial(color: UIColor.white.withAlphaComponent(0.25), isMetallic: false)])
+        engine.add(b)
+        box = b
         liveHeight = 0
     }
     func reset() {
         engine.clear()
-        corners = []; closed = false; dims = nil; liveHeight = 0; topGroup = nil
+        corners = []; closed = false; dims = nil; liveHeight = 0; topGroup = nil; box = nil; fixed = false
     }
 }
