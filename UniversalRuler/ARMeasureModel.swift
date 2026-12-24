@@ -2287,6 +2287,7 @@ struct HeightSamples {
     private var readings = [Float]()
     private var last = -Double.infinity
     var count: Int { readings.count }
+    var values: [Float] { readings }
     var spread: Float {
         guard !readings.isEmpty else { return 0 }
         let sorted = readings.sorted()

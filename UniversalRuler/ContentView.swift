@@ -421,9 +421,7 @@ private struct HeightMeasureView: View {
             Text("头脚位置 \(debug.points)")
             Text("深度 \(debug.estimate)  身高 \(debug.height)")
             Text("采样 \(debug.samples)")
-            Text("深度帧 \(debug.depth)  \(debug.fps)  校准 \(debug.calib)")
-            Text("波动 \(debug.spread) 厘米")
-            Text(debug.device)
+            Text("波动 \(debug.spread) 厘米（窗口内）")
         }
         .font(.system(size: 13, weight: .medium, design: .monospaced))
         .foregroundStyle(.green)
@@ -610,7 +608,7 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         d.device = deviceInfo
         d.depth = "正常"
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
-        d.samples = "\(samples.count)/5"
+        d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
         d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
         guard let depthData = latestDepth, time - latestDepthTime <= 0.5 else {
             // 认人和深度解耦（构建 66）：没深度也先认人，反馈不假报没人。
@@ -630,7 +628,7 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
                 let meters = try width(handler, depth: depthData)
                 finish(meters, measured: true, time: time)
                 d.pose = "宽度识别到"; d.height = String(format: "%.1f cm", Double(meters * 100))
-                d.samples = "\(samples.count)/5"; updateDebug(d)
+                d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"; updateDebug(d)
             } catch {
                 samples = HeightSamples()
                 publish(error is MissingDepth ? .depth : .frame)
@@ -670,8 +668,9 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         }
         let measured = pose.heightEstimation == .measured
         finish(pose.bodyHeight, measured: measured, time: time)
-        d.samples = "\(samples.count)/5"
-        updateDebug(d)
+        d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
+        d.spread = String(format: "%.1f", Double(samples.spread * 100))
+        updateDebug(d) // 锁定后 captureOutput 直接返回，指标定格在这组数据
     }
 
     private func finish(_ value: Float, measured: Bool, time: Double) {
