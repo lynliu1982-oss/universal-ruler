@@ -405,7 +405,9 @@ private struct HeightMeasureView: View {
                         let iw: CGFloat = 720, ih: CGFloat = 1280
                         let scale = max(size.width / iw, size.height / ih)
                         let ox = (size.width - iw * scale) / 2, oy = (size.height - ih * scale) / 2
-                        let r = CGRect(x: ox + box.minX * iw * scale,
+                        // 前置预览镜像：框 x 坐标翻转（构建 81）
+                        let bx = frontTest ? 1 - box.maxX : box.minX
+                        let r = CGRect(x: ox + bx * iw * scale,
                                        y: oy + (1 - box.maxY) * ih * scale,
                                        width: box.width * iw * scale,
                                        height: box.height * ih * scale)
