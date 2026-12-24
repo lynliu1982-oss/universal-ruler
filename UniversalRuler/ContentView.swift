@@ -1480,8 +1480,8 @@ struct ObjectMeasureView: View {
                     } else if let dims {
                         Text(String(format: "长 %.0f  宽 %.0f  高 %.0f cm", dims.0 * 100, dims.1 * 100, height * 100))
                             .font(.title2.bold())
-                        Slider(value: $height, in: 0.05...3)
-                        Text("拉高度到物体顶面")
+                        Slider(value: $height, in: -3...3)
+                        Text("往上拉顶面，往下拉底面")
                     }
                     Button("重新测量") { points = 0; dims = nil; closeSignal = 0; generation += 1 }
                         .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
