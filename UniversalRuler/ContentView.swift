@@ -6,7 +6,6 @@ import UIKit
 struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.requestReview) private var requestReview
     @AppStorage("rulerLanguage") private var language = ""
     @AppStorage("developerMode") private var developerMode = false
     @State private var showLanguage = false
@@ -56,21 +55,7 @@ struct ContentView: View {
                                 ObjectMeasureView().toolbar(.visible, for: .navigationBar)
                             }
                         }
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("邀请朋友一起用").font(.title3.bold())
-                            Text("把万能尺分享给朋友，量长度、量身高、测物体都能用。").font(.subheadline).foregroundStyle(.secondary)
-                            HStack(spacing: 12) {
-                                ShareLink(item: URL(string: "https://apps.apple.com/app/id6842782412")!) {
-                                    Label("邀请朋友", systemImage: "person.2.fill")
-                                }.buttonStyle(.borderedProminent)
-                                Button { requestReview() } label: {
-                                    Label("给个好评", systemImage: "star.fill")
-                                }.buttonStyle(.bordered)
-                            }
-                        }
-                        .foregroundStyle(ink).padding(20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 22)))
+                        ReviewCardView()
                         NavigationLink {
                             LevelView().toolbar(.visible, for: .navigationBar)
                         } label: {
@@ -124,6 +109,7 @@ struct ContentView: View {
                 }.environment(\.locale, appLocale)
             }
         }.environment(\.locale, appLocale)
+        .onAppear { ReviewKit.scheduleOnLaunch() }
     }
 
     @ViewBuilder
@@ -2357,5 +2343,130 @@ private final class ObjectMeasureModel: ObservableObject {
         endpointDots = []
         labelOverlays = []
         prismVersion += 1
+    }
+}
+
+
+// 邀请评价卡 + 苹果评分弹框，移植自私有库 app-review-kit（提词器原版）。
+// 卡片进首页显示，点叉只关本次，点进评价页后永久停；
+// 冷启动满 60 秒请求一次系统评分弹窗，实际弹出由苹果控制。
+@MainActor
+enum ReviewKit {
+    private static var bundle: String { Bundle.main.bundleIdentifier ?? "" }
+    private static var openedKey: String { "reviewKit." + bundle + ".opened" }
+    static var opened: Bool { UserDefaults.standard.bool(forKey: openedKey) }
+    private static var dismissed = false
+    private static var scheduled = false
+    private static var due = false
+
+    static var cardVisible: Bool { !bundle.isEmpty && !dismissed && !opened }
+    static func dismiss() { dismissed = true }
+
+    private struct Lookup: Decodable {
+        struct Product: Decodable { let bundleId: String; let trackId: UInt64 }
+        let results: [Product]
+    }
+
+    static func openReview() async -> Bool {
+        guard cardVisible else { return false }
+        var id: UInt64?
+        if let result = try? await AppTransaction.shared,
+           case .verified(let transaction) = result,
+           transaction.bundleID == bundle, let appID = transaction.appID, appID > 0 {
+            id = appID
+        } else {
+            var lookup = URLComponents(string: "https://itunes.apple.com/lookup")
+            lookup?.queryItems = [URLQueryItem(name: "bundleId", value: bundle)]
+            if let url = lookup?.url,
+               let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 8)),
+               let response = try? JSONDecoder().decode(Lookup.self, from: data) {
+                id = response.results.first { $0.bundleId == bundle && $0.trackId > 0 }?.trackId
+            }
+        }
+        guard let id, let url = URL(string: "https://apps.apple.com/app/id\(id)?action=write-review") else { return false }
+        let success = await UIApplication.shared.open(url, options: [:])
+        if success { UserDefaults.standard.set(true, forKey: openedKey); due = false }
+        return success
+    }
+
+    static func scheduleOnLaunch() {
+        guard !bundle.isEmpty, !scheduled, !opened else { return }
+        scheduled = true
+        NotificationCenter.default.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in requestIfDue() }
+        }
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + 60) { due = true; requestIfDue() }
+    }
+
+    private static func requestIfDue() {
+        guard due, !opened else { return }
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: { $0.isKeyWindow }) })
+        else { return }
+        if scene.windows.first(where: { $0.isKeyWindow })?.rootViewController?.presentedViewController != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { requestIfDue() }
+            return
+        }
+        due = false
+        if #available(iOS 18.0, *) { AppStore.requestReview(in: scene) }
+        else { SKStoreReviewController.requestReview(in: scene) }
+    }
+}
+
+private struct ReviewCardView: View {
+    @State private var visible = ReviewKit.cardVisible
+    @State private var busy = false
+    @State private var failed = false
+    private let ink = Color(red: 0.26, green: 0.10, blue: 0.03)
+
+    var body: some View {
+        if visible {
+            ZStack(alignment: .topTrailing) {
+                HStack(spacing: 8) {
+                    Image(systemName: "envelope.fill")
+                        .font(.system(size: 44)).foregroundStyle(Color(red: 0.93, green: 0.62, blue: 0.05))
+                        .frame(width: 84, height: 84)
+                    VStack(spacing: 4) {
+                        Text("您的支持是我的动力").font(.system(size: 16, weight: .bold)).foregroundStyle(ink)
+                        HStack(spacing: 2) {
+                            ForEach(0..<5, id: \.self) { _ in
+                                Image(systemName: "star.fill").font(.system(size: 24))
+                                    .foregroundStyle(Color(red: 1.0, green: 0.69, blue: 0.0))
+                            }
+                        }
+                        Button {
+                            guard !busy else { return }
+                            busy = true; failed = false
+                            Task {
+                                let opened = await ReviewKit.openReview()
+                                busy = false; failed = !opened
+                                if opened { visible = false }
+                            }
+                        } label: {
+                            if busy { ProgressView().tint(ink) }
+                            else { Text("去 App Store 评价") }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 1.0, green: 0.80, blue: 0.13)).foregroundStyle(ink)
+                        if failed {
+                            Text("暂时无法打开评价页，请稍后再试。").font(.system(size: 12)).foregroundStyle(ink)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .padding(.leading, 12).padding(.trailing, 38).padding(.vertical, 12)
+                Button { visible = false; ReviewKit.dismiss() } label: {
+                    Image(systemName: "xmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(ink)
+                        .frame(width: 36, height: 36)
+                }
+            }
+            .background(LinearGradient(colors: [Color(red: 1.0, green: 0.95, blue: 0.82),
+                                                Color(red: 1.0, green: 0.98, blue: 0.94),
+                                                Color(red: 1.0, green: 0.91, blue: 0.73)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color(red: 0.93, green: 0.73, blue: 0.34), lineWidth: 1))
+        }
     }
 }
