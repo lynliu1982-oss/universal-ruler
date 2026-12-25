@@ -6,6 +6,7 @@ import UIKit
 struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.requestReview) private var requestReview
     @AppStorage("rulerLanguage") private var language = ""
     @AppStorage("developerMode") private var developerMode = false
     @State private var showLanguage = false
@@ -55,6 +56,21 @@ struct ContentView: View {
                                 ObjectMeasureView().toolbar(.visible, for: .navigationBar)
                             }
                         }
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("邀请朋友一起用").font(.title3.bold())
+                            Text("把万能尺分享给朋友，量长度、量身高、测物体都能用。").font(.subheadline).foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                ShareLink(item: URL(string: "https://apps.apple.com/app/id6842782412")!) {
+                                    Label("邀请朋友", systemImage: "person.2.fill")
+                                }.buttonStyle(.borderedProminent)
+                                Button { requestReview() } label: {
+                                    Label("给个好评", systemImage: "star.fill")
+                                }.buttonStyle(.bordered)
+                            }
+                        }
+                        .foregroundStyle(ink).padding(20)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 22)))
                         NavigationLink {
                             LevelView().toolbar(.visible, for: .navigationBar)
                         } label: {
@@ -220,6 +236,7 @@ struct ContentView: View {
 // All home tools share the same glass surface.
 private struct HomeToolGlass<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.requestReview) private var requestReview
 
     let shape: S
 
