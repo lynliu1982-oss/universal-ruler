@@ -27,34 +27,12 @@ struct ContentView: View {
                             .padding(.horizontal, 8)
                             .padding(.bottom, 7)
 
-                        NavigationLink {
-                            ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
-
-                        } label: {
-                            Color.clear.aspectRatio(2, contentMode: .fit)
-                                .background { ARHomeAnimation().accessibilityHidden(true) }
-                                .overlay(alignment: .topLeading) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                    Text("AR Ruler").font(.title2.bold()).lineLimit(1)
-                                    Text("Measure with your camera")
-                                        .font(.subheadline).lineLimit(2)
-                                    }.dynamicTypeSize(...DynamicTypeSize.large)
-                                    .minimumScaleFactor(0.65)
-                                    .padding(.horizontal, 12).padding(.top, 8)
-                                    .frame(width: max(1, min(geometry.size.width - 24, 560) * 0.55), alignment: .leading)
-                                    .frame(height: max(1, min(geometry.size.width - 24, 560) * 0.215), alignment: .topLeading)
-                                    .foregroundStyle(Color(red: 0.10, green: 0.26, blue: 0.17))
-                                }
-                            .clipShape(RoundedRectangle(cornerRadius: 22))
-                            .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.78), lineWidth: 1) }
-                            .contentShape(RoundedRectangle(cornerRadius: 22))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(Text("AR Ruler"))
-                        .accessibilityHint(Text("Measure with your camera"))
-
                         LazyVGrid(columns: columns, spacing: 11) {
+                            tool("AR Ruler", detail: "Measure with your camera") {
+                                ARToolPreview()
+                            } destination: {
+                                ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
+                            }
                             tool("Screen Ruler", detail: "Read the on-screen scale", image: "PhoneRuler") {
                                 RulerView()
                             }
@@ -192,18 +170,26 @@ struct ContentView: View {
 
     private func tool<Destination: View>(_ title: LocalizedStringKey, detail: LocalizedStringKey, image: String,
                                         @ViewBuilder destination: () -> Destination) -> some View {
+        tool(title, detail: detail) {
+            if image == "HeightTool" {
+                HStack(spacing: 3) {
+                    Image(systemName: "figure.stand").font(.system(size: 64))
+                    Image(systemName: "arrow.up.and.down").font(.system(size: 42)).foregroundStyle(.orange)
+                }.foregroundStyle(ink)
+            } else {
+                Image(image).resizable().scaledToFit()
+            }
+        } destination: {
+            destination()
+        }
+    }
+
+    private func tool<Artwork: View, Destination: View>(_ title: LocalizedStringKey, detail: LocalizedStringKey,
+                                                       @ViewBuilder artwork: () -> Artwork,
+                                                       @ViewBuilder destination: () -> Destination) -> some View {
         NavigationLink(destination: destination()) {
             VStack(spacing: 7) {
-                Group {
-                    if image == "HeightTool" {
-                        HStack(spacing: 3) {
-                            Image(systemName: "figure.stand").font(.system(size: 64))
-                            Image(systemName: "arrow.up.and.down").font(.system(size: 42)).foregroundStyle(.orange)
-                        }.foregroundStyle(ink)
-                    } else {
-                        Image(image).resizable().scaledToFit()
-                    }
-                }
+                artwork()
                     .frame(maxWidth: .infinity)
                     .frame(height: 114)
                     .padding(.horizontal, 8)
@@ -231,7 +217,7 @@ struct ContentView: View {
     }
 }
 
-// Keep the four secondary tools on one neutral, softly lit glass surface.
+// All home tools share the same glass surface.
 private struct HomeToolGlass<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -274,6 +260,24 @@ private struct HomeToolGlass<S: InsettableShape>: ViewModifier {
                         .shadow(color: .black.opacity(colorScheme == .dark ? 0.14 : 0.07), radius: 7, x: 0, y: 3)
                 }
         }
+    }
+}
+
+private struct ARToolPreview: View {
+    var body: some View {
+        Color.clear
+            .aspectRatio(3.0 / 2.0, contentMode: .fit)
+            .overlay {
+                GeometryReader { proxy in
+                    // The phone and cube sit below and slightly right of center in the 2:1 clip.
+                    let height = proxy.size.height * 1.2
+                    ARHomeAnimation()
+                        .frame(width: height * 2, height: height)
+                        .position(x: proxy.size.width * 0.44, y: proxy.size.height * 0.40)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .allowsHitTesting(false)
     }
 }
 
@@ -1498,12 +1502,16 @@ struct ManualHeightView: View {
                     Text(String(format: "%.0f cm", model.liveHeight * 100)).font(.largeTitle.bold()).foregroundStyle(.white)
                         .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
                 }
-                HStack(spacing: 24) {
-                    Button("重测") { model.reset() }
-                        .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                ZStack {
                     PlusButton { model.confirm() }
-                    Color.clear.frame(width: 60)
-                }.padding(.bottom, 28)
+                    HStack {
+                        Button("重测") { model.reset() }
+                            .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 24)
+                }
+                .padding(.bottom, 16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -1606,13 +1614,16 @@ struct ObjectMeasureView: View {
                         .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
                         .padding(.horizontal, 12)
                 }
-                HStack(spacing: 24) {
-                    Button("重测") { model.reset() }
-                        .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                ZStack {
                     PlusButton { model.confirm() }
-                    Color.clear.frame(width: 60)
+                    HStack {
+                        Button("重测") { model.reset() }
+                            .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 24)
                 }
-                .padding(.bottom, 28)
+                .padding(.bottom, 16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
