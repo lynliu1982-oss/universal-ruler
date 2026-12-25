@@ -9,7 +9,7 @@ struct RulerView: View {
     var body: some View {
         GeometryReader { geometry in
             let scale = model.calibration.pxPerMm
-            let top = geometry.safeAreaInsets.top + 12
+            let top = geometry.safeAreaInsets.top
             let bottom = geometry.safeAreaInsets.bottom + 12
             ZStack(alignment: .topLeading) {
                 LinearGradient(colors: [Color(red: 0.87, green: 0.94, blue: 0.87), .white,
@@ -18,7 +18,7 @@ struct RulerView: View {
                 RulerCanvas(pxPerMm: scale, unit: inches ? .inch : .cm, height: geometry.size.height,
                             topInset: top, bottomInset: bottom)
                     .frame(width: 90)
-                    .background(.white.opacity(0.54))
+                    .background(LinearGradient(colors: [Color(red: 1.0, green: 0.87, blue: 0.25), Color(red: 0.98, green: 0.78, blue: 0.12)], startPoint: .top, endPoint: .bottom))
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 MeasurementLinesOverlay(inches: inches, pxPerMm: scale, size: geometry.size,
                                         topInset: top, bottomInset: bottom)
@@ -153,7 +153,7 @@ private struct RulerCanvas: View {
             var basePath = Path()
             basePath.move(to: CGPoint(x: baselineX, y: zeroY))
             basePath.addLine(to: CGPoint(x: baselineX, y: zeroY + span))
-            context.stroke(basePath, with: .color(.black), lineWidth: 2)
+            context.stroke(basePath, with: .color(Color(red: 0.05, green: 0.35, blue: 0.18)), lineWidth: 2)
 
 
             if unit == .cm {
@@ -166,12 +166,12 @@ private struct RulerCanvas: View {
                     var tick = Path()
                     tick.move(to: CGPoint(x: baselineX, y: y))
                     tick.addLine(to: CGPoint(x: baselineX + len, y: y))
-                    context.stroke(tick, with: .color(.black), lineWidth: 1)
+                    context.stroke(tick, with: .color(Color(red: 0.05, green: 0.35, blue: 0.18)), lineWidth: 2)
                     if isCm {
                         context.draw(
                             Text("\(mm / 10)")
                                 .font(.system(size: 15, weight: .bold))
-                                .foregroundColor(.black),
+                                .foregroundColor(Color(red: 0.05, green: 0.35, blue: 0.18)),
                             at: CGPoint(x: baselineX - 8, y: y),
                             anchor: .trailing
                         )
@@ -190,12 +190,12 @@ private struct RulerCanvas: View {
                     var tick = Path()
                     tick.move(to: CGPoint(x: baselineX, y: y))
                     tick.addLine(to: CGPoint(x: baselineX + len, y: y))
-                    context.stroke(tick, with: .color(.black), lineWidth: 1)
+                    context.stroke(tick, with: .color(Color(red: 0.05, green: 0.35, blue: 0.18)), lineWidth: 2)
                     if isInch {
                         context.draw(
                             Text("\(s / 16)")
                                 .font(.system(size: 15, weight: .bold))
-                                .foregroundColor(.black),
+                                .foregroundColor(Color(red: 0.05, green: 0.35, blue: 0.18)),
                             at: CGPoint(x: baselineX - 8, y: y),
                             anchor: .trailing
                         )
