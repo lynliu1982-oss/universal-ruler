@@ -931,7 +931,7 @@ struct ContourHeightView: View {
                     let r = CGRect(x: ox + bx * iw * scale, y: oy + (1 - box.maxY) * ih * scale,
                                    width: box.width * iw * scale, height: box.height * ih * scale)
                     ctx.stroke(Path(r), with: .color(.green), lineWidth: 3)
-                }.allowsHitTesting(false)
+                }.ignoresSafeArea().allowsHitTesting(false)
             }
             // 定格后身高尺（构建 92）：人旁边宽的一侧画竖尺+身高标注
             if let result, let t = topMark, let b = bottomMark {
@@ -965,7 +965,7 @@ struct ContourHeightView: View {
                     ctx.draw(Text(String(format: "%.0f cm", totalCm))
                                 .font(.system(size: 22, weight: .bold)).foregroundStyle(.yellow),
                              at: CGPoint(x: rulerX, y: top.y - 22))
-                }.allowsHitTesting(false)
+                }.ignoresSafeArea().allowsHitTesting(false)
             }
             if developerMode {
                 Canvas { ctx, size in
@@ -985,7 +985,7 @@ struct ContourHeightView: View {
                                      at: CGPoint(x: q.x + 34, y: q.y))
                         }
                     }
-                }.allowsHitTesting(false)
+                }.ignoresSafeArea().allowsHitTesting(false)
             }
             VStack {
                 Spacer()
@@ -1383,7 +1383,7 @@ import RealityKit
 
 private func discEntity(color: UIColor, radius: Float = 0.35) -> ModelEntity {
     let e = ModelEntity(mesh: .generateSphere(radius: radius),
-                        materials: [UnlitMaterial(color: color)])
+                        materials: [SimpleMaterial(color: color, isMetallic: false)])
     e.scale = SIMD3<Float>(1, 0.02, 1)
     return e
 }
@@ -1391,23 +1391,13 @@ private func dotEntity(color: UIColor = .white) -> ModelEntity {
     ModelEntity(mesh: .generateSphere(radius: 0.01), materials: [UnlitMaterial(color: color)])
 }
 private func lineEntity(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: UIColor = .yellow) -> ModelEntity? {
-    let d = b - a
-    let len = simd_length(d)
+    let len = simd_distance(a, b)
     guard len > 0.001 else { return nil }
-    let group = ModelEntity()
-    let dash: Float = 0.02, gap: Float = 0.03
-    var t: Float = 0
-    while t < len {
-        let seg = min(dash, len - t)
-        let mid = a + d * ((t + seg / 2) / len)
-        let e = ModelEntity(mesh: .generateBox(width: 0.004, height: 0.004, depth: seg),
-                            materials: [UnlitMaterial(color: color)])
-        e.position = mid
-        e.look(at: b, from: mid, relativeTo: nil)
-        group.addChild(e)
-        t += dash + gap
-    }
-    return group
+    let e = ModelEntity(mesh: .generateBox(width: 0.004, height: 0.004, depth: len),
+                        materials: [SimpleMaterial(color: color, isMetallic: false)])
+    e.position = (a + b) / 2
+    e.look(at: b, from: (a + b) / 2, relativeTo: nil)
+    return e
 }
 
 /// 瞄点引擎：每帧中心射线找落点，描点圆盘贴在落点上（跟 AR 尺一样）
@@ -1416,6 +1406,7 @@ private final class AimEngine: NSObject, ARSessionDelegate {
     var onAim: ((SIMD3<Float>?) -> Void)?
     var cameraPos: SIMD3<Float> = .zero
     var cameraDir: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
+    private var aimDot: ModelEntity?
     private var anchor: AnchorEntity?
     func start(_ view: ARView) {
         arView = view
@@ -1427,6 +1418,10 @@ private final class AimEngine: NSObject, ARSessionDelegate {
         let anchor = AnchorEntity(world: .zero)
         view.scene.addAnchor(anchor)
         self.anchor = anchor
+        let dot = dotEntity(color: .white)
+        dot.isEnabled = false
+        anchor.addChild(dot)
+        aimDot = dot
     }
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard let arView else { return }
@@ -1438,19 +1433,17 @@ private final class AimEngine: NSObject, ARSessionDelegate {
             ?? arView.raycast(from: center, allowing: .estimatedPlane, alignment: .any).first
         if let hit {
             let p = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
+            aimDot?.position = p
+            aimDot?.isEnabled = true
             onAim?(p)
         } else {
+            aimDot?.isEnabled = false
             onAim?(nil)
         }
     }
-    func screenDistanceToCenter(_ world: SIMD3<Float>) -> CGFloat? {
-        guard let arView, let pt = arView.project(world) else { return nil }
-        let c = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
-        return hypot(pt.x - c.x, pt.y - c.y)
-    }
     func add(_ entity: Entity) { anchor?.addChild(entity) }
     func clear() {
-        anchor?.children.forEach { $0.removeFromParent() }
+        anchor?.children.forEach { if $0 !== aimDot { $0.removeFromParent() } }
     }
 }
 
@@ -1466,14 +1459,13 @@ private struct AimARView: UIViewRepresentable {
 }
 
 private struct AimOverlay: View {
-    var snapped: Bool = false
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Circle().stroke(snapped ? .green : .white, lineWidth: 2).frame(width: 72, height: 72)
-                Circle().fill(snapped ? .green : .white).frame(width: 8, height: 8)
+                Circle().stroke(.white, lineWidth: 2).frame(width: 72, height: 72)
+                Circle().fill(.white).frame(width: 8, height: 8)
             }.position(x: geo.size.width / 2, y: geo.size.height / 2)
-        }.allowsHitTesting(false)
+        }.ignoresSafeArea().allowsHitTesting(false)
     }
 }
 private struct PlusButton: View {
@@ -1515,8 +1507,6 @@ struct ManualHeightView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
         .navigationTitle("手动测身高").navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -1542,8 +1532,9 @@ struct ManualHeightView: View {
         aim = p
         guard let ground, result == nil else { return }
         // 高度按瞄准方向在地面盘距离处的高度算，盖子跟瞄点同高
+        let dx = ground.x - engine.cameraPos.x, dz = ground.z - engine.cameraPos.z
+        let dist = sqrt(dx * dx + dz * dz)
         let horiz = sqrt(engine.cameraDir.x * engine.cameraDir.x + engine.cameraDir.z * engine.cameraDir.z)
-        let dist = horiz > 0.01 ? ((ground.x - engine.cameraPos.x) * engine.cameraDir.x + (ground.z - engine.cameraPos.z) * engine.cameraDir.z) / horiz : 0
         let aimY = horiz > 0.01 ? engine.cameraPos.y + engine.cameraDir.y / horiz * dist : ground.y
         let h = max(0, Double(aimY - ground.y))
         liveHeight = h
@@ -1576,109 +1567,572 @@ struct ObjectMeasureView: View {
     @StateObject private var model = ObjectMeasureModel()
     var body: some View {
         ZStack {
-            AimARView(engine: model.engine).ignoresSafeArea()
-            AimOverlay(snapped: model.snapped)
+            ZStack {
+                ObjectMeasureARView(model: model)
+                ZStack {
+                    ARReticleOverlayView(reticle: model.reticle, aimScreenPoint: model.aimScreenPoint)
+                    ARSegmentLinesCanvas(lines: model.segmentLines)
+                    AREndpointDotsOverlayView(dots: model.endpointDots)
+                    ARLabelOverlaysView(overlays: model.labelOverlays)
+                }
+                .allowsHitTesting(false)
+            }
+            .ignoresSafeArea()
+
             VStack {
-                Text(model.prompt).font(.headline).foregroundStyle(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(.black.opacity(0.65), in: Capsule()).padding(.top, 12)
+                VStack(spacing: 4) {
+                    Text(model.prompt)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(.black.opacity(0.65), in: Capsule())
+                    if let reticle = model.reticle {
+                        Text(LocalizedStringKey(reticle.source.label))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                }
+                .padding(.top, 12)
                 Spacer()
                 if let dims = model.dims {
-                    Text(String(format: "长 %.0f  宽 %.0f  高 %.0f cm", dims.0 * 100, dims.1 * 100, model.liveHeight * 100))
-                        .font(.title2.bold()).foregroundStyle(.white)
-                        .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+                    Text(verbatim: "长 \(formatArDistance(dims.length, unit: model.unit))  宽 \(formatArDistance(dims.width, unit: model.unit))  高 \(formatArDistance(model.liveHeight, unit: model.unit))")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .font(.title3.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
+                        .padding(.horizontal, 12)
                 }
                 HStack(spacing: 24) {
                     Button("重测") { model.reset() }
                         .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
                     PlusButton { model.confirm() }
                     Color.clear.frame(width: 60)
-                }.padding(.bottom, 28)
+                }
+                .padding(.bottom, 28)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
-        .navigationTitle("测物体").navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
+        .navigationTitle("测物体")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: model.reticle?.snapKind) { old, new in
+            if shouldVibrateOnSnapChange(
+                wasSnapped: old != nil && old != SnapKind.none,
+                isSnapped: new != nil && new != SnapKind.none
+            ) {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
     }
 }
 
-@MainActor private final class ObjectMeasureModel: ObservableObject {
-    let engine = AimEngine()
-    @Published var corners: [SIMD3<Float>] = []
-    @Published var closed = false
-    @Published var dims: (Double, Double)? = nil
-    @Published var liveHeight: Double = 0
-    @Published var fixed = false
-    @Published var snapped = false
-    private var aim: SIMD3<Float>? = nil
-    private var topGroup: Entity? = nil
-    private var box: ModelEntity? = nil
+private struct ObjectMeasureARView: UIViewRepresentable {
+    let model: ObjectMeasureModel
+
+    func makeCoordinator() -> ObjectMeasureCoordinator {
+        let coordinator = ObjectMeasureCoordinator(model: model)
+        model.resetHandler = { [weak coordinator] in coordinator?.clearSceneAndAnchors() }
+        return coordinator
+    }
+
+    func makeUIView(context: Context) -> ARView {
+        let arView = ARView(frame: .zero)
+        arView.automaticallyConfigureSession = false
+        let (configuration, depthSupported) = makeARLengthConfiguration(includeSmoothedDepth: true)
+        model.setDepthSupported(depthSupported)
+        context.coordinator.arView = arView
+        arView.session.delegateQueue = .main
+        arView.session.delegate = context.coordinator
+        arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
+        return arView
+    }
+
+    func updateUIView(_ uiView: ARView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: ARView, coordinator: ObjectMeasureCoordinator) {
+        coordinator.model.resetHandler = nil
+        uiView.session.delegate = nil
+        uiView.session.pause()
+    }
+}
+
+private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
+    weak var arView: ARView?
+    let model: ObjectMeasureModel
+
+    private var rootAnchor: AnchorEntity?
+    private var prismEntity: ModelEntity?
+    private var lastBuiltPrismVersion = -1
+    private var cornerAnchors: [Int: ARAnchor] = [:]
+
+    init(model: ObjectMeasureModel) {
+        self.model = model
+    }
+
+    func clearSceneAndAnchors() {
+        if let session = arView?.session {
+            for (_, anchor) in cornerAnchors {
+                session.remove(anchor: anchor)
+            }
+        }
+        cornerAnchors.removeAll()
+        prismEntity?.removeFromParent()
+        prismEntity = nil
+        lastBuiltPrismVersion = -1
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard let arView else { return }
+        let viewSize = arView.bounds.size
+        if viewSize != .zero, model.viewSize != viewSize {
+            model.viewSize = viewSize
+        }
+        guard viewSize != .zero else { return }
+
+        let camera = frame.camera
+        guard case .normal = camera.trackingState else {
+            model.clearReticle()
+            updateOverlays(arView: arView, camera: nil)
+            return
+        }
+
+        let cameraTransform = camera.transform
+        let cameraPos = ArPoint(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+        let cameraDir = -ArPoint(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
+        let screenPoint = model.aimScreenPoint
+        let orientation = arView.window?.windowScene?.interfaceOrientation ?? .portrait
+        let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewSize)
+
+        let sampled = sampleARLengthDepth(
+            frame: frame, screenPoint: screenPoint, viewSize: viewSize,
+            displayTransform: displayTransform, cameraPosition: cameraPos
+        )
+        let geometryHits = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .any)
+            .map(makeARHitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPos))
+        let estimatedHits = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .any)
+            .map(makeARHitCandidate(type: .estimatedPlane, cameraPosition: cameraPos))
+
+        model.resolveReticle(
+            depthPoint: sampled.depthPoint,
+            depthNormal: sampled.depthNormal,
+            geometryHits: geometryHits,
+            estimatedHits: estimatedHits,
+            cameraPosition: cameraPos,
+            cameraTransform: cameraTransform,
+            project: { arView.project($0) }
+        )
+
+        syncCornerAnchors(session: session)
+        model.updateHeight(cameraPosition: cameraPos, cameraDirection: cameraDir)
+        syncPrismEntity(arView: arView)
+        updateOverlays(arView: arView, camera: camera)
+    }
+
+    private func syncCornerAnchors(session: ARSession) {
+        let corners = model.corners
+        for (index, anchor) in cornerAnchors where index >= corners.count {
+            session.remove(anchor: anchor)
+            cornerAnchors[index] = nil
+        }
+        for (index, pos) in corners.enumerated() {
+            if let anchor = cornerAnchors[index] {
+                let col = anchor.transform.columns.3
+                let corrected = ArPoint(col.x, col.y, col.z)
+                if corrected.distance(to: pos) > 0.001 {
+                    model.applyAnchorPosition(index: index, position: corrected)
+                }
+            } else {
+                var transform = matrix_identity_float4x4
+                transform.columns.3 = SIMD4<Float>(pos.x, pos.y, pos.z, 1)
+                let anchor = ARAnchor(transform: transform)
+                cornerAnchors[index] = anchor
+                session.add(anchor: anchor)
+            }
+        }
+    }
+
+    private func syncPrismEntity(arView: ARView) {
+        guard model.closed, model.baseCorners.count >= 3 else {
+            prismEntity?.removeFromParent()
+            prismEntity = nil
+            lastBuiltPrismVersion = -1
+            return
+        }
+        if rootAnchor == nil {
+            let anchor = AnchorEntity(world: .zero)
+            arView.scene.addAnchor(anchor)
+            rootAnchor = anchor
+        }
+        guard let rootAnchor else { return }
+
+        let origin = objectBaseCenter(model.baseCorners)
+        if model.prismVersion != lastBuiltPrismVersion || prismEntity == nil {
+            prismEntity?.removeFromParent()
+            let meshData = objectPrismMeshData(baseCorners: model.baseCorners, origin: origin)
+            var descriptor = MeshDescriptor(name: "objectPrism")
+            descriptor.positions = MeshBuffer(meshData.vertices)
+            descriptor.primitives = .triangles(meshData.indices)
+            if let mesh = try? MeshResource.generate(from: [descriptor]) {
+                var material = UnlitMaterial(color: .yellow)
+                material.blending = .transparent(opacity: .init(floatLiteral: 0.28))
+                material.faceCulling = .none
+                let entity = ModelEntity(mesh: mesh, materials: [material])
+                rootAnchor.addChild(entity)
+                prismEntity = entity
+            }
+            lastBuiltPrismVersion = model.prismVersion
+        }
+
+        if let prismEntity {
+            let h = model.signedHeight
+            prismEntity.isEnabled = abs(h) >= 0.002
+            prismEntity.position = origin
+            prismEntity.scale = SIMD3<Float>(1, abs(h) < 0.002 ? 0.002 : h, 1)
+        }
+    }
+
+    private func updateOverlays(arView: ARView, camera: ARCamera?) {
+        var lines: [SegmentLineOverlay] = []
+        var dots: [EndpointDotOverlay] = []
+        var labels: [LabelOverlay] = []
+        let bounds = arView.bounds
+        let cameraTransform = camera?.transform
+        let cameraPos = cameraTransform.map { ArPoint($0.columns.3.x, $0.columns.3.y, $0.columns.3.z) }
+
+        func dotScale(_ world: ArPoint) -> CGFloat {
+            guard let cameraTransform else { return 1 }
+            return SegmentLineOverlay.scale(1 / CGFloat(max(0.05, forwardDepth(world, cameraTransform: cameraTransform))))
+        }
+
+        func appendDot(_ id: String, world: ArPoint, tip: CGPoint, otherTip: CGPoint, isPending: Bool, scale: CGFloat) {
+            guard let cameraTransform,
+                  visibleSegmentTip(world, cameraTransform: cameraTransform, tip: tip,
+                                    otherTip: otherTip, bounds: bounds, project: { arView.project($0) }) else { return }
+            dots.append(EndpointDotOverlay(id: id, point: tip, isPending: isPending, scale: scale))
+        }
+
+        if !model.closed {
+            let corners = model.corners
+            let snappedToFirst = model.reticle?.snapKind == .endpoint
+            if corners.count >= 2 {
+                for i in 0..<(corners.count - 1) {
+                    let a = corners[i], b = corners[i + 1]
+                    if let (from, to, start, end) = arClippedScreenSegment(arView: arView, from: a, to: b) {
+                        lines.append(SegmentLineOverlay(id: "base-\(i)", from: from, to: to, startScale: start, endScale: end))
+                        if !(i == 0 && snappedToFirst) {
+                            appendDot("dot-base-\(i)", world: a, tip: from, otherTip: to, isPending: false, scale: start)
+                        }
+                        labels.append(LabelOverlay(
+                            id: "base-\(i)",
+                            text: formatArDistance(Double(a.distance(to: b)), unit: model.unit),
+                            point: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds),
+                            tint: .white
+                        ))
+                    }
+                }
+            }
+            if let last = corners.last, let reticle = model.reticle {
+                if let (from, to, start, end) = arClippedScreenSegment(
+                    arView: arView, from: last, to: reticle.position, toScreenPoint: reticle.screenPoint
+                ) {
+                    lines.append(SegmentLineOverlay(id: "pending", from: from, to: to, startScale: start, endScale: end))
+                    labels.append(LabelOverlay(
+                        id: "pending",
+                        text: formatArDistance(Double(last.distance(to: reticle.position)), unit: model.unit),
+                        point: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds),
+                        tint: .white
+                    ))
+                }
+            }
+            if let last = corners.last, let p = arProjectIfVisible(arView: arView, world: last) {
+                dots.append(EndpointDotOverlay(id: "pending-corner", point: p, isPending: true, scale: dotScale(last)))
+            }
+        } else {
+            let base = model.baseCorners
+            let n = base.count
+            let h = model.signedHeight
+            let hasHeight = abs(h) >= 0.005
+            let top = base.map { ArPoint($0.x, $0.y + h, $0.z) }
+
+            struct CandidateEdge {
+                let midpoint3D: ArPoint
+                let labelPoint: CGPoint
+            }
+            var edgeCandidates: [[CandidateEdge]] = Array(repeating: [], count: n)
+            var verticalCandidates: [CandidateEdge] = []
+
+            // 底面边、顶面边与竖直边统一用 AR 尺黄色虚线与白点绘制。
+            for i in 0..<n {
+                let j = (i + 1) % n
+                let ba = base[i], bb = base[j]
+                if let (from, to, start, end) = arClippedScreenSegment(arView: arView, from: ba, to: bb) {
+                    lines.append(SegmentLineOverlay(id: "bot-\(i)", from: from, to: to, startScale: start, endScale: end))
+                    appendDot("dot-bot-\(i)", world: ba, tip: from, otherTip: to, isPending: false, scale: start)
+                    edgeCandidates[i].append(CandidateEdge(
+                        midpoint3D: ba.midpoint(bb),
+                        labelPoint: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds)
+                    ))
+                }
+                if hasHeight {
+                    let ta = top[i], tb = top[j]
+                    if let (from, to, start, end) = arClippedScreenSegment(arView: arView, from: ta, to: tb) {
+                        lines.append(SegmentLineOverlay(id: "top-\(i)", from: from, to: to, startScale: start, endScale: end))
+                        appendDot("dot-top-\(i)", world: ta, tip: from, otherTip: to, isPending: false, scale: start)
+                        edgeCandidates[i].append(CandidateEdge(
+                            midpoint3D: ta.midpoint(tb),
+                            labelPoint: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds)
+                        ))
+                    }
+                    if let (from, to, start, end) = arClippedScreenSegment(arView: arView, from: ba, to: ta) {
+                        lines.append(SegmentLineOverlay(id: "vert-\(i)", from: from, to: to, startScale: start, endScale: end))
+                        verticalCandidates.append(CandidateEdge(
+                            midpoint3D: ba.midpoint(ta),
+                            labelPoint: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds)
+                        ))
+                    }
+                }
+            }
+
+            func closestCandidate(_ candidates: [CandidateEdge]) -> CandidateEdge? {
+                guard let cameraPos else { return candidates.first }
+                return candidates.min { $0.midpoint3D.distance(to: cameraPos) < $1.midpoint3D.distance(to: cameraPos) }
+            }
+
+            // 把长、宽、高尺寸直接标在各自对应的最近可见边上。
+            if n == 4, let dims = model.dims {
+                let pairAIsLength = objectQuadPairAIsLength(base)
+                let lengthCandidates = pairAIsLength
+                    ? (edgeCandidates[0] + edgeCandidates[2])
+                    : (edgeCandidates[1] + edgeCandidates[3])
+                let widthCandidates = pairAIsLength
+                    ? (edgeCandidates[1] + edgeCandidates[3])
+                    : (edgeCandidates[0] + edgeCandidates[2])
+                if let edge = closestCandidate(lengthCandidates) {
+                    labels.append(LabelOverlay(
+                        id: "dim-length",
+                        text: "长 \(formatArDistance(dims.length, unit: model.unit))",
+                        point: edge.labelPoint,
+                        tint: .white
+                    ))
+                }
+                if let edge = closestCandidate(widthCandidates) {
+                    labels.append(LabelOverlay(
+                        id: "dim-width",
+                        text: "宽 \(formatArDistance(dims.width, unit: model.unit))",
+                        point: edge.labelPoint,
+                        tint: .white
+                    ))
+                }
+            } else {
+                for i in 0..<n {
+                    if let edge = closestCandidate(edgeCandidates[i]) {
+                        let len = Double(base[i].distance(to: base[(i + 1) % n]))
+                        labels.append(LabelOverlay(
+                            id: "dim-edge-\(i)",
+                            text: formatArDistance(len, unit: model.unit),
+                            point: edge.labelPoint,
+                            tint: .white
+                        ))
+                    }
+                }
+            }
+
+            if hasHeight, let vEdge = closestCandidate(verticalCandidates) {
+                labels.append(LabelOverlay(
+                    id: "dim-height",
+                    text: "高 \(formatArDistance(model.liveHeight, unit: model.unit))",
+                    point: vEdge.labelPoint,
+                    tint: .white
+                ))
+            }
+        }
+
+        model.setOverlays(lines: lines, dots: dots, labels: labels)
+    }
+}
+
+private final class ObjectMeasureModel: ObservableObject {
+    @Published var unit: RulerUnit = .cm
+    @Published var viewSize: CGSize = .zero
+    @Published private(set) var corners: [ArPoint] = []
+    @Published private(set) var baseCorners: [ArPoint] = []
+    @Published private(set) var closed = false
+    @Published private(set) var dims: (length: Double, width: Double)? = nil
+    @Published private(set) var signedHeight: Float = 0
+    @Published private(set) var liveHeight: Double = 0
+    @Published private(set) var fixed = false
+    @Published private(set) var reticle: ReticleState?
+    @Published private(set) var segmentLines: [SegmentLineOverlay] = []
+    @Published private(set) var endpointDots: [EndpointDotOverlay] = []
+    @Published private(set) var labelOverlays: [LabelOverlay] = []
+    @Published private(set) var prismVersion = 0
+
+    var resetHandler: (() -> Void)?
+    private var depthSupported = false
+    private var smoothedNormal: ArPoint?
+    private var lockedFirstCorner = false
+
+    var aimScreenPoint: CGPoint {
+        reticleScreenPoint(viewSize: viewSize, dragOffset: .zero)
+    }
+
     var prompt: String {
         if fixed { return "测完了，点重测再来" }
-        if !closed { return corners.count >= 3 ? "继续点角，瞄回第一个点自动闭合" : "瞄准底面第 \(corners.count + 1) 个角，点加号" }
+        if !closed {
+            return corners.count >= 3 ? "继续点角，瞄回第一个点自动闭合" : "瞄准底面第 \(corners.count + 1) 个角，点加号"
+        }
         return "抬/降手机让顶面与物体顶相平，点加号定高"
     }
-    init() {
-        engine.onAim = { [weak self] p in
-            Task { @MainActor in self?.aimUpdated(p) }
+
+    func setDepthSupported(_ supported: Bool) {
+        depthSupported = supported
+    }
+
+    func clearReticle() {
+        smoothedNormal = nil
+        lockedFirstCorner = false
+        if reticle != nil { reticle = nil }
+    }
+
+    func resolveReticle(
+        depthPoint: ArPoint?,
+        depthNormal: ArPoint?,
+        geometryHits: [HitCandidate],
+        estimatedHits: [HitCandidate],
+        cameraPosition: ArPoint,
+        cameraTransform: simd_float4x4,
+        project: (ArPoint) -> CGPoint?
+    ) {
+        let target = aimScreenPoint
+        guard let resolved = resolveLengthSurfaceHit(
+            target: target,
+            depthPoint: depthPoint,
+            depthNormal: depthNormal,
+            geometryHits: geometryHits,
+            estimatedHits: estimatedHits,
+            cameraPosition: cameraPosition,
+            project: project
+        ) else {
+            clearReticle()
+            return
+        }
+
+        var point = resolved.position
+        var snapKind: SnapKind = .none
+        var projected = target
+
+        // 闭合吸附：完全沿用 AR 尺的白圈半径规则（12pt 吸入、18pt 松开、深度设备 4cm 校验）。
+        if !closed, corners.count >= 3, let first = corners.first, let firstScreen = project(first) {
+            let screenDist = firstScreen.distance(to: target)
+            let radius = lockedFirstCorner ? kEndpointSnapExitRadiusPoints : kEndpointSnapRadiusPoints
+            let depthOK = !depthSupported || first.distance(to: resolved.position) <= 0.04
+            if depthOK && screenDist <= radius {
+                lockedFirstCorner = true
+                point = first
+                snapKind = .endpoint
+                projected = firstScreen
+            } else {
+                lockedFirstCorner = false
+            }
+        } else {
+            lockedFirstCorner = false
+        }
+
+        let normal = resolved.normal ?? (cameraPosition - point).normalized
+        let displayNormal: ArPoint
+        if let lastNormal = smoothedNormal, simd_dot(lastNormal, normal) > 0 {
+            displayNormal = (lastNormal + kReticleNormalSmoothingAlpha * (normal - lastNormal)).normalized
+        } else {
+            displayNormal = normal
+        }
+        smoothedNormal = displayNormal
+
+        let disc = projectedDisc(at: point, normal: displayNormal, camera: cameraPosition,
+                                 cameraTransform: cameraTransform, project: project)
+        reticle = ReticleState(
+            position: point,
+            normal: displayNormal,
+            normalReliable: resolved.normal != nil,
+            planeId: resolved.planeId,
+            snapKind: snapKind,
+            screenPoint: projected,
+            discRatio: discScreenRatio(normal: displayNormal, viewDirection: (cameraPosition - point).normalized),
+            source: resolved.source,
+            diameter: disc.diameter,
+            rotation: disc.rotation
+        )
+    }
+
+    func applyAnchorPosition(index: Int, position: ArPoint) {
+        guard index >= 0, index < corners.count else { return }
+        corners[index] = position
+        if closed {
+            recomputeBaseGeometry()
         }
     }
-    private func aimUpdated(_ p: SIMD3<Float>?) {
-        aim = p
-        if !closed, corners.count >= 3, let first = corners.first,
-           let d = engine.screenDistanceToCenter(first) {
-            // 同 AR 尺：瞄圈半径 36 点，圆心 1/3 半径（12 点）内吸住，
-            // 拖出半个半径（18 点）才松开
-            let radius: CGFloat = 36
-            snapped = snapped ? d <= radius / 2 : d <= radius / 3
-            if snapped { aim = first }
-        } else { snapped = false }
-        guard closed, let base = corners.first else { return }
-        let horiz = sqrt(engine.cameraDir.x * engine.cameraDir.x + engine.cameraDir.z * engine.cameraDir.z)
-        let dist = horiz > 0.01 ? ((base.x - engine.cameraPos.x) * engine.cameraDir.x + (base.z - engine.cameraPos.z) * engine.cameraDir.z) / horiz : 0
-        let aimY = horiz > 0.01 ? engine.cameraPos.y + engine.cameraDir.y / horiz * dist : base.y
-        guard !fixed else { return }
-        let h = Double(aimY - base.y)
-        liveHeight = abs(h)
-        topGroup?.position.y = Float(h)
-        if let box, let dims {
-            let xs = corners.map { $0.x }, zs = corners.map { $0.z }
-            box.scale = SIMD3<Float>(Float(dims.0), Float(max(abs(h), 0.001)), Float(dims.1))
-            box.position = SIMD3<Float>(((xs.min() ?? 0) + (xs.max() ?? 0)) / 2, base.y + Float(h) / 2, ((zs.min() ?? 0) + (zs.max() ?? 0)) / 2)
-        }
+
+    private func recomputeBaseGeometry() {
+        baseCorners = objectBasePolygon(corners)
+        dims = objectBaseDimensions(baseCorners)
+        prismVersion += 1
     }
+
+    func updateHeight(cameraPosition: ArPoint, cameraDirection: ArPoint) {
+        guard closed, !fixed, !baseCorners.isEmpty else { return }
+        let center = objectBaseCenter(baseCorners)
+        let h = objectHeightEstimate(cameraPosition: cameraPosition, cameraDirection: cameraDirection, baseCenter: center)
+        signedHeight = h
+        liveHeight = abs(Double(h))
+    }
+
     func confirm() {
-        if closed { fixed = true; return }
-        guard let aim else { return }
-        // 吸附第一个点自动闭合（同 AR 尺吸附逻辑）
-        if corners.count >= 3, snapped { close(); return }
-        if let last = corners.last, let line = lineEntity(last, aim) { engine.add(line) }
-        let dot = dotEntity(); dot.position = aim; engine.add(dot)
-        corners.append(aim)
+        if closed {
+            fixed = true
+            return
+        }
+        guard let reticle else { return }
+        if corners.count >= 3, reticle.snapKind == .endpoint {
+            close()
+            return
+        }
+        corners.append(reticle.position)
+        lockedFirstCorner = false
     }
+
     func close() {
         guard corners.count >= 3, !closed else { return }
         closed = true
-        if let line = lineEntity(corners[corners.count - 1], corners[0]) { engine.add(line) }
-        let xs = corners.map { $0.x }, zs = corners.map { $0.z }
-        dims = (Double((xs.max() ?? 0) - (xs.min() ?? 0)), Double((zs.max() ?? 0) - (zs.min() ?? 0)))
-        let group = Entity()
-        for i in 0..<corners.count {
-            let a = corners[i], b = corners[(i + 1) % corners.count]
-            if let line = lineEntity(a, b) { group.addChild(line) }
-            let dot = dotEntity(color: .white); dot.position = a; group.addChild(dot)
-        }
-        engine.add(group)
-        topGroup = group
-        let b = ModelEntity(mesh: .generateBox(width: 1, height: 1, depth: 1),
-                            materials: [UnlitMaterial(color: UIColor.white.withAlphaComponent(0.25))])
-        engine.add(b)
-        box = b
+        lockedFirstCorner = false
+        recomputeBaseGeometry()
+        signedHeight = 0
         liveHeight = 0
     }
+
+    func setOverlays(lines: [SegmentLineOverlay], dots: [EndpointDotOverlay], labels: [LabelOverlay]) {
+        if lines != segmentLines { segmentLines = lines }
+        if dots != endpointDots { endpointDots = dots }
+        if labels != labelOverlays { labelOverlays = labels }
+    }
+
     func reset() {
-        engine.clear()
-        corners = []; closed = false; dims = nil; liveHeight = 0; topGroup = nil; box = nil; fixed = false
+        resetHandler?()
+        corners = []
+        baseCorners = []
+        closed = false
+        dims = nil
+        signedHeight = 0
+        liveHeight = 0
+        fixed = false
+        lockedFirstCorner = false
+        smoothedNormal = nil
+        segmentLines = []
+        endpointDots = []
+        labelOverlays = []
+        prismVersion += 1
     }
 }
