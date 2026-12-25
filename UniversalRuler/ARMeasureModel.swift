@@ -1526,42 +1526,23 @@ final class ARMeasureModel: ObservableObject {
         var planeID: UUID?
         var source: ReticleSource
         if mode == .length {
-            // ARView.raycast returns nearest first. .estimatedPlane + .any
-            // intersects the scene mesh too. Never discard a hit for a nearby edge.
-            let ray = (estimatedHits + geometryHits)
-                .filter { $0.distance.isFinite && $0.distance > 0 }
-                .min { $0.distance < $1.distance }
-            let usableDepth = depthPoint.flatMap { p -> ArPoint? in
-                if let pixel = project(p), pixel.distance(to: target) > 15 { return nil }
-                return p
-            }
-            // Prefer native surface hits, except when the center depth sees
-            // a closer foreground object. Do not average the two surfaces.
-            let useDepth: Bool
-            if let hit = ray, let p = usableDepth {
-                let sameSurface = hit.position.distance(to: p) <= 0.025
-                useDepth = p.distance(to: cameraPosition) < hit.distance ||
-                    (sameSurface && estimatedHits.isEmpty)
-            } else {
-                useDepth = ray == nil
-            }
-            if useDepth, let p = usableDepth {
-                position = p
-                let matching = plane.flatMap { $0.position.distance(to: p) <= 0.025 ? $0 : nil }
-                surfaceNormal = matching?.normal ?? depthNormal
-                planeID = matching?.planeId
-                source = .depth
-            } else if let hit = ray {
-                position = hit.position
-                surfaceNormal = hit.normal
-                planeID = hit.planeId
-                if case .existingPlaneGeometry = hit.type { source = .plane }
-                else { source = .estimatedPlane }
-            } else {
+            guard let resolved = resolveLengthSurfaceHit(
+                target: target,
+                depthPoint: depthPoint,
+                depthNormal: depthNormal,
+                geometryHits: geometryHits,
+                estimatedHits: estimatedHits,
+                cameraPosition: cameraPosition,
+                project: project
+            ) else {
                 clearReticle()
                 isOutOfRange = (depthZ ?? 0) > 5
                 return
             }
+            position = resolved.position
+            surfaceNormal = resolved.normal
+            planeID = resolved.planeId
+            source = resolved.source
         } else if let depthPoint {
             // A nearer geometry hit contradicts a distant depth reading.
             // Reject both instead of snapping to either surface.
@@ -2361,4 +2342,182 @@ enum BodyGeometry {
         if let reference, abs(reference - median) > 0.2 { return nil }
         return valid.filter { abs($0 - median) < 0.06 }.count >= 5 ? median : nil
     }
+}
+
+// MARK: - 共享 AR 尺长度模式落点解算与测物体几何
+
+/// AR 尺长度模式与测物体共用的落点选择逻辑：
+/// ARView raycast 优先（`.estimatedPlane + .any` 同时命中场景网格），
+/// 只有中心 LiDAR 深度看到更近前景、或同面且无估算命中时才用深度点。
+func resolveLengthSurfaceHit(
+    target: CGPoint,
+    depthPoint: ArPoint?,
+    depthNormal: ArPoint?,
+    geometryHits: [HitCandidate],
+    estimatedHits: [HitCandidate],
+    cameraPosition: ArPoint,
+    project: (ArPoint) -> CGPoint?
+) -> (position: ArPoint, normal: ArPoint?, planeId: UUID?, source: ReticleSource)? {
+    let plane = selectPlaceableHit(geometryHits)
+    let ray = (estimatedHits + geometryHits)
+        .filter { $0.distance.isFinite && $0.distance > 0 }
+        .min { $0.distance < $1.distance }
+    let usableDepth = depthPoint.flatMap { p -> ArPoint? in
+        if let pixel = project(p), pixel.distance(to: target) > 15 { return nil }
+        return p
+    }
+    let useDepth: Bool
+    if let hit = ray, let p = usableDepth {
+        let sameSurface = hit.position.distance(to: p) <= 0.025
+        useDepth = p.distance(to: cameraPosition) < hit.distance ||
+            (sameSurface && estimatedHits.isEmpty)
+    } else {
+        useDepth = ray == nil
+    }
+    if useDepth, let p = usableDepth {
+        let matching = plane.flatMap { $0.position.distance(to: p) <= 0.025 ? $0 : nil }
+        return (p, matching?.normal ?? depthNormal, matching?.planeId, .depth)
+    } else if let hit = ray {
+        let source: ReticleSource
+        if case .existingPlaneGeometry = hit.type { source = .plane }
+        else { source = .estimatedPlane }
+        return (hit.position, hit.normal, hit.planeId, source)
+    }
+    return nil
+}
+
+/// 将测物体底面角点齐平到平均高度（水平面），保证底边、顶边、竖边与半透明柱体严格重合。
+func objectBasePolygon(_ corners: [ArPoint]) -> [ArPoint] {
+    guard !corners.isEmpty else { return [] }
+    let baseY = corners.reduce(Float(0)) { $0 + $1.y } / Float(corners.count)
+    return corners.map { ArPoint($0.x, baseY, $0.z) }
+}
+
+/// 测物体底面中心点（用于竖直高度估算与柱体局部原点）。
+func objectBaseCenter(_ baseCorners: [ArPoint]) -> ArPoint {
+    guard !baseCorners.isEmpty else { return .zero }
+    return baseCorners.reduce(ArPoint.zero, +) / Float(baseCorners.count)
+}
+
+/// 计算底面真实长、宽（米），不再使用世界坐标轴对齐包围盒（AABB）。
+/// - 四边形：取两对对边的平均边长，较大为长、较小为宽（任意旋转角都准）。
+/// - 其他多边形：在 XZ 平面按各边方向求最小面积有向包围矩形。
+func objectBaseDimensions(_ baseCorners: [ArPoint]) -> (length: Double, width: Double)? {
+    let n = baseCorners.count
+    guard n >= 3 else { return nil }
+    if n == 4 {
+        let e0 = baseCorners[0].distance(to: baseCorners[1])
+        let e1 = baseCorners[1].distance(to: baseCorners[2])
+        let e2 = baseCorners[2].distance(to: baseCorners[3])
+        let e3 = baseCorners[3].distance(to: baseCorners[0])
+        let pairA = Double((e0 + e2) * 0.5)
+        let pairB = Double((e1 + e3) * 0.5)
+        return (length: max(pairA, pairB), width: min(pairA, pairB))
+    }
+    var bestArea = Double.greatestFiniteMagnitude
+    var bestLong = 0.0
+    var bestShort = 0.0
+    for i in 0..<n {
+        let a = baseCorners[i]
+        let b = baseCorners[(i + 1) % n]
+        let dx = Double(b.x - a.x)
+        let dz = Double(b.z - a.z)
+        let len = hypot(dx, dz)
+        guard len > 1e-6 else { continue }
+        let ux = dx / len, uz = dz / len
+        let vx = -uz, vz = ux
+        var minU = Double.greatestFiniteMagnitude, maxU = -Double.greatestFiniteMagnitude
+        var minV = Double.greatestFiniteMagnitude, maxV = -Double.greatestFiniteMagnitude
+        for p in baseCorners {
+            let pu = Double(p.x) * ux + Double(p.z) * uz
+            let pv = Double(p.x) * vx + Double(p.z) * vz
+            minU = min(minU, pu); maxU = max(maxU, pu)
+            minV = min(minV, pv); maxV = max(maxV, pv)
+        }
+        let spanU = maxU - minU
+        let spanV = maxV - minV
+        let area = spanU * spanV
+        if area < bestArea {
+            bestArea = area
+            bestLong = max(spanU, spanV)
+            bestShort = min(spanU, spanV)
+        }
+    }
+    guard bestArea < Double.greatestFiniteMagnitude else { return nil }
+    return (length: bestLong, width: bestShort)
+}
+
+/// 四边形中哪一对对边对应“长”（true = 边 0、2；false = 边 1、3）。
+func objectQuadPairAIsLength(_ baseCorners: [ArPoint]) -> Bool {
+    guard baseCorners.count == 4 else { return true }
+    let e0 = baseCorners[0].distance(to: baseCorners[1])
+    let e1 = baseCorners[1].distance(to: baseCorners[2])
+    let e2 = baseCorners[2].distance(to: baseCorners[3])
+    let e3 = baseCorners[3].distance(to: baseCorners[0])
+    return (e0 + e2) >= (e1 + e3)
+}
+
+/// 按相机视线在底面中心水平距离处的高度差估算物体高度（米，带符号，支持向上/向下）。
+func objectHeightEstimate(cameraPosition: ArPoint, cameraDirection: ArPoint, baseCenter: ArPoint) -> Float {
+    let dx = baseCenter.x - cameraPosition.x
+    let dz = baseCenter.z - cameraPosition.z
+    let dist = sqrt(dx * dx + dz * dz)
+    let horiz = sqrt(cameraDirection.x * cameraDirection.x + cameraDirection.z * cameraDirection.z)
+    guard horiz > 0.01 else { return 0 }
+    let aimY = cameraPosition.y + cameraDirection.y / horiz * dist
+    return aimY - baseCenter.y
+}
+
+/// 生成单位高度（底面 y=0、顶面 y=1）的精确棱柱网格顶点与三角形索引。
+/// 顶点以 origin 为局部原点，底面与顶面严格贴合用户画的多边形角点；
+/// 运行时只需改 entity.scale.y = height，无需每帧重建网格。
+func objectPrismMeshData(baseCorners: [ArPoint], origin: ArPoint) -> (vertices: [ArPoint], indices: [UInt32]) {
+    let n = baseCorners.count
+    guard n >= 3 else { return ([], []) }
+
+    var vertices: [ArPoint] = []
+    vertices.reserveCapacity(n * 2 + (n >= 5 ? 2 : 0))
+    for c in baseCorners {
+        vertices.append(ArPoint(c.x - origin.x, 0, c.z - origin.z))
+    }
+    for c in baseCorners {
+        vertices.append(ArPoint(c.x - origin.x, 1, c.z - origin.z))
+    }
+
+    var indices: [UInt32] = []
+    // 侧面：每条边两个三角形。
+    for i in 0..<n {
+        let j = (i + 1) % n
+        let bi = UInt32(i), bj = UInt32(j)
+        let ti = UInt32(n + i), tj = UInt32(n + j)
+        indices.append(contentsOf: [bi, bj, tj, bi, tj, ti])
+    }
+
+    // 底面与顶面封口（材质设置 faceCulling = .none，双面可见）。
+    if n == 3 {
+        indices.append(contentsOf: [0, 1, 2, 3, 5, 4])
+    } else if n == 4 {
+        func crossXZ(_ a: ArPoint, _ b: ArPoint, _ c: ArPoint) -> Float {
+            (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
+        }
+        let c1 = crossXZ(vertices[0], vertices[1], vertices[2])
+        let c2 = crossXZ(vertices[0], vertices[2], vertices[3])
+        if c1 * c2 >= 0 {
+            indices.append(contentsOf: [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6])
+        } else {
+            indices.append(contentsOf: [1, 2, 3, 1, 3, 0, 5, 7, 6, 5, 4, 7])
+        }
+    } else {
+        let bottomCenterIndex = UInt32(n * 2)
+        let topCenterIndex = UInt32(n * 2 + 1)
+        let centerXZ = vertices[0..<n].reduce(ArPoint.zero, +) / Float(n)
+        vertices.append(ArPoint(centerXZ.x, 0, centerXZ.z))
+        vertices.append(ArPoint(centerXZ.x, 1, centerXZ.z))
+        for i in 0..<n {
+            let j = (i + 1) % n
+            indices.append(contentsOf: [bottomCenterIndex, UInt32(i), UInt32(j)])
+            indices.append(contentsOf: [topCenterIndex, UInt32(n + j), UInt32(n + i)])
+        }
+    }
+    return (vertices, indices)
 }

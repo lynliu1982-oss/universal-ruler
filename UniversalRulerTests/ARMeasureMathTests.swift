@@ -1521,4 +1521,79 @@ extension ARMeasureMathTests {
         XCTAssertNil(BodyGeometry.depth([2,2,2,.nan,0], near: nil))
         XCTAssertEqual(BodyGeometry.depth([2,2,2,2,2,4,4], near: 2), 2)
     }
+
+    func testObjectBaseDimensionsIgnoresWorldRotation() throws {
+        // 60cm × 80cm rectangle rotated 25° in XZ: old AABB inflated 60cm to ~88cm.
+        let angle: Float = 25 * .pi / 180
+        let c = cos(angle), s = sin(angle)
+        func rot(_ x: Float, _ z: Float, _ y: Float) -> ArPoint {
+            ArPoint(x * c - z * s, y, x * s + z * c)
+        }
+        let corners = [
+            rot(0, 0, 0.002),
+            rot(0.80, 0, -0.002),
+            rot(0.80, 0.60, 0.001),
+            rot(0, 0.60, -0.001),
+        ]
+        let base = objectBasePolygon(corners)
+        XCTAssertEqual(base.count, 4)
+        for p in base { XCTAssertEqual(p.y, 0, accuracy: 0.0001) }
+
+        let dims = try XCTUnwrap(objectBaseDimensions(base))
+        XCTAssertEqual(dims.length, 0.80, accuracy: 0.001)
+        XCTAssertEqual(dims.width, 0.60, accuracy: 0.001)
+        XCTAssertTrue(objectQuadPairAIsLength(base))
+
+        let rotatedFirst = [base[1], base[2], base[3], base[0]]
+        XCTAssertFalse(objectQuadPairAIsLength(rotatedFirst))
+    }
+
+    func testObjectPrismMeshMatchesBaseCornersAndHeightEstimate() throws {
+        let base = objectBasePolygon([
+            ArPoint(0, 0.1, 0),
+            ArPoint(0.5, 0.1, 0.2),
+            ArPoint(0.3, 0.1, 0.7),
+            ArPoint(-0.2, 0.1, 0.5),
+        ])
+        let origin = objectBaseCenter(base)
+        let mesh = objectPrismMeshData(baseCorners: base, origin: origin)
+        XCTAssertEqual(mesh.vertices.count, 8)
+        XCTAssertEqual(mesh.indices.count, 36) // 4 sides (24) + bottom (6) + top (6)
+        XCTAssertTrue(mesh.indices.allSatisfy { Int($0) < mesh.vertices.count })
+        for i in 0..<4 {
+            let worldBottom = origin + mesh.vertices[i]
+            XCTAssertEqual(worldBottom.x, base[i].x, accuracy: 1e-5)
+            XCTAssertEqual(worldBottom.y, base[i].y, accuracy: 1e-5)
+            XCTAssertEqual(worldBottom.z, base[i].z, accuracy: 1e-5)
+            XCTAssertEqual(mesh.vertices[i + 4].y, 1, accuracy: 1e-5)
+        }
+
+        // Camera 2m away at y=1.0 looking upward at 14° toward box top at center.
+        let cameraPos = ArPoint(origin.x, 1.0, origin.z + 2.0)
+        let cameraDir = ArPoint(0, 0.25, -1).normalized
+        let h = objectHeightEstimate(cameraPosition: cameraPos, cameraDirection: cameraDir, baseCenter: origin)
+        XCTAssertEqual(h, 1.4, accuracy: 0.001)
+    }
+
+    func testResolveLengthSurfaceHitPrefersCloserDepth() throws {
+        let hit = HitCandidate(
+            type: .existingPlaneGeometry,
+            position: ArPoint(0, 0, -1.2),
+            normal: ArPoint(0, 0, 1),
+            planeId: UUID(),
+            distance: 1.2,
+            planeCenter: nil, planeExtent: nil, planeTransform: nil
+        )
+        let resolved = try XCTUnwrap(resolveLengthSurfaceHit(
+            target: CGPoint(x: 200, y: 400),
+            depthPoint: ArPoint(0, 0, -0.8),
+            depthNormal: ArPoint(0, 0, 1),
+            geometryHits: [hit],
+            estimatedHits: [],
+            cameraPosition: .zero,
+            project: { _ in CGPoint(x: 200, y: 400) }
+        ))
+        XCTAssertEqual(resolved.source, .depth)
+        XCTAssertEqual(resolved.position.z, -0.8, accuracy: 1e-5)
+    }
 }
