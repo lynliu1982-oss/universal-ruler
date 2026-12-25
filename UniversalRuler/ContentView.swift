@@ -1780,7 +1780,7 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
             if let mesh = try? MeshResource.generate(from: [descriptor]) {
                 var material = UnlitMaterial(color: .yellow)
                 material.blending = .transparent(opacity: .init(floatLiteral: 0.5))
-                material.faceCulling = .none
+                if #available(iOS 18.0, *) { material.faceCulling = .none }
                 let entity = ModelEntity(mesh: mesh, materials: [material])
                 rootAnchor.addChild(entity)
                 prismEntity = entity
