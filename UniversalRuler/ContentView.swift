@@ -2424,8 +2424,7 @@ private struct ReviewCardView: View {
         if visible {
             ZStack(alignment: .topTrailing) {
                 HStack(spacing: 8) {
-                    Image(systemName: "envelope.fill")
-                        .font(.system(size: 44)).foregroundStyle(Color(red: 0.93, green: 0.62, blue: 0.05))
+                    Image("ReviewEnvelope").resizable().scaledToFit()
                         .frame(width: 84, height: 84)
                     VStack(spacing: 4) {
                         Text("您的支持是我的动力").font(.system(size: 16, weight: .bold)).foregroundStyle(ink)
