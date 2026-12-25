@@ -337,7 +337,7 @@ private struct HeightMeasureView: View {
             ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
                 if phase == .active && size.size.height > size.size.width {
-                    HeightCamera(status: $state, debug: $debug, mode: mode).id(generation).ignoresSafeArea()
+                    HeightCamera(status: $state, debug: $debug, mode: mode, test: humanTest, front: frontTest).id(generation).ignoresSafeArea()
                 }
                 VStack(spacing: 12) {
                     if size.size.height <= size.size.width {
@@ -351,6 +351,8 @@ private struct HeightMeasureView: View {
                             case .shoulders: Text("Face the camera with both shoulders relaxed and visible.")
                             }
                         case .steady: Text("Stand straight and hold still")
+                        case .floor: Text("请露出双脚下方一小片平地，保持手机稳定")
+                        case .checking: Text("正在复核身高，请站直别动")
                         case .depth:
                             // "Not measured" means Vision had no usable LiDAR depth on the body;
                             // moving closer would push the feet out of frame, so don't suggest it.
@@ -392,14 +394,8 @@ private struct HeightMeasureView: View {
                     }
                     .pickerStyle(.segmented).environment(\.colorScheme, .dark)
                     .onChange(of: mode) { _, _ in state = .frame; generation += 1 }
-                    .onChange(of: humanTest) { _, v in
-                        UserDefaults.standard.set(v, forKey: "humanTest")
-                        state = .frame; generation += 1
-                    }
-                    .onChange(of: frontTest) { _, v in
-                        UserDefaults.standard.set(v, forKey: "frontTest")
-                        state = .frame; generation += 1
-                    }
+                    .onChange(of: humanTest) { _, _ in state = .frame; debug = HeightDebug(); generation += 1 }
+                    .onChange(of: frontTest) { _, _ in state = .frame; debug = HeightDebug(); generation += 1 }
                 }
                 .multilineTextAlignment(.center).foregroundStyle(.white)
                 .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
@@ -407,7 +403,9 @@ private struct HeightMeasureView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .topLeading) {
-                debugPanel.padding(.top, 58).padding(.leading, 8) // 常显（构建 65）：认不出时能看到卡在哪
+                if mode != .height || developerMode || humanTest {
+                    debugPanel.padding(.top, 58).padding(.leading, 8)
+                }
             }
             .overlay {
                 if (humanTest || developerMode), let box = debug.humanBox {
@@ -416,7 +414,7 @@ private struct HeightMeasureView: View {
                         let scale = max(size.width / iw, size.height / ih)
                         let ox = (size.width - iw * scale) / 2, oy = (size.height - ih * scale) / 2
                         // 前置预览镜像：框 x 坐标翻转（构建 81）
-                        let bx = frontTest ? 1 - box.maxX : box.minX
+                        let bx = humanTest && frontTest ? 1 - box.maxX : box.minX
                         let r = CGRect(x: ox + bx * iw * scale,
                                        y: oy + (1 - box.maxY) * ih * scale,
                                        width: box.width * iw * scale,
@@ -486,10 +484,10 @@ private struct HeightMeasureView: View {
 }
 
 private enum HeightState: Equatable {
-    case frame, steady, depth, unsupported, denied, failure, done(Float)
+    case frame, steady, depth, floor, checking, unsupported, denied, failure, done(Float)
     var canRetry: Bool {
         switch self {
-        case .failure, .done, .depth, .steady: return true
+        case .failure, .done, .depth, .steady, .floor, .checking: return true
         default: return false
         }
     }
@@ -523,7 +521,11 @@ private struct HeightCamera: UIViewRepresentable {
     @Binding var status: HeightState
     @Binding var debug: HeightDebug
     let mode: BodyMode
-    func makeCoordinator() -> HeightCapture { HeightCapture($status, debug: $debug, mode: mode) }
+    let test: Bool
+    let front: Bool
+    func makeCoordinator() -> HeightCapture {
+        HeightCapture($status, debug: $debug, mode: mode, test: test, front: front)
+    }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
         view.preview.videoGravity = .resizeAspectFill
@@ -538,7 +540,12 @@ private struct HeightCamera: UIViewRepresentable {
     }
 }
 
-private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate {
+private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate, AVCaptureDataOutputSynchronizerDelegate {
+    private let test: Bool
+    private let useFront: Bool
+    private var sync: AVCaptureDataOutputSynchronizer?
+    private let motion = CMMotionManager()
+    private var standing = StandingHeightWindow()
     let session = AVCaptureSession()
     private static let captureQueue = DispatchQueue(label: "ruler.height", qos: .userInitiated)
     private var queue: DispatchQueue { Self.captureQueue }
@@ -554,7 +561,9 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private let status: Binding<HeightState>
     private let debug: Binding<HeightDebug>
     private let mode: BodyMode
-    init(_ status: Binding<HeightState>, debug: Binding<HeightDebug>, mode: BodyMode) {
+    init(_ status: Binding<HeightState>, debug: Binding<HeightDebug>, mode: BodyMode, test: Bool, front: Bool) {
+        self.test = test
+        self.useFront = test && front
         self.status = status
         self.debug = debug
         self.mode = mode
@@ -565,7 +574,7 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
             self.status.wrappedValue = value
-            self.debug.wrappedValue.state = ["frame":"等全身入镜","steady":"站直别动","depth":"没测到深度","unsupported":"不支持","denied":"没相机权限","failure":"相机不可用"].first { String(describing: value).hasPrefix($0.key) }?.value ?? "已测出"
+            self.debug.wrappedValue.state = ["frame":"等全身入镜","steady":"站直别动","floor":"等脚下地面","checking":"复核中","depth":"没测到深度","unsupported":"不支持","denied":"没相机权限","failure":"相机不可用"].first { String(describing: value).hasPrefix($0.key) }?.value ?? "已测出"
         }
     }
 
@@ -580,8 +589,6 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
 
     func start() {
         // 人形框只看画面不用雷达（构建 76）：测试模式可切前置
-        let useFront = UserDefaults.standard.bool(forKey: "humanTest")
-            && UserDefaults.standard.bool(forKey: "frontTest")
         let camera = useFront
             ? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
             : AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
@@ -599,6 +606,9 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         active = false
         queue.async {
             self.locked = true
+            self.motion.stopDeviceMotionUpdates()
+            self.sync?.setDelegate(nil, queue: nil)
+            self.sync = nil
             self.video.setSampleBufferDelegate(nil, queue: nil)
             self.depth.setDelegate(nil, callbackQueue: nil)
             self.session.stopRunning()
@@ -655,13 +665,34 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         if let c = video.connection(with: .video), c.isCameraIntrinsicMatrixDeliverySupported {
             c.isCameraIntrinsicMatrixDeliveryEnabled = true
         }
-        // 手动配对（构建 66）：不用系统同步器，画面帧到达时取最近一帧深度，
-        // 容差放宽到 0.5 秒；人站着不动，深度晚一点不影响结果，最后取中位数。
-        video.setSampleBufferDelegate(self, queue: queue)
-        depth.setDelegate(self, callbackQueue: queue)
         session.commitConfiguration()
+        if mode == .height && !test {
+            guard motion.isDeviceMotionAvailable else { publish(.failure); return }
+            motion.deviceMotionUpdateInterval = 1.0 / 60
+            motion.startDeviceMotionUpdates()
+            // 以较慢的深度流为主时钟；只处理同一采集时刻的画面，不复用上次深度。
+            let pair = AVCaptureDataOutputSynchronizer(dataOutputs: [depth, video])
+            sync = pair
+            pair.setDelegate(self, queue: queue)
+        } else {
+            video.setSampleBufferDelegate(self, queue: queue)
+            depth.setDelegate(self, callbackQueue: queue)
+        }
         session.startRunning()
-        if !session.isRunning { publish(.failure) }
+        if !session.isRunning { motion.stopDeviceMotionUpdates(); publish(.failure) }
+    }
+
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                                didOutput data: AVCaptureSynchronizedDataCollection) {
+        guard !locked, synchronizer === sync else { return }
+        guard let image = data.synchronizedData(for: video) as? AVCaptureSynchronizedSampleBufferData,
+              !image.sampleBufferWasDropped,
+              let lidar = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData,
+              !lidar.depthDataWasDropped else {
+            if CACurrentMediaTime() - lastFrame > 1.5 { standing = StandingHeightWindow(); publish(.depth) }
+            return
+        }
+        process(image.sampleBuffer, paired: lidar.depthData)
     }
 
     func depthDataOutput(_ output: AVCaptureDepthDataOutput,
@@ -673,14 +704,19 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        process(sampleBuffer, paired: nil)
+    }
+
+    private func process(_ sampleBuffer: CMSampleBuffer, paired: AVDepthData?) {
         let time = CACurrentMediaTime()
         guard !locked, time - lastFrame >= 0.25 else { return }
+        let motionSample = motion.deviceMotion
         let interval = lastFrame == -.infinity ? 0 : time - lastFrame
         lastFrame = time
         var d = HeightDebug()
         d.device = deviceInfo
         // 人形框测试（构建 75）：后置摄像头，单独判有没有人
-        if UserDefaults.standard.bool(forKey: "humanTest") {
+        if test {
             let rectReq = VNDetectHumanRectanglesRequest()
             rectReq.upperBodyOnly = false
             let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
@@ -695,14 +731,9 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
         d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
-        guard let depthData = latestDepth, time - latestDepthTime <= 0.5 else {
-            // 认人和深度解耦（构建 66）：没深度也先认人，反馈不假报没人。
-            d.depth = "等深度"
-            let poseOnly = VNDetectHumanBodyPoseRequest()
-            let h = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
-            try? h.perform([poseOnly])
-            d.pose = poseOnly.results?.isEmpty == false ? "识别到人（等深度）" : "没识别到人"
-            updateDebug(d); return
+        let widthDepth = time - latestDepthTime <= 0.5 ? latestDepth : nil
+        guard let depthData = (mode == .height ? paired : widthDepth) else {
+            d.depth = "等深度"; publish(.depth); updateDebug(d); return
         }
         d.calib = depthData.cameraCalibrationData == nil ? "无" : "有"
         let request = VNDetectHumanBodyPose3DRequest()
@@ -722,25 +753,35 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             }
             return
         }
-        // 先认框（构建 91）：没人形框，三维不跑，小物体误读挡在门外
+        func retry(_ state: HeightState, _ reason: String) {
+            standing = StandingHeightWindow()
+            d.pose = reason; d.samples = "0/5"; d.height = "-"
+            publish(state); updateDebug(d)
+        }
+        guard let motionSample else { retry(.steady, "等待重力方向"); return }
+        let rotation = motionSample.rotationRate
+        guard max(abs(rotation.x), abs(rotation.y), abs(rotation.z)) < 0.35 else {
+            retry(.steady, "请握稳手机"); return
+        }
         let rectReq = VNDetectHumanRectanglesRequest()
         rectReq.upperBodyOnly = false
         let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
         try? rh.perform([rectReq])
-        guard let bestRect = rectReq.results?.max(by: { $0.confidence < $1.confidence }), bestRect.confidence > 0.5 else {
-            d.pose = "人形框：没人，不测"
-            publish(.frame); updateDebug(d); return
-        }
+        guard let people = rectReq.results?.filter({ $0.confidence > 0.5 }), people.count == 1,
+              let bestRect = people.first else { retry(.frame, "请只让一个人入镜"); return }
         let box = bestRect.boundingBox
         d.humanBox = box; d.humanConf = bestRect.confidence
-        do { try handler.perform([request]) }
-        catch { samples = HeightSamples(); publish(.failure); return }
+        let segmentation = VNGeneratePersonSegmentationRequest()
+        segmentation.qualityLevel = .balanced
+        segmentation.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        do { try handler.perform([request, segmentation]) }
+        catch { retry(.depth, "等待有效的同步画面"); return }
         d.pose = request.results?.isEmpty == false ? "识别到人" : "没识别到人"
         guard let pose = request.results?.first,
               let head = try? pose.pointInImage(.topHead),
               let left = try? pose.pointInImage(.leftAnkle),
               let right = try? pose.pointInImage(.rightAnkle) else {
-            samples = HeightSamples(); publish(.frame); updateDebug(d); return
+            retry(.frame, "请完整露出头和双脚"); return
         }
         d.marks = [("头", head), ("左脚", left), ("右脚", right)].map {
             HeightDebug.Mark(name: $0.0, x: Double($0.1.x), y: Double($0.1.y))
@@ -754,13 +795,13 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         d.points = String(format: "h %.2f,%.2f  l %.2f,%.2f  r %.2f,%.2f",
                           Double(head.x), Double(head.y), Double(left.x), Double(left.y),
                           Double(right.x), Double(right.y))
-        d.estimate = pose.heightEstimation == .measured ? "实测" : "没测到"
-        d.height = String(format: "%.1f cm", Double(pose.bodyHeight * 100))
+        let vision: Float? = pose.heightEstimation == .measured ? pose.bodyHeight : nil
+        d.estimate = vision.map { String(format: "骨骼 %.0f cm", Double($0 * 100)) } ?? "无骨骼实测"
         let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: VNPoint) -> Bool in
             point.x > 0 && point.x < 1 && point.y > 0.01 && point.y < 0.995
         }
         guard pointsInFrame, head.y > max(left.y, right.y) else {
-            samples = HeightSamples(); publish(.frame); updateDebug(d); return
+            retry(.frame, "请完整露出头和双脚"); return
         }
         // 框内比例把关（构建 91）：头贴框顶、脚贴框底、跨度占框高六成以上，
         // 框角落里的小人三维点不算
@@ -769,35 +810,29 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         let feetInBox = min(left.y, right.y) < box.minY + boxH * 0.25
         let spanOK = (head.y - min(left.y, right.y)) > boxH * 0.6
         let xInBox = [head, left, right].allSatisfy { $0.x > box.minX - box.width * 0.2 && $0.x < box.maxX + box.width * 0.2 }
-        guard headInBox, feetInBox, spanOK, xInBox else {
-            d.pose = "三维点不在人形框比例内，不测"
-            publish(.frame); updateDebug(d); return
+        guard headInBox, feetInBox, spanOK, xInBox, boxH > 0.28,
+              let mask = segmentation.results?.first?.pixelBuffer else {
+            retry(.frame, "请站直并露出双脚"); return
         }
-        // 超过 4.5 米深度不可靠，不采样（构建 88）
-        let dmap = depthData.depthDataMap
-        CVPixelBufferLockBaseAddress(dmap, .readOnly)
-        let dw = CVPixelBufferGetWidth(dmap), dh = CVPixelBufferGetHeight(dmap)
-        let dstride = CVPixelBufferGetBytesPerRow(dmap)
-        let dbase = CVPixelBufferGetBaseAddress(dmap)!
-        let dx = min(dw - 1, max(0, Int(Double(head.x) * Double(dw))))
-        let dy = min(dh - 1, max(0, Int((1 - Double(head.y)) * Double(dh))))
-        let headDepth = Double(dbase.advanced(by: dy * dstride + dx * 4)
-            .assumingMemoryBound(to: Float32.self).pointee)
-        CVPixelBufferUnlockBaseAddress(dmap, .readOnly)
-        if headDepth > 4.5 {
-            d.pose = String(format: "太远了（%.1f 米），站到 4 米内", headDepth)
-            publish(.depth); updateDebug(d); return
-        }
-        let measured = pose.heightEstimation == .measured
-        finish(pose.bodyHeight, measured: measured, time: time)
-        d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
-        d.spread = String(format: "%.1f", Double(samples.spread * 100))
-        // 身高显示中位数（构建 73）：与判定同一组数据，不显示最后一帧
-        if samples.count == 5 {
-            let sorted = samples.values.sorted()
-            d.height = String(format: "%.1f cm", Double(sorted[2] * 100))
-        }
-        updateDebug(d) // 锁定后 captureOutput 直接返回，指标定格在这组数据
+        let g = motionSample.gravity
+        let gravity = SIMD3(Float(g.x), Float(g.y), Float(g.z))
+        let reading: StandingHeight.Reading
+        do {
+            reading = try measureStanding(mask: mask, depth: depthData, box: box,
+                head: CGPoint(x: head.x, y: head.y), left: CGPoint(x: left.x, y: left.y),
+                right: CGPoint(x: right.x, y: right.y), gravity: gravity)
+        } catch is MissingPose { retry(.frame, "请完整露出头顶、双脚和脚下地面"); return }
+        catch { retry(.floor, "请对准脚边平坦地面，保持手机稳定"); return }
+        let result = standing.add(reading, vision: vision, time: time)
+        d.pose = standing.verifying ? "正在复核地面与头顶" : "头顶至地面"
+        d.samples = "\(standing.values.count)/\(standing.required)"
+        d.spread = String(format: "%.1f", Double(standing.spread * 100))
+        d.height = result.map { String(format: "%.1f cm", Double($0 * 100)) } ?? "复核中"
+        if let result {
+            locked = true; motion.stopDeviceMotionUpdates()
+            publish(.done(result)); session.stopRunning()
+        } else { publish(standing.verifying ? .checking : .steady) }
+        updateDebug(d)
     }
 
     private func finish(_ value: Float, measured: Bool, time: Double) {
@@ -812,6 +847,84 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
 private extension HeightCapture {
     struct MissingDepth: Error {}
     struct MissingPose: Error {}
+
+    func measureStanding(mask: CVPixelBuffer, depth: AVDepthData, box: CGRect, head: CGPoint,
+                         left: CGPoint, right: CGPoint, gravity: SIMD3<Float>) throws -> StandingHeight.Reading {
+        guard let calibration = depth.cameraCalibrationData,
+              CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8,
+              CVPixelBufferLockBaseAddress(mask, .readOnly) == kCVReturnSuccess else { throw MissingDepth() }
+        defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+        let mw = CVPixelBufferGetWidth(mask), mh = CVPixelBufferGetHeight(mask)
+        let maskStride = CVPixelBufferGetBytesPerRow(mask)
+        guard let pixels = CVPixelBufferGetBaseAddress(mask), mw > 0, mh > 0 else { throw MissingPose() }
+        let w = min(mw, mh), h = max(mw, mh)
+        func person(_ x: Int, _ y: Int) -> Bool {
+            guard x >= 0, y >= 0, x < w, y < h else { return false }
+            let offset = mw <= mh ? y * maskStride + x : (mh - 1 - x) * maskStride + y
+            return pixels.load(fromByteOffset: offset, as: UInt8.self) > 127
+        }
+        func inside(_ p: CGPoint) -> Bool { person(Int(p.x * CGFloat(w)), Int((1 - p.y) * CGFloat(h))) }
+        let foot = left.y < right.y ? left : right
+        let radius = min(0.11, max(0.04, box.width * 0.24))
+        guard let top = StandingHeight.edge(width: w, height: h, around: head, radius: radius,
+                                           top: true, foreground: person),
+              let sole = StandingHeight.edge(width: w, height: h, around: foot, radius: radius,
+                                            top: false, foreground: person),
+              top.y < 0.994, sole.y > 0.03, abs(top.y - head.y) < box.height * 0.09,
+              sole.y <= foot.y + 0.01, abs(left.y - right.y) < box.height * 0.085 else { throw MissingPose() }
+        let map = depth.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32).depthDataMap
+        let dw = CVPixelBufferGetWidth(map), dh = CVPixelBufferGetHeight(map)
+        guard dw > dh, dh > 0, CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32,
+              CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { throw MissingDepth() }
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(map) else { throw MissingDepth() }
+        let row = CVPixelBufferGetBytesPerRow(map)
+        let size = CGSize(width: dw, height: dh)
+        let k = scaledDepthIntrinsics(cameraIntrinsics: calibration.intrinsicMatrix,
+                                      imageSize: calibration.intrinsicMatrixReferenceDimensions, depthSize: size)
+        func z(_ x: Int, _ y: Int) -> Float? {
+            guard x >= 0, y >= 0, x < dw, y < dh else { return nil }
+            let v = base.load(fromByteOffset: y * row + x * MemoryLayout<Float>.stride, as: Float.self)
+            return v.isFinite && v > 0.25 && v <= 4.5 ? v : nil
+        }
+        func portrait(_ x: Int, _ y: Int) -> CGPoint {
+            CGPoint(x: 1 - (CGFloat(y) + 0.5) / size.height, y: 1 - (CGFloat(x) + 0.5) / size.width)
+        }
+        // 用轮廓内侧的小片前景测距，反投影仍使用真正的头顶边缘，避免采到墙面。
+        func surface(_ p: CGPoint, inset: CGFloat) throws -> SIMD3<Float> {
+            let pixel = BodyGeometry.pixel(p, size: size)
+            let cx = Int(pixel.x + inset * size.width), cy = Int(pixel.y)
+            var values: [Float] = []
+            for x in (cx - 2)...(cx + 2) {
+                for y in (cy - 2)...(cy + 2) where inside(portrait(x, y)) {
+                    if let value = z(x, y) { values.append(value) }
+                }
+            }
+            guard let depth = BodyGeometry.depth(values, near: nil) else { throw MissingDepth() }
+            return BodyGeometry.position(pixel, z: depth, k: k)
+        }
+        let crown = try surface(top, inset: max(0.018 * box.height, 2.5 / size.width))
+        let ankle = try surface(foot, inset: -0.009 * box.height)
+        // 脚前两条不同距离的地面采样带，剔除鞋和人体；高度不一致时不锁定。
+        let origin = BodyGeometry.pixel(sole, size: size)
+        let gap = max(3, Int(min(0.025 * box.height, sole.y * 0.35) * size.width))
+        let half = max(5, Int(min(0.15, box.width * 0.55) * size.height))
+        func ground(_ offset: Int) -> [SIMD3<Float>] {
+            var points: [SIMD3<Float>] = []
+            let cx = Int(origin.x) + offset, cy = Int(origin.y)
+            for x in (cx - 1)...(cx + 1) {
+                for y in stride(from: cy - half, through: cy + half, by: max(1, half / 10)) {
+                    guard let value = z(x, y), !inside(portrait(x, y)) else { continue }
+                    let p = CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(y) + 0.5)
+                    points.append(BodyGeometry.position(p, z: value, k: k))
+                }
+            }
+            return points
+        }
+        guard let result = StandingHeight.solve(crown: crown, ankle: ankle, nearFloor: ground(gap * 2),
+                                                farFloor: ground(gap), gravity: gravity) else { throw MissingDepth() }
+        return result
+    }
 
     func width(_ handler: VNImageRequestHandler, depth: AVDepthData) throws -> Float {
         let bodies = VNDetectHumanBodyPoseRequest()
@@ -1385,9 +1498,11 @@ private final class ContourCapture: NSObject, AVCaptureVideoDataOutputSampleBuff
 import ARKit
 import RealityKit
 
-private func discEntity(color: UIColor, radius: Float = 0.35) -> ModelEntity {
-    let e = ModelEntity(mesh: .generateSphere(radius: radius),
-                        materials: [SimpleMaterial(color: color, isMetallic: false)])
+private func discEntity(radius: Float = 0.35) -> ModelEntity {
+    // 明确使用透明混合，让靠近镜头的一段仍能看见衣服和脚面。
+    var material = UnlitMaterial(color: .white)
+    material.blending = .transparent(opacity: .init(floatLiteral: 0.30))
+    let e = ModelEntity(mesh: .generateSphere(radius: radius), materials: [material])
     e.scale = SIMD3<Float>(1, 0.02, 1)
     return e
 }
@@ -1414,10 +1529,19 @@ private final class AimEngine: NSObject, ARSessionDelegate {
     private var anchor: AnchorEntity?
     func start(_ view: ARView) {
         arView = view
+        view.automaticallyConfigureSession = false
+        view.session.delegateQueue = .main
         view.session.delegate = self
         let config = ARWorldTrackingConfiguration()
         config.planeDetection = [.horizontal, .vertical]
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) { config.sceneReconstruction = .mesh }
+        // 只遮住人身后的盘面；纯人像蒙版会连身前的部分一起抹掉。
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth) {
+            config.frameSemantics.insert(.personSegmentationWithDepth)
+        }
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+            view.environment.sceneUnderstanding.options = [.occlusion]
+        }
         view.session.run(config)
         let anchor = AnchorEntity(world: .zero)
         view.scene.addAnchor(anchor)
@@ -1553,10 +1677,10 @@ struct ManualHeightView: View {
         guard let aim else { return }
         if ground == nil {
             ground = aim
-            let g = discEntity(color: UIColor.white.withAlphaComponent(0.35))
+            let g = discEntity()
             g.position = aim
             engine.add(g)
-            let t = discEntity(color: UIColor.white.withAlphaComponent(0.35))
+            let t = discEntity()
             t.position = aim
             engine.add(t)
             topDisc = t
@@ -1655,6 +1779,9 @@ private struct ObjectMeasureARView: UIViewRepresentable {
         let arView = ARView(frame: .zero)
         arView.automaticallyConfigureSession = false
         let (configuration, depthSupported) = makeARLengthConfiguration(includeSmoothedDepth: true)
+        if configuration.sceneReconstruction == .mesh {
+            arView.environment.sceneUnderstanding.options = [.occlusion]
+        }
         model.setDepthSupported(depthSupported)
         context.coordinator.arView = arView
         arView.session.delegateQueue = .main
@@ -1669,6 +1796,56 @@ private struct ObjectMeasureARView: UIViewRepresentable {
         coordinator.model.resetHandler = nil
         uiView.session.delegate = nil
         uiView.session.pause()
+    }
+}
+
+// 虚线和白点是 SwiftUI 覆盖层，不参与 RealityKit 的深度测试。
+// 每帧只锁一次深度图，完成本帧投影后立即释放。
+private final class ObjectOverlayDepth {
+    private let map: CVPixelBuffer
+    private let confidence: CVPixelBuffer?
+    private let viewport: CGSize
+    private let imageTransform: CGAffineTransform
+    private let width: Int
+    private let height: Int
+
+    init?(frame: ARFrame, viewport: CGSize, displayTransform: CGAffineTransform) {
+        guard let data = frame.smoothedSceneDepth ?? frame.sceneDepth else { return nil }
+        let depth = data.depthMap
+        guard CVPixelBufferGetPixelFormatType(depth) == kCVPixelFormatType_DepthFloat32,
+              CVPixelBufferLockBaseAddress(depth, .readOnly) == kCVReturnSuccess else { return nil }
+        map = depth
+        width = CVPixelBufferGetWidth(depth)
+        height = CVPixelBufferGetHeight(depth)
+        self.viewport = viewport
+        imageTransform = displayTransform.inverted()
+        if let levels = data.confidenceMap,
+           CVPixelBufferGetPixelFormatType(levels) == kCVPixelFormatType_OneComponent8,
+           CVPixelBufferGetWidth(levels) == CVPixelBufferGetWidth(depth),
+           CVPixelBufferGetHeight(levels) == CVPixelBufferGetHeight(depth),
+           CVPixelBufferLockBaseAddress(levels, .readOnly) == kCVReturnSuccess {
+            confidence = levels
+        } else {
+            confidence = nil
+        }
+    }
+
+    deinit {
+        if let confidence { CVPixelBufferUnlockBaseAddress(confidence, .readOnly) }
+        CVPixelBufferUnlockBaseAddress(map, .readOnly)
+    }
+
+    func surface(at screen: CGPoint) -> Float? {
+        let uv = CGPoint(x: screen.x / viewport.width, y: screen.y / viewport.height).applying(imageTransform)
+        guard uv.x >= 0, uv.x < 1, uv.y >= 0, uv.y < 1,
+              let base = CVPixelBufferGetBaseAddress(map) else { return nil }
+        let x = Int(uv.x * CGFloat(width)), y = Int(uv.y * CGFloat(height))
+        if let confidence, let levels = CVPixelBufferGetBaseAddress(confidence) {
+            let offset = y * CVPixelBufferGetBytesPerRow(confidence) + x
+            guard levels.load(fromByteOffset: offset, as: UInt8.self) >= UInt8(ARConfidenceLevel.medium.rawValue) else { return nil }
+        }
+        let offset = y * CVPixelBufferGetBytesPerRow(map) + x * MemoryLayout<Float>.stride
+        return base.load(fromByteOffset: offset, as: Float.self)
     }
 }
 
@@ -1741,7 +1918,8 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
         syncCornerAnchors(session: session)
         model.updateHeight(cameraPosition: cameraPos, cameraDirection: cameraDir)
         syncPrismEntity(arView: arView)
-        updateOverlays(arView: arView, camera: camera)
+        let depth = model.closed ? ObjectOverlayDepth(frame: frame, viewport: viewSize, displayTransform: displayTransform) : nil
+        updateOverlays(arView: arView, camera: camera, depth: depth)
     }
 
     private func syncCornerAnchors(session: ARSession) {
@@ -1790,7 +1968,8 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
             descriptor.primitives = .triangles(meshData.indices)
             if let mesh = try? MeshResource.generate(from: [descriptor]) {
                 var material = UnlitMaterial(color: .yellow)
-                material.blending = .transparent(opacity: .init(floatLiteral: 0.5))
+                // 前后面重叠时也能看清物体，背面交给场景深度遮挡。
+                material.blending = .transparent(opacity: .init(floatLiteral: 0.24))
                 if #available(iOS 18.0, *) { material.faceCulling = .none }
                 let entity = ModelEntity(mesh: mesh, materials: [material])
                 rootAnchor.addChild(entity)
@@ -1807,7 +1986,7 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
-    private func updateOverlays(arView: ARView, camera: ARCamera?) {
+    private func updateOverlays(arView: ARView, camera: ARCamera?, depth: ObjectOverlayDepth? = nil) {
         var lines: [SegmentLineOverlay] = []
         var dots: [EndpointDotOverlay] = []
         var labels: [LabelOverlay] = []
@@ -1824,6 +2003,8 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
             guard let cameraTransform,
                   visibleSegmentTip(world, cameraTransform: cameraTransform, tip: tip,
                                     otherTip: otherTip, bounds: bounds, project: { arView.project($0) }) else { return }
+            if let depth, SegmentLineOverlay.isOccluded(depth: forwardDepth(world, cameraTransform: cameraTransform),
+                                                       by: depth.surface(at: tip)) { return }
             dots.append(EndpointDotOverlay(id: id, point: tip, isPending: isPending, scale: scale))
         }
 
@@ -1877,13 +2058,27 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
             var edgeCandidates: [[CandidateEdge]] = Array(repeating: [], count: n)
             var verticalCandidates: [CandidateEdge] = []
 
+            func appendEdge(_ id: String, _ a: ArPoint, _ b: ArPoint) -> SegmentLineOverlay? {
+                guard let edge = arProjectedEdge(arView: arView, from: a, to: b) else { return nil }
+                var line = SegmentLineOverlay(id: id, from: edge.from, to: edge.to)
+                if let z = edge.inverseDepth {
+                    line.startScale = SegmentLineOverlay.scale(z.start)
+                    line.endScale = SegmentLineOverlay.scale(z.end)
+                    if let depth {
+                        line.maskDashes(startInverseZ: z.start, endInverseZ: z.end, surfaceAt: depth.surface(at:))
+                    }
+                }
+                lines.append(line)
+                return line
+            }
+
             // 底面边、顶面边与竖直边统一用 AR 尺黄色虚线与白点绘制。
             for i in 0..<n {
                 let j = (i + 1) % n
                 let ba = base[i], bb = base[j]
-                if let (from, to, start, end) = arClippedScreenSegment(arView: arView, from: ba, to: bb) {
-                    lines.append(SegmentLineOverlay(id: "bot-\(i)", from: from, to: to, startScale: start, endScale: end))
-                    appendDot("dot-bot-\(i)", world: ba, tip: from, otherTip: to, isPending: false, scale: start)
+                if let line = appendEdge("bot-\(i)", ba, bb) {
+                    let from = line.from, to = line.to
+                    appendDot("dot-bot-\(i)", world: ba, tip: from, otherTip: to, isPending: false, scale: line.startScale)
                     edgeCandidates[i].append(CandidateEdge(
                         midpoint3D: ba.midpoint(bb),
                         labelPoint: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds)
@@ -1891,16 +2086,16 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
                 }
                 if hasHeight {
                     let ta = top[i], tb = top[j]
-                    if let (from, to, start, end) = arClippedScreenSegment(arView: arView, from: ta, to: tb) {
-                        lines.append(SegmentLineOverlay(id: "top-\(i)", from: from, to: to, startScale: start, endScale: end))
-                        appendDot("dot-top-\(i)", world: ta, tip: from, otherTip: to, isPending: false, scale: start)
+                    if let line = appendEdge("top-\(i)", ta, tb) {
+                        let from = line.from, to = line.to
+                        appendDot("dot-top-\(i)", world: ta, tip: from, otherTip: to, isPending: false, scale: line.startScale)
                         edgeCandidates[i].append(CandidateEdge(
                             midpoint3D: ta.midpoint(tb),
                             labelPoint: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds)
                         ))
                     }
-                    if let (from, to, start, end) = arClippedScreenSegment(arView: arView, from: ba, to: ta) {
-                        lines.append(SegmentLineOverlay(id: "vert-\(i)", from: from, to: to, startScale: start, endScale: end))
+                    if let line = appendEdge("vert-\(i)", ba, ta) {
+                        let from = line.from, to = line.to
                         verticalCandidates.append(CandidateEdge(
                             midpoint3D: ba.midpoint(ta),
                             labelPoint: arClampedLabelPoint(CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2), in: bounds)

@@ -1510,11 +1510,21 @@ func arClippedScreenSegment(
     toScreenPoint: CGPoint? = nil,
     usePerspectiveScale: Bool = true
 ) -> (CGPoint, CGPoint, CGFloat, CGFloat)? {
+    guard let edge = arProjectedEdge(arView: arView, from: from, to: to, toScreenPoint: toScreenPoint) else { return nil }
+    guard usePerspectiveScale, let z = edge.inverseDepth else { return (edge.from, edge.to, 1, 1) }
+    return (edge.from, edge.to, SegmentLineOverlay.scale(z.start), SegmentLineOverlay.scale(z.end))
+}
+
+// 裁剪后保留真实逆深度；线宽比例有上下限，不能用来倒推遮挡深度。
+func arProjectedEdge(
+    arView: ARView, from: ArPoint, to: ArPoint, toScreenPoint: CGPoint? = nil
+) -> (from: CGPoint, to: CGPoint, inverseDepth: (start: CGFloat, end: CGFloat)?)? {
     let bounds = arView.bounds
     guard bounds.width > 0, bounds.height > 0 else { return nil }
     var a = from
     var b = to
-    if let cameraTransform = arView.session.currentFrame?.camera.transform {
+    let cameraTransform = arView.session.currentFrame?.camera.transform
+    if let cameraTransform {
         let nearDepth = segmentNearDepth
         let da = forwardDepth(a, cameraTransform: cameraTransform)
         let db = forwardDepth(b, cameraTransform: cameraTransform)
@@ -1534,15 +1544,15 @@ func arClippedScreenSegment(
         pb = projected
     }
     guard let (p, q) = clipSegmentToRect(pa, pb, rect: bounds) else { return nil }
-    guard usePerspectiveScale, let camera = arView.session.currentFrame?.camera else { return (p, q, 1, 1) }
-    let inverseA = 1 / CGFloat(max(0.05, forwardDepth(a, cameraTransform: camera.transform)))
-    let inverseB = 1 / CGFloat(max(0.05, forwardDepth(b, cameraTransform: camera.transform)))
+    guard let cameraTransform else { return (p, q, nil) }
+    let inverseA = 1 / CGFloat(max(segmentNearDepth, forwardDepth(a, cameraTransform: cameraTransform)))
+    let inverseB = 1 / CGFloat(max(segmentNearDepth, forwardDepth(b, cameraTransform: cameraTransform)))
     let span = max(0.001, pa.distance(to: pb))
-    func scale(at pixel: CGPoint) -> CGFloat {
+    func inverseDepth(at pixel: CGPoint) -> CGFloat {
         let t = min(1, pa.distance(to: pixel) / span)
-        return SegmentLineOverlay.scale((1 - t) * inverseA + t * inverseB)
+        return (1 - t) * inverseA + t * inverseB
     }
-    return (p, q, scale(at: p), scale(at: q))
+    return (p, q, (inverseDepth(at: p), inverseDepth(at: q)))
 }
 
 func arClampedLabelPoint(_ point: CGPoint, in bounds: CGRect) -> CGPoint {

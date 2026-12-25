@@ -1264,13 +1264,40 @@ struct SegmentLineOverlay: Identifiable, Equatable {
     let to: CGPoint
     var startScale: CGFloat = 1
     var endScale: CGFloat = 1
+    // 只保存本帧被挡的虚线序号，不让 SwiftUI 持有相机帧或深度图。
+    private(set) var hiddenDashes: IndexSet = []
 
     // Inverse camera depth interpolates linearly along a projected segment.
     static func scale(_ inverseDepth: CGFloat) -> CGFloat {
         min(1.85, max(0.68, 0.55 + inverseDepth * 0.65))
     }
 
+    // 留出接触面的深度噪声余量，避免框线贴着物体时忽明忽暗。
+    static func isOccluded(depth: Float, by surface: Float?) -> Bool {
+        guard let surface, surface.isFinite, surface > 0, depth.isFinite else { return false }
+        return depth > surface + max(0.025, surface * 0.015)
+    }
+
+    mutating func maskDashes(startInverseZ: CGFloat, endInverseZ: CGFloat,
+                             surfaceAt: (CGPoint) -> Float?) {
+        var hidden = IndexSet()
+        enumerateDashes { index, a, b, _, t in
+            let inverseZ = (1 - t) * startInverseZ + t * endInverseZ
+            let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+            if inverseZ > 0, Self.isOccluded(depth: Float(1 / inverseZ), by: surfaceAt(mid)) {
+                hidden.insert(index)
+            }
+        }
+        hiddenDashes = hidden
+    }
+
     func forEachDash(_ draw: (CGPoint, CGPoint, CGFloat) -> Void) {
+        enumerateDashes { index, a, b, width, _ in
+            if !hiddenDashes.contains(index) { draw(a, b, width) }
+        }
+    }
+
+    private func enumerateDashes(_ visit: (Int, CGPoint, CGPoint, CGFloat, CGFloat) -> Void) {
         let dx = to.x - from.x, dy = to.y - from.y
         let length = hypot(dx, dy)
         guard length.isFinite, length > 0 else { return }
@@ -1278,9 +1305,12 @@ struct SegmentLineOverlay: Identifiable, Equatable {
             CGPoint(x: from.x + dx * (s / length), y: from.y + dy * (s / length))
         }
         var offset: CGFloat = 0
+        var index = 0
         while offset < length {
             let scale = max(0.5, startScale + (endScale - startScale) * offset / length)
-            draw(point(offset), point(min(length, offset + 7 * scale)), 2 * scale)
+            let end = min(length, offset + 7 * scale)
+            visit(index, point(offset), point(end), 2 * scale, (offset + end) / (2 * length))
+            index += 1
             offset += 12 * scale
         }
     }
@@ -2341,6 +2371,96 @@ enum BodyGeometry {
         let median = valid[valid.count / 2]
         if let reference, abs(reference - median) > 0.2 { return nil }
         return valid.filter { abs($0 - median) < 0.06 }.count >= 5 ? median : nil
+    }
+}
+
+// MARK: - 人体尺：以脚边水平面为零点，沿重力反方向量到头顶
+
+enum StandingHeight {
+    struct Reading {
+        let meters: Float
+        let floorAgreement: Float
+        let ankleHeight: Float
+    }
+
+    // .right 竖屏后摄：原图 x 向手机下方、y 向左、z 指向被摄者。
+    static func elevation(_ point: SIMD3<Float>, gravity: SIMD3<Float>) -> Float {
+        simd_dot(point, SIMD3(gravity.y, gravity.x, gravity.z))
+    }
+
+    static func solve(crown: SIMD3<Float>, ankle: SIMD3<Float>,
+                      nearFloor: [SIMD3<Float>], farFloor: [SIMD3<Float>],
+                      gravity: SIMD3<Float>) -> Reading? {
+        guard (0.95...1.05).contains(simd_length(gravity)), gravity.y < -0.65,
+              (0.5...4.5).contains(crown.z), (0.5...4.5).contains(ankle.z) else { return nil }
+        let g = simd_normalize(gravity)
+        func level(_ points: [SIMD3<Float>]) -> Float? {
+            let heights = points.filter { $0.z > 0.25 && $0.z < 4.6 && abs($0.z - ankle.z) < 0.85 }
+                .map { elevation($0, gravity: g) }.filter { $0.isFinite }.sorted()
+            guard heights.count >= 6 else { return nil }
+            let middle = heights[heights.count / 2]
+            let inliers = heights.filter { abs($0 - middle) <= 0.025 }
+            guard inliers.count >= max(6, (heights.count * 2 + 2) / 3) else { return nil }
+            return inliers[inliers.count / 2]
+        }
+        guard let a = level(nearFloor), let b = level(farFloor), abs(a - b) <= 0.03 else { return nil }
+        let floor = (a + b) / 2
+        let feet = elevation(ankle, gravity: g) - floor
+        let h = elevation(crown, gravity: g) - floor
+        let delta = crown - ankle
+        let lean = delta - simd_dot(delta, SIMD3(g.y, g.x, g.z)) * SIMD3(g.y, g.x, g.z)
+        guard (0.015...0.20).contains(feet), (0.5...2.5).contains(h),
+              simd_length(lean) < min(0.38, 0.24 * h) else { return nil }
+        return Reading(meters: h, floorAgreement: abs(a - b), ankleHeight: feet)
+    }
+
+    // 连续两行都有足够多的前景像素，避免把孤立噪点或举起的手当成头顶。
+    static func edge(width: Int, height: Int, around point: CGPoint, radius: CGFloat,
+                     top: Bool, foreground: (Int, Int) -> Bool) -> CGPoint? {
+        guard width > 0, height > 0, point.x.isFinite, point.y.isFinite else { return nil }
+        let lo = max(0, Int((point.x - radius) * CGFloat(width)))
+        let hi = min(width - 1, Int((point.x + radius) * CGFloat(width)))
+        guard hi > lo else { return nil }
+        var previous: CGPoint?
+        for i in 0..<height {
+            let y = top ? i : height - 1 - i
+            let v = 1 - (CGFloat(y) + 0.5) / CGFloat(height)
+            if abs(v - point.y) > 0.12 { continue }
+            let xs = (lo...hi).filter { foreground($0, y) }
+            guard xs.count >= 3 else { previous = nil; continue }
+            let u = (CGFloat(xs[xs.count / 2]) + 0.5) / CGFloat(width)
+            if let previous, abs(previous.x - u) < radius { return previous }
+            previous = CGPoint(x: u, y: v)
+        }
+        return nil
+    }
+}
+
+struct StandingHeightWindow {
+    private var readings: [Float] = []
+    private var last = -Double.infinity
+    private(set) var verifying = false
+    var values: [Float] { readings }
+    var spread: Float { (readings.max() ?? 0) - (readings.min() ?? 0) }
+    var required: Int { verifying ? 10 : 5 }
+
+    mutating func add(_ reading: StandingHeight.Reading, vision: Float?, time: Double) -> Float? {
+        let h = reading.meters
+        let conflict = vision.map { !$0.isFinite || abs(h - $0) > 0.08 } ?? true
+        if time <= last || time - last > 1.5 || (readings.last.map { abs($0 - h) > 0.04 } ?? false) {
+            self = Self()
+        }
+        if conflict && !verifying { readings.removeAll(); verifying = true }
+        // 骨骼偏差大或只有参考值时，重新收集更严格的两组几何读数，不平均或补差。
+        if verifying && (reading.floorAgreement > 0.018 || !(0.03...0.16).contains(reading.ankleHeight)) {
+            readings.removeAll(); return nil
+        }
+        last = time
+        readings.append(h)
+        if readings.count > required { readings.removeFirst() }
+        guard readings.count == required, spread <= (verifying ? 0.025 : 0.035) else { return nil }
+        let sorted = readings.sorted()
+        return (sorted[(required - 1) / 2] + sorted[required / 2]) * 0.5
     }
 }
 

@@ -1390,6 +1390,71 @@ final class ARMeasureMathTests: XCTestCase {
 }
 
 extension ARMeasureMathTests {
+    func testStandingHeightRejectsShortSkeletonAsResult() {
+        var samples = StandingHeightWindow()
+        let reading = StandingHeight.Reading(meters: 1.65, floorAgreement: 0.005, ankleHeight: 0.08)
+        let estimates: [Float] = [1.44, 1.46, 1.45, 1.44, 1.46]
+        for i in 0..<9 {
+            XCTAssertNil(samples.add(reading, vision: estimates[i % 5], time: Double(i) / 4))
+        }
+        XCTAssertTrue(samples.verifying)
+        XCTAssertEqual(samples.add(reading, vision: 1.45, time: 2.25), 1.65)
+    }
+
+    func testStandingHeightUsesGravityNotAnkleOrCameraAxis() throws {
+        for degrees in [-20, 0, 15, 25] {
+            let angle = Float(degrees) * .pi / 180
+            let c = cos(angle), s = sin(angle)
+            let gravity = SIMD3<Float>(0, -c, s)
+            func camera(_ height: Float, _ distance: Float) -> SIMD3<Float> {
+                let y = height - 1.1
+                return SIMD3(-c * y + s * distance, 0, s * y + c * distance)
+            }
+            let near = Array(repeating: camera(0, 2.2), count: 12) + [camera(0.4, 2.2)]
+            let far = Array(repeating: camera(0, 2.4), count: 12)
+            let reading = try XCTUnwrap(StandingHeight.solve(crown: camera(1.65, 2.5), ankle: camera(0.09, 2.5),
+                nearFloor: near, farFloor: far, gravity: gravity))
+            XCTAssertEqual(reading.meters, 1.65, accuracy: 0.001)
+            XCTAssertEqual(reading.ankleHeight, 0.09, accuracy: 0.001)
+        }
+    }
+
+    func testStandingHeightRejectsMissingOrSplitFloorAndInvalidDepth() {
+        let floor = Array(repeating: SIMD3<Float>(1, 0, 2.1), count: 12)
+        let step = Array(repeating: SIMD3<Float>(0.86, 0, 2.2), count: 12)
+        func measure(_ far: [SIMD3<Float>], _ depth: Float = 2.4) -> StandingHeight.Reading? {
+            StandingHeight.solve(crown: SIMD3(-0.65, 0, depth), ankle: SIMD3(0.92, 0, 2.4),
+                                 nearFloor: floor, farFloor: far, gravity: SIMD3(0, -1, 0))
+        }
+        XCTAssertNotNil(measure(floor))
+        XCTAssertNil(measure([])); XCTAssertNil(measure(step))
+        XCTAssertNil(measure(floor, .nan)); XCTAssertNil(measure(floor, 5))
+    }
+
+    func testStandingHeightRestartsAfterGapOrBadEvidence() {
+        var samples = StandingHeightWindow()
+        let reading = StandingHeight.Reading(meters: 1.45, floorAgreement: 0.01, ankleHeight: 0.08)
+        for i in 0..<4 { XCTAssertNil(samples.add(reading, vision: 1.46, time: Double(i) / 4)) }
+        XCTAssertNil(samples.add(reading, vision: 1.46, time: 3))
+        XCTAssertEqual(samples.values.count, 1)
+        for i in 1...3 { XCTAssertNil(samples.add(reading, vision: 1.46, time: 3 + Double(i) / 4)) }
+        XCTAssertEqual(samples.add(reading, vision: 1.46, time: 4), 1.45)
+        let bad = StandingHeight.Reading(meters: 1.45, floorAgreement: 0.025, ankleHeight: 0.08)
+        XCTAssertNil(samples.add(bad, vision: nil, time: 4.25))
+        XCTAssertTrue(samples.values.isEmpty)
+    }
+
+    func testStandingHeightEdgeIgnoresNoiseAndMapsPortrait() throws {
+        let edge = try XCTUnwrap(StandingHeight.edge(width: 100, height: 200,
+            around: CGPoint(x: 0.5, y: 0.89), radius: 0.08, top: true) { x, y in
+            (y == 12 || (20...40).contains(y)) && (47...53).contains(x)
+        })
+        XCTAssertEqual(edge.y, 0.8975, accuracy: 0.0001)
+        let pixel = BodyGeometry.pixel(edge, size: CGSize(width: 200, height: 100))
+        XCTAssertEqual(pixel.x, 20.5, accuracy: 0.001)
+        XCTAssertEqual(pixel.y, 49.5, accuracy: 0.001)
+    }
+
     func testHeightOnlyLocksStableMeasuredSamples() {
         var samples = HeightSamples()
         for i in 0..<6 {
@@ -1464,6 +1529,36 @@ extension ARMeasureMathTests {
         XCTAssertEqual(diameter(2), 30, accuracy: 0.01)
         XCTAssertEqual(diameter(0.1), 128)
         XCTAssertEqual(diameter(10), 28)
+    }
+
+    func testObjectOcclusionKeepsFrontAndContactEdges() {
+        XCTAssertFalse(SegmentLineOverlay.isOccluded(depth: 0.8, by: 1))
+        XCTAssertFalse(SegmentLineOverlay.isOccluded(depth: 1.02, by: 1))
+        XCTAssertTrue(SegmentLineOverlay.isOccluded(depth: 1.12, by: 1))
+        XCTAssertFalse(SegmentLineOverlay.isOccluded(depth: 2, by: nil))
+        XCTAssertFalse(SegmentLineOverlay.isOccluded(depth: 2, by: .nan))
+        XCTAssertFalse(SegmentLineOverlay.isOccluded(depth: 2, by: 0))
+    }
+
+    func testObjectOcclusionOnlyMasksDashesBehindForeground() {
+        var line = SegmentLineOverlay(id: "edge", from: .zero, to: CGPoint(x: 60, y: 0))
+        line.maskDashes(startInverseZ: 0.5, endInverseZ: 0.5) { point in
+            (20...40).contains(point.x) ? 1 : 3
+        }
+        var starts: [CGFloat] = []
+        line.forEachDash { a, _, _ in starts.append(a.x) }
+        XCTAssertEqual(starts, [0, 12, 48])
+        line.maskDashes(startInverseZ: 0.5, endInverseZ: 0.5) { _ in nil }
+        XCTAssertTrue(line.hiddenDashes.isEmpty)
+    }
+
+    func testObjectOcclusionInterpolatesInverseDepthRatherThanDistance() {
+        var line = SegmentLineOverlay(id: "edge", from: .zero, to: CGPoint(x: 60, y: 0))
+        // 1 m → 4 m：屏幕中点深度 1.6 m，而非 2.5 m。
+        line.maskDashes(startInverseZ: 1, endInverseZ: 0.25) { _ in 2 }
+        XCTAssertEqual(Array(line.hiddenDashes), [4])
+        line.maskDashes(startInverseZ: 0.25, endInverseZ: 1) { _ in 2 }
+        XCTAssertEqual(Array(line.hiddenDashes), [0, 1])
     }
 
     func testDashTaperReversesWithCameraDepth() {
