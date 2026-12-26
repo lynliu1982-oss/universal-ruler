@@ -398,13 +398,14 @@ struct AppleLevelView: View {
     }
 }
 
-/// 首页卡片预览：无背景色 + 一颗浅黄球 + 一颗浅绿球 + 0°（构建 132）。
+/// 首页卡片预览：无背景色 + 两颗玻璃球 + 0°；颜色对齐主页黄绿（构建 142）：
+/// 黄球取卡通黄尺的黄色渐变，绿球取黄尺刻度/主页的深绿色系。
 struct AppleLevelPreview: View {
     var body: some View {
         ZStack {
             HStack(spacing: -28) {
-                bubble(colors: [Color(red: 1.0, green: 0.96, blue: 0.72), Color(red: 1.0, green: 0.87, blue: 0.38)])
-                bubble(colors: [Color(red: 0.84, green: 0.96, blue: 0.80), Color(red: 0.60, green: 0.90, blue: 0.56)])
+                bubble(colors: [Color(red: 1.0, green: 0.93, blue: 0.46), Color(red: 0.97, green: 0.74, blue: 0.08)])
+                bubble(colors: [Color(red: 0.32, green: 0.68, blue: 0.40), Color(red: 0.10, green: 0.42, blue: 0.20)])
             }
             .offset(y: 4)
             Text("0°")
