@@ -3738,49 +3738,49 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "苹果平衡仪"
+            "value": "水平仪"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "蘋果平衡儀"
+            "value": "水平儀"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "アップル水平器"
+            "value": "水準器"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple-Wasserwaage"
+            "value": "Wasserwaage"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Niveau Apple"
+            "value": "Niveau"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nivel de Apple"
+            "value": "Nivel"
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nível da Apple"
+            "value": "Nível"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "애플 수평계"
+            "value": "수평계"
           }
         }
       }

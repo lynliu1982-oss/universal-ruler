@@ -397,31 +397,29 @@ struct AppleLevelView: View {
     }
 }
 
-/// 首页卡片预览：绿底 + 两颗融合的玻璃球 + 0°。
+/// 首页卡片预览：无背景色 + 一颗浅黄球 + 一颗浅绿球 + 0°（构建 132）。
 struct AppleLevelPreview: View {
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(red: 56.0 / 255, green: 228.0 / 255, blue: 82.0 / 255))
             HStack(spacing: -28) {
-                bubble
-                bubble
+                bubble(colors: [Color(red: 1.0, green: 0.96, blue: 0.72), Color(red: 1.0, green: 0.87, blue: 0.38)])
+                bubble(colors: [Color(red: 0.84, green: 0.96, blue: 0.80), Color(red: 0.60, green: 0.90, blue: 0.56)])
             }
             .offset(y: 4)
             Text("0°")
                 .font(.system(size: 28, weight: .light))
-                .foregroundStyle(.white)
+                .foregroundStyle(.black.opacity(0.55))
         }
         .aspectRatio(1.15, contentMode: .fit)
     }
 
-    private var bubble: some View {
+    private func bubble(colors: [Color]) -> some View {
         Circle()
             .fill(RadialGradient(
-                colors: [Color(red: 0.42, green: 0.94, blue: 0.52), Color(red: 0.24, green: 0.82, blue: 0.36)],
+                colors: colors,
                 center: UnitPoint(x: 0.35, y: 0.3),
                 startRadius: 0, endRadius: 46))
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 1.5))
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.6), lineWidth: 1.5))
             .frame(width: 70, height: 70)
     }
 }
