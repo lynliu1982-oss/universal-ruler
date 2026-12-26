@@ -64,7 +64,7 @@ struct ContentView: View {
                             }
                         }
                         NavigationLink {
-                            LevelView().toolbar(.visible, for: .navigationBar)
+                            LevelView().toolbar(.visible, for: .navigationBar).swipeBackToPrevious()
                         } label: {
                             HStack(spacing: 14) {
                                 Image(systemName: "level").font(.title).foregroundStyle(.orange)
@@ -189,7 +189,7 @@ struct ContentView: View {
                 Image(image).resizable().scaledToFit()
             }
         } destination: {
-            destination()
+            destination().swipeBackToPrevious()
         }
     }
 
@@ -2585,6 +2585,31 @@ enum ReviewKit {
 }
 
 /// 评价卡：app-review-kit 标准模板（单行：信封 44×48 + 竖分隔线 + 标题与五星 + 右侧玻璃胶囊按钮）。
+/// 所有二级页面支持从屏幕左边缘往右滑返回上一页（构建 131）。
+private struct SwipeBackToPreviousModifier: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .leading) {
+            Color.clear
+                .frame(width: 24)
+                .contentShape(Rectangle())
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 20)
+                        .onEnded { value in
+                            guard value.translation.width > 60,
+                                  abs(value.translation.height) < 100 else { return }
+                            dismiss()
+                        }
+                )
+        }
+    }
+}
+
+extension View {
+    func swipeBackToPrevious() -> some View { modifier(SwipeBackToPreviousModifier()) }
+}
+
 private struct ReviewCardView: View {
     @State private var visible = ReviewKit.cardVisible
     @State private var busy = false
