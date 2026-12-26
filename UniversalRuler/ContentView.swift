@@ -65,18 +65,6 @@ struct ContentView: View {
                                 AppleLevelView().toolbar(.visible, for: .navigationBar)
                             }
                         }
-                        NavigationLink {
-                            LevelView().toolbar(.visible, for: .navigationBar).swipeBackToPrevious()
-                        } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: "level").font(.title).foregroundStyle(.orange)
-                                Text("Level").font(.title3.bold())
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.footnote.bold())
-                            }
-                            .foregroundStyle(ink).padding(20)
-                            .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 22)))
-                        }.buttonStyle(.plain)
                     }
                     .frame(width: max(1, min(geometry.size.width - 24, 560)))
                     .padding(.horizontal, 12)
