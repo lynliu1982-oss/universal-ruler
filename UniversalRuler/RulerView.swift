@@ -18,7 +18,7 @@ struct RulerView: View {
                 RulerCanvas(pxPerMm: scale, unit: inches ? .inch : .cm, height: geometry.size.height,
                             topInset: top, bottomInset: bottom)
                     .frame(width: 90)
-                    .background(LinearGradient(colors: [Color(red: 1.0, green: 0.87, blue: 0.25), Color(red: 0.98, green: 0.78, blue: 0.12)], startPoint: .top, endPoint: .bottom))
+                    .shadow(color: .black.opacity(0.16), radius: 9, x: -2, y: 4)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 MeasurementLinesOverlay(inches: inches, pxPerMm: scale, size: geometry.size,
                                         topInset: top, bottomInset: bottom)
@@ -36,7 +36,7 @@ struct RulerView: View {
                 .frame(width: max(1, geometry.size.width - 96), alignment: .leading)
             }
         }
-        .ignoresSafeArea(edges: .bottom)
+        .ignoresSafeArea()
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.layoutDirection, .leftToRight)
         .environment(\.colorScheme, .light)
@@ -119,9 +119,19 @@ private struct MeasurementLinesOverlay: View {
             Rectangle()
                 .fill(Color.teal)
                 .frame(width: width, height: 2)
-            Circle()
-                .fill(Color.teal)
-                .frame(width: 16, height: 16)
+            // 把手：白底胶囊里两条青绿色横杠（构建 122）
+            VStack(spacing: 5) {
+                Capsule()
+                    .fill(Color.teal)
+                    .frame(width: 24, height: 4)
+                Capsule()
+                    .fill(Color.teal)
+                    .frame(width: 24, height: 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.95), in: Capsule())
+            .overlay(Capsule().stroke(Color.teal.opacity(0.45), lineWidth: 1))
         }
         .frame(width: width, height: 44)
         .contentShape(Rectangle())
@@ -134,27 +144,68 @@ private struct MeasurementLinesOverlay: View {
     }
 }
 
-/// 刻度朝向右边缘，厘米和英寸的整刻度都延伸到边缘。
+/// 尺身：卡通黄色塑料直尺（对齐首页黄尺造型），深绿圆头刻度；零刻度线 = 顶部安全区下沿。
 private struct RulerCanvas: View {
     let pxPerMm: Double
     let unit: RulerUnit
     let height: CGFloat
-    /// 零刻度顶边距（顶部安全区 + 8pt 余量，构建 30）。
+    /// 零刻度线位置：正好对齐顶部安全区下沿（构建 122）。
     let topInset: CGFloat
-    /// 底边距（底部安全区 + 8pt 余量，构建 30）。
+    /// 底边距（底部安全区 + 12pt 余量）。
     let bottomInset: CGFloat
 
     var body: some View {
         Canvas { context, size in
-            let baselineX = size.width - 34
-            // 尺身中线也只画在安全区内，顶底不伸进圆角里。
             let zeroY = topInset
             let span = max(0, size.height - topInset - bottomInset)
-            var basePath = Path()
-            basePath.move(to: CGPoint(x: baselineX, y: zeroY))
-            basePath.addLine(to: CGPoint(x: baselineX, y: zeroY + span))
-            context.stroke(basePath, with: .color(Color(red: 0.05, green: 0.35, blue: 0.18)), lineWidth: 2)
+            let bodyWidth: CGFloat = 84
+            let rightGap: CGFloat = 5
+            let bodyX = size.width - rightGap - bodyWidth
+            // 尺身上端比零刻度高一点（盖住零刻度线），下端到屏幕底部附近。
+            let bodyTop = max(0, topInset - 16)
+            let bodyBottom = size.height - 6
+            let bodyRect = CGRect(x: bodyX, y: bodyTop, width: bodyWidth, height: max(0, bodyBottom - bodyTop))
 
+            // 底部厚度（卡通塑料底边）
+            let bottomLayer = Path(roundedRect: bodyRect.offsetBy(dx: 2, dy: 4), cornerRadius: 22)
+            context.fill(bottomLayer, with: .color(Color(red: 0.82, green: 0.57, blue: 0.03)))
+
+            // 主体黄色渐变
+            let body = Path(roundedRect: bodyRect, cornerRadius: 22)
+            context.fill(body, with: .linearGradient(
+                Gradient(colors: [
+                    Color(red: 1.00, green: 0.90, blue: 0.36),
+                    Color(red: 1.00, green: 0.82, blue: 0.16),
+                    Color(red: 0.97, green: 0.74, blue: 0.08)
+                ]),
+                startPoint: CGPoint(x: bodyRect.minX, y: bodyRect.minY),
+                endPoint: CGPoint(x: bodyRect.maxX, y: bodyRect.maxY)))
+
+            // 左上高光条
+            let glossRect = CGRect(x: bodyRect.minX + 7, y: bodyRect.minY + 14, width: 9, height: max(0, bodyRect.height - 34))
+            context.fill(Path(roundedRect: glossRect, cornerRadius: 4.5), with: .linearGradient(
+                Gradient(colors: [Color.white.opacity(0.6), Color.white.opacity(0.05)]),
+                startPoint: CGPoint(x: glossRect.midX, y: glossRect.minY),
+                endPoint: CGPoint(x: glossRect.midX, y: glossRect.maxY)))
+
+            // 内面板描边（倒角）
+            let faceRect = bodyRect.insetBy(dx: 5, dy: 5)
+            context.stroke(Path(roundedRect: faceRect, cornerRadius: 17), with: .linearGradient(
+                Gradient(colors: [
+                    Color.white.opacity(0.7),
+                    Color.white.opacity(0.0),
+                    Color(red: 0.78, green: 0.52, blue: 0.0).opacity(0.5)
+                ]),
+                startPoint: CGPoint(x: faceRect.minX, y: faceRect.minY),
+                endPoint: CGPoint(x: faceRect.maxX, y: faceRect.maxY)), lineWidth: 1.5)
+
+            // 外描边
+            context.stroke(body, with: .color(Color(red: 0.78, green: 0.53, blue: 0.02).opacity(0.75)), lineWidth: 1.2)
+
+            // 刻度：深绿色圆头短条，从右侧向内伸；零刻度线在顶部安全区下沿。
+            let green = Color(red: 0.10, green: 0.42, blue: 0.20)
+            let tickRight = bodyRect.maxX - 11
+            let labelX = bodyRect.minX + 10
 
             if unit == .cm {
                 let totalMm = Int(span / pxPerMm)
@@ -162,18 +213,19 @@ private struct RulerCanvas: View {
                     let y = zeroY + CGFloat(mm) * pxPerMm
                     let isCm = mm % 10 == 0
                     let is5 = mm % 5 == 0
-                    let len: CGFloat = isCm ? 34 : (is5 ? 24 : 14)
+                    let len: CGFloat = isCm ? 42 : (is5 ? 28 : 16)
+                    let thickness: CGFloat = isCm ? 3.2 : (is5 ? 2.2 : 1.4)
                     var tick = Path()
-                    tick.move(to: CGPoint(x: baselineX, y: y))
-                    tick.addLine(to: CGPoint(x: baselineX + len, y: y))
-                    context.stroke(tick, with: .color(Color(red: 0.05, green: 0.35, blue: 0.18)), lineWidth: 2)
+                    tick.move(to: CGPoint(x: tickRight, y: y))
+                    tick.addLine(to: CGPoint(x: tickRight - len, y: y))
+                    context.stroke(tick, with: .color(green), style: StrokeStyle(lineWidth: thickness, lineCap: .round))
                     if isCm {
                         context.draw(
                             Text("\(mm / 10)")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundColor(Color(red: 0.05, green: 0.35, blue: 0.18)),
-                            at: CGPoint(x: baselineX - 8, y: y),
-                            anchor: .trailing
+                                .font(.system(size: 15, weight: .heavy, design: .rounded))
+                                .foregroundColor(green),
+                            at: CGPoint(x: labelX, y: y),
+                            anchor: .leading
                         )
                     }
                 }
@@ -186,18 +238,19 @@ private struct RulerCanvas: View {
                     let isInch = s % 16 == 0
                     let isHalf = s % 8 == 0
                     let isQuarter = s % 4 == 0
-                    let len: CGFloat = isInch ? 34 : (isHalf ? 26 : (isQuarter ? 20 : 14))
+                    let len: CGFloat = isInch ? 42 : (isHalf ? 32 : (isQuarter ? 24 : 15))
+                    let thickness: CGFloat = isInch ? 3.2 : (isHalf ? 2.6 : (isQuarter ? 2.0 : 1.4))
                     var tick = Path()
-                    tick.move(to: CGPoint(x: baselineX, y: y))
-                    tick.addLine(to: CGPoint(x: baselineX + len, y: y))
-                    context.stroke(tick, with: .color(Color(red: 0.05, green: 0.35, blue: 0.18)), lineWidth: 2)
+                    tick.move(to: CGPoint(x: tickRight, y: y))
+                    tick.addLine(to: CGPoint(x: tickRight - len, y: y))
+                    context.stroke(tick, with: .color(green), style: StrokeStyle(lineWidth: thickness, lineCap: .round))
                     if isInch {
                         context.draw(
                             Text("\(s / 16)")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundColor(Color(red: 0.05, green: 0.35, blue: 0.18)),
-                            at: CGPoint(x: baselineX - 8, y: y),
-                            anchor: .trailing
+                                .font(.system(size: 15, weight: .heavy, design: .rounded))
+                                .foregroundColor(green),
+                            at: CGPoint(x: labelX, y: y),
+                            anchor: .leading
                         )
                     }
                 }
