@@ -27,6 +27,9 @@ struct ContentView: View {
                             .padding(.horizontal, 8)
                             .padding(.bottom, 7)
 
+                        // 邀请评价卡：紧跟表头下边（构建 125，同步 app-review-kit 标准模板）
+                        ReviewCardView()
+
                         LazyVGrid(columns: columns, spacing: 11) {
                             tool("AR Ruler", detail: "Measure with your camera") {
                                 ARToolPreview()
@@ -60,7 +63,6 @@ struct ContentView: View {
                                 AppleLevelView().toolbar(.visible, for: .navigationBar)
                             }
                         }
-                        ReviewCardView()
                         NavigationLink {
                             LevelView().toolbar(.visible, for: .navigationBar)
                         } label: {
@@ -2352,7 +2354,7 @@ private final class ObjectMeasureModel: ObservableObject {
 }
 
 
-// 邀请评价卡 + 苹果评分弹框，移植自私有库 app-review-kit（提词器原版）。
+// 邀请评价卡 + 苹果评分弹框，同步自 app-review-kit（提词器标准模板，构建 125）。
 // 卡片进首页显示，点叉只关本次，点进评价页后永久停；
 // 冷启动满 60 秒请求一次系统评分弹窗，实际弹出由苹果控制。
 @MainActor
@@ -2361,6 +2363,7 @@ enum ReviewKit {
     private static var openedKey: String { "reviewKit." + bundle + ".opened" }
     static var opened: Bool { UserDefaults.standard.bool(forKey: openedKey) }
     private static var dismissed = false
+    private static var opening = false
     private static var scheduled = false
     private static var due = false
 
@@ -2372,23 +2375,31 @@ enum ReviewKit {
         let results: [Product]
     }
 
-    static func openReview() async -> Bool {
-        guard cardVisible else { return false }
-        var id: UInt64?
-        if let result = try? await AppTransaction.shared,
-           case .verified(let transaction) = result,
-           transaction.bundleID == bundle, let appID = transaction.appID, appID > 0 {
-            id = appID
-        } else {
-            var lookup = URLComponents(string: "https://itunes.apple.com/lookup")
-            lookup?.queryItems = [URLQueryItem(name: "bundleId", value: bundle)]
-            if let url = lookup?.url,
-               let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 8)),
-               let response = try? JSONDecoder().decode(Lookup.self, from: data) {
-                id = response.results.first { $0.bundleId == bundle && $0.trackId > 0 }?.trackId
-            }
+    // 签名交易优先；否则按 Bundle ID 查 iTunes Lookup（不带 country，默认美国区，
+    // 避免未上架地区查不到而拦死按钮）。不写死任何 App 的 ID。
+    private static func resolveID() async -> UInt64? {
+        guard !bundle.isEmpty else { return nil }
+        if #available(iOS 16.0, *),
+           let result = try? await AppTransaction.shared,
+           case .verified(let transaction) = result {
+            guard transaction.bundleID == bundle else { return nil }
+            if let appID = transaction.appID, appID > 0 { return appID }
         }
-        guard let id, let url = URL(string: "https://apps.apple.com/app/id\(id)?action=write-review") else { return false }
+        var lookup = URLComponents(string: "https://itunes.apple.com/lookup")
+        lookup?.queryItems = [URLQueryItem(name: "bundleId", value: bundle)]
+        guard let url = lookup?.url,
+              let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 8)),
+              let response = try? JSONDecoder().decode(Lookup.self, from: data) else { return nil }
+        return response.results.first { $0.bundleId == bundle && $0.trackId > 0 }?.trackId
+    }
+
+    static func openReview() async -> Bool {
+        guard cardVisible, !opening else { return false }
+        opening = true
+        defer { opening = false }
+        guard let id = await resolveID(), !dismissed,
+              UIApplication.shared.applicationState == .active,
+              let url = URL(string: "https://apps.apple.com/app/id\(id)?action=write-review") else { return false }
         let success = await UIApplication.shared.open(url, options: [:])
         if success { UserDefaults.standard.set(true, forKey: openedKey); due = false }
         return success
@@ -2404,12 +2415,12 @@ enum ReviewKit {
     }
 
     private static func requestIfDue() {
-        guard due, !opened else { return }
+        guard due, !bundle.isEmpty, !opened else { return }
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: { $0.isKeyWindow }) })
         else { return }
-        if scene.windows.first(where: { $0.isKeyWindow })?.rootViewController?.presentedViewController != nil {
+        if opening || scene.windows.first(where: { $0.isKeyWindow })?.rootViewController?.presentedViewController != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { requestIfDue() }
             return
         }
@@ -2419,58 +2430,132 @@ enum ReviewKit {
     }
 }
 
+/// 评价卡：app-review-kit 标准模板（单行：信封 44×48 + 竖分隔线 + 标题与五星 + 右侧玻璃胶囊按钮）。
 private struct ReviewCardView: View {
     @State private var visible = ReviewKit.cardVisible
     @State private var busy = false
     @State private var failed = false
-    private let ink = Color(red: 0.26, green: 0.10, blue: 0.03)
+    private let ink = Color(red: 0x2C / 255, green: 0x2C / 255, blue: 0x2E / 255)
+
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 22, style: .continuous)
+    }
 
     var body: some View {
         if visible {
-            ZStack(alignment: .topTrailing) {
-                HStack(spacing: 8) {
-                    Image("ReviewEnvelope").resizable().scaledToFit()
-                        .frame(width: 84, height: 84)
-                    VStack(spacing: 4) {
-                        Text("您的支持是我的动力").font(.system(size: 16, weight: .bold)).foregroundStyle(ink)
-                        HStack(spacing: 2) {
+            VStack(spacing: 6) {
+                HStack(spacing: 0) {
+                    Image("ReviewEnvelope")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 44, height: 48)
+                        .accessibilityHidden(true)
+                    Spacer().frame(width: 8)
+                    Rectangle()
+                        .fill(Color(red: 0x65 / 255, green: 0x4B / 255, blue: 0x13 / 255).opacity(0.15))
+                        .frame(width: 1, height: 44)
+                    Spacer().frame(width: 10)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Your support means a lot")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        HStack(spacing: 0) {
                             ForEach(0..<5, id: \.self) { _ in
-                                Image(systemName: "star.fill").font(.system(size: 24))
-                                    .foregroundStyle(Color(red: 1.0, green: 0.69, blue: 0.0))
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 19))
+                                    .foregroundStyle(Color(red: 0xF4 / 255, green: 0xAD / 255, blue: 0))
                             }
                         }
-                        Button {
-                            guard !busy else { return }
-                            busy = true; failed = false
-                            Task {
-                                let opened = await ReviewKit.openReview()
-                                busy = false; failed = !opened
-                                if opened { visible = false }
-                            }
-                        } label: {
-                            if busy { ProgressView().tint(ink) }
-                            else { Text("去 App Store 评价") }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color(red: 1.0, green: 0.80, blue: 0.13)).foregroundStyle(ink)
-                        if failed {
-                            Text("暂时无法打开评价页，请稍后再试。").font(.system(size: 12)).foregroundStyle(ink)
-                        }
+                        .accessibilityHidden(true)
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Spacer().frame(width: 6)
+                    Button {
+                        rate()
+                    } label: {
+                        Group {
+                            if busy {
+                                ProgressView()
+                                    .tint(ink)
+                                    .frame(width: 18, height: 18)
+                            } else {
+                                Text("Rate us")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .multilineTextAlignment(.center)
+                            }
+                        }
+                        .foregroundStyle(ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(minWidth: 78, minHeight: 34)
+                        .background(
+                            Capsule().fill(LinearGradient(
+                                stops: [
+                                    .init(color: Color(red: 1.0, green: 0xFB / 255, blue: 0xE7 / 255), location: 0),
+                                    .init(color: Color(red: 1.0, green: 0xF0 / 255, blue: 0xBC / 255), location: 0.20),
+                                    .init(color: Color(red: 1.0, green: 0xEB / 255, blue: 0xAC / 255), location: 0.76),
+                                    .init(color: Color(red: 1.0, green: 0xF5 / 255, blue: 0xD6 / 255), location: 1)
+                                ],
+                                startPoint: .top, endPoint: .bottom))
+                        )
+                        .overlay(Capsule().stroke(Color.white.opacity(0xED / 255), lineWidth: 0.95))
+                        .shadow(color: Color(red: 0x0E / 255, green: 0x1E / 255, blue: 0x2A / 255).opacity(0.10),
+                                radius: 10, x: 0, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                    .frame(maxWidth: 96)
                 }
-                .padding(.leading, 12).padding(.trailing, 38).padding(.vertical, 12)
-                Button { visible = false; ReviewKit.dismiss() } label: {
-                    Image(systemName: "xmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(ink)
-                        .frame(width: 36, height: 36)
+                if failed {
+                    Text("Couldn’t open the App Store. Try again.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(ink)
+                        .multilineTextAlignment(.center)
                 }
             }
-            .background(LinearGradient(colors: [Color(red: 1.0, green: 0.95, blue: 0.82),
-                                                Color(red: 1.0, green: 0.98, blue: 0.94),
-                                                Color(red: 1.0, green: 0.91, blue: 0.73)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing),
-                        in: RoundedRectangle(cornerRadius: 22))
-            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color(red: 0.93, green: 0.73, blue: 0.34), lineWidth: 1))
+            .padding(EdgeInsets(top: 14, leading: 12, bottom: 14, trailing: 19))
+            .background(
+                cardShape.fill(LinearGradient(
+                    colors: [
+                        Color(red: 1.0, green: 0xF3 / 255, blue: 0xC8 / 255),
+                        Color(red: 1.0, green: 0xE4 / 255, blue: 0x99 / 255),
+                        Color(red: 1.0, green: 0xED / 255, blue: 0xB6 / 255)
+                    ],
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
+            )
+            .overlay(cardShape.stroke(Color.white.opacity(0x88 / 255), lineWidth: 0.8))
+            .shadow(color: Color(red: 0x7B / 255, green: 0x80 / 255, blue: 0x8B / 255).opacity(0.28), radius: 4)
+            .shadow(color: Color(red: 0x0E / 255, green: 0x1E / 255, blue: 0x2A / 255).opacity(0x16 / 255), radius: 9, x: 0, y: 3)
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    visible = false
+                    ReviewKit.dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16))
+                        .foregroundStyle(Color(red: 0x60 / 255, green: 0x60 / 255, blue: 0x64 / 255))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Close"))
+            }
+            .padding(.top, 1)
+            .padding(.bottom, 2)
+        }
+    }
+
+    private func rate() {
+        guard !busy else { return }
+        busy = true
+        failed = false
+        Task {
+            let opened = await ReviewKit.openReview()
+            busy = false
+            failed = !opened
+            if opened { visible = false }
         }
     }
 }
