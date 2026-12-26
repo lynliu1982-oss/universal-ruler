@@ -1639,6 +1639,9 @@ struct ObjectMeasureView: View {
 
             if !guideDismissed {
                 ObjectMeasureGuideOverlay { guideDismissed = true }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.top, 8)
+                    .padding(.trailing, 12)
             }
         }
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -1698,7 +1701,7 @@ private struct ObjectMeasureGuideOverlay: View {
 }
 
 private enum ObjectMeasureGuidePainter {
-    static let cycle: Double = 4.6
+    static let cycle: Double = 4.8
 
     static func clamp(_ v: Double) -> Double { min(1, max(0, v)) }
     static func ease(_ v: Double) -> Double { let x = clamp(v); return x * x * (3 - 2 * x) }
@@ -1711,6 +1714,7 @@ private enum ObjectMeasureGuidePainter {
         // 底面四个角（近大远小的透视梯形）
         let base = [pt(0.28, 0.62), pt(0.72, 0.62), pt(0.86, 0.86), pt(0.14, 0.86)]
         let teal = Color(red: 0.14, green: 0.78, blue: 0.82)
+        let dash = StrokeStyle(lineWidth: 1.8, lineCap: .round, dash: [5, 4])
 
         let fadeIn = ease(t / 0.15)
         let fadeOut = 1 - ease((t - (cycle - 0.45)) / 0.45)
@@ -1727,14 +1731,14 @@ private enum ObjectMeasureGuidePainter {
             context.stroke(ring, with: .color(teal.opacity(0.55 * alpha * appear)), lineWidth: 1.5)
         }
 
-        // 底部四边形连线（点完四个角后画出来）
+        // 四个角点完后用虚线连起来
         let baseLine = ease((t - 1.18) / 0.30)
         if baseLine > 0 {
             var path = Path()
             path.move(to: base[0])
             for p in base.dropFirst() { path.addLine(to: p) }
             path.closeSubpath()
-            context.stroke(path, with: .color(.white.opacity(0.45 * alpha * baseLine)), lineWidth: 1.4)
+            context.stroke(path, with: .color(.white.opacity(0.7 * alpha * baseLine)), style: dash)
         }
 
         // 第二段：向上的箭头，提示把手机往上抬
@@ -1755,7 +1759,7 @@ private enum ObjectMeasureGuidePainter {
             context.stroke(head, with: .color(teal.opacity(0.95 * arrow * alpha)), style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
         }
 
-        // 第三段：往上一拉，顶面矩形升起来，连成完整体
+        // 第三段：往上一拉，虚线连接顶面，拉出半透明立方体
         let r = ease((t - 1.95) / 1.35)
         if r > 0 {
             let cx = w * 0.5
@@ -1764,20 +1768,25 @@ private enum ObjectMeasureGuidePainter {
             let top = base.map { p in
                 CGPoint(x: cx + (p.x - cx) * shrink, y: p.y - rise)
             }
-            // 四条竖棱
+            func quad(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> Path {
+                var path = Path()
+                path.move(to: a); path.addLine(to: b); path.addLine(to: c); path.addLine(to: d)
+                path.closeSubpath()
+                return path
+            }
+            // 半透明立方体三个可见面
+            context.fill(quad(base[1], base[2], top[2], top[1]), with: .color(teal.opacity(0.13 * alpha * r)))
+            context.fill(quad(base[3], base[2], top[2], top[3]), with: .color(teal.opacity(0.20 * alpha * r)))
+            context.fill(quad(top[0], top[1], top[2], top[3]), with: .color(teal.opacity(0.30 * alpha * r)))
+            // 四条竖棱：虚线连接
             for i in 0..<4 {
                 var edge = Path()
-                edge.move(to: base[i])
-                edge.addLine(to: top[i])
-                context.stroke(edge, with: .color(teal.opacity(0.8 * alpha * r)), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                edge.move(to: base[i]); edge.addLine(to: top[i])
+                context.stroke(edge, with: .color(.white.opacity(0.85 * alpha * r)), style: dash)
             }
-            // 顶面矩形（高亮）
-            var topPath = Path()
-            topPath.move(to: top[0])
-            for p in top.dropFirst() { topPath.addLine(to: p) }
-            topPath.closeSubpath()
-            context.fill(topPath, with: .color(teal.opacity(0.20 * alpha * r)))
-            context.stroke(topPath, with: .color(teal.opacity(0.95 * alpha * r)), style: StrokeStyle(lineWidth: 2.2, lineJoin: .round))
+            // 顶面矩形轮廓
+            context.stroke(quad(top[0], top[1], top[2], top[3]), with: .color(teal.opacity(0.95 * alpha * r)),
+                           style: StrokeStyle(lineWidth: 2.2, lineJoin: .round))
             // 顶面四角小点
             for p in top {
                 let dot = Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7))
