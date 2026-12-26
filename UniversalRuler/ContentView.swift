@@ -54,6 +54,11 @@ struct ContentView: View {
                             tool("测物体", detail: "地面四点拉长宽高", image: "HeightTool") {
                                 ObjectMeasureView().toolbar(.visible, for: .navigationBar)
                             }
+                            tool("Apple Level", detail: "Replicates the iPhone level") {
+                                AppleLevelPreview()
+                            } destination: {
+                                AppleLevelView().toolbar(.visible, for: .navigationBar)
+                            }
                         }
                         ReviewCardView()
                         NavigationLink {
