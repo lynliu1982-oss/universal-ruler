@@ -2,6 +2,8 @@ import SwiftUI
 import AVKit
 import StoreKit
 import UIKit
+import Photos
+import CoreImage
 
 struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -339,12 +341,16 @@ private struct HeightMeasureView: View {
     @State private var humanTest = false
     @State private var frontTest = false
     @AppStorage("developerMode") private var developerMode = false
+    // 快照保存（构建 138）：相机最近一帧 + 可爱身高尺合成后存相册
+    @StateObject private var snapshotStore = HeightSnapshotStore()
+    @State private var isSavingPhoto = false
+    @State private var saveMessage: String?
     var body: some View {
         GeometryReader { size in
             ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
                 if phase == .active && size.size.height > size.size.width {
-                    HeightCamera(status: $state, debug: $debug, test: humanTest, front: frontTest).id(generation).ignoresSafeArea()
+                    HeightCamera(status: $state, debug: $debug, store: snapshotStore, test: humanTest, front: frontTest).id(generation).ignoresSafeArea()
                 }
                 VStack(spacing: 12) {
                     if size.size.height <= size.size.width {
@@ -372,9 +378,19 @@ private struct HeightMeasureView: View {
                             Text(String(format: "%.0f cm", meters * 100))
                                 .font(.largeTitle.bold()).monospacedDigit()
                         }
-                        if state.canRetry {
-                            Button("Measure again") { state = .frame; generation += 1 }
-                                .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                        HStack(spacing: 16) {
+                            if state.canRetry {
+                                Button("Measure again") { state = .frame; generation += 1 }
+                                    .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                            }
+                            if case .done = state {
+                                shutterButton
+                            }
+                        }
+                        if let saveMessage {
+                            Text(LocalizedStringKey(saveMessage))
+                                .font(.footnote)
+                                .foregroundStyle(.white.opacity(0.9))
                         }
                     }
                     Button(humanTest ? "人形框测试：开（点关）" : "人形框测试") {
@@ -421,6 +437,12 @@ private struct HeightMeasureView: View {
                 }
             }
             .overlay {
+                // 测完后在人体旁边显示可爱身高尺（构建 138）
+                if case .done(let meters) = state {
+                    HeightRulerOverlay(meters: CGFloat(meters), marks: debug.marks)
+                }
+            }
+            .overlay {
                 // 开发者模式才标出测的标的物（构建 71）：关节点+连线+名称
                 if developerMode {
                     Canvas { ctx, size in
@@ -458,6 +480,84 @@ private struct HeightMeasureView: View {
         .onChange(of: phase) { _, new in if new != .active { state = .frame } }
     }
 
+    private var shutterButton: some View {
+        Button(action: saveSnapshot) {
+            ZStack {
+                Circle().stroke(Color.white.opacity(0.95), lineWidth: 3.5).frame(width: 58, height: 58)
+                Circle().fill(Color.white).frame(width: 44, height: 44)
+                if isSavingPhoto { ProgressView().tint(.black) }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isSavingPhoto)
+        .accessibilityLabel(Text("Save"))
+    }
+
+    private func saveSnapshot() {
+        guard !isSavingPhoto, case .done(let meters) = state, let base = snapshotStore.latestImage else { return }
+        isSavingPhoto = true
+        let composed = HeightSnapshotComposer.render(base: base, meters: CGFloat(meters), marks: debug.marks)
+        switch PHPhotoLibrary.authorizationStatus(for: .addOnly) {
+        case .authorized, .limited:
+            performSavePhoto(composed)
+        case .notDetermined:
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                DispatchQueue.main.async {
+                    if status == .authorized || status == .limited {
+                        performSavePhoto(composed)
+                    } else {
+                        photoDenied()
+                    }
+                }
+            }
+        case .denied, .restricted:
+            photoDenied()
+        @unknown default:
+            isSavingPhoto = false
+            showSaveMessage("Save failed")
+        }
+    }
+
+    private func performSavePhoto(_ image: UIImage) {
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.creationRequestForAsset(from: image)
+        }) { success, error in
+            if !success {
+                NSLog("UniversalRuler: save height photo failed: %@", error?.localizedDescription ?? "unknown error")
+            }
+            let nsError = error as NSError?
+            let permissionError = nsError?.domain == PHPhotosErrorDomain && (nsError?.code == 3311 || nsError?.code == 3312)
+            DispatchQueue.main.async {
+                if success {
+                    isSavingPhoto = false
+                    showSaveMessage("Saved to Photos")
+                } else if permissionError {
+                    photoDenied()
+                } else {
+                    isSavingPhoto = false
+                    showSaveMessage("Save failed")
+                }
+            }
+        }
+    }
+
+    private func photoDenied() {
+        isSavingPhoto = false
+        showSaveMessage("Allow photo access in Settings")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+        }
+    }
+
+    private func showSaveMessage(_ message: String) {
+        saveMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if saveMessage == message { saveMessage = nil }
+        }
+    }
+
     private var debugPanel: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("状态 \(debug.state)")
@@ -473,6 +573,174 @@ private struct HeightMeasureView: View {
         .padding(7)
         .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
         .allowsHitTesting(false)
+    }
+}
+
+/// 测完后人体旁边的可爱身高尺（构建 138）：参考苹果原生 AR 尺的简洁感，
+/// 只画竖向白线 + 每 10cm 一根圆头短刻度，不标刻度数字和单位，顶端旁一个胶囊写身高。
+private struct HeightRulerLayout {
+    let size: CGSize
+    let scale: CGFloat
+    let rulerX: CGFloat
+    let topY: CGFloat
+    let bottomY: CGFloat
+    let towardRight: Bool
+    let tickYs: [CGFloat]
+    let cm: Int
+
+    init?(size: CGSize, head: CGPoint, left: CGPoint, right: CGPoint, meters: CGFloat) {
+        guard meters > 0.4, size.width > 0 else { return nil }
+        let s = max(1, size.width / 393)
+        let foot = left.y >= right.y ? left : right
+        let gap = 54 * s
+        let candRight = head.x + gap
+        let rightOK = candRight <= size.width - 34 * s
+        let rx = rightOK ? candRight : max(34 * s, head.x - gap)
+        let ty = head.y
+        let by = foot.y
+        guard by - ty > 70 * s else { return nil }
+        self.size = size
+        self.scale = s
+        rulerX = rx
+        topY = ty
+        bottomY = by
+        towardRight = rightOK
+        cm = Int((meters * 100).rounded())
+        let span = by - ty
+        var ys: [CGFloat] = []
+        var step = 10
+        while step < cm {
+            let f = CGFloat(step) / CGFloat(cm)
+            if f < 0.97 { ys.append(by - span * f) }
+            step += 10
+        }
+        tickYs = ys
+    }
+}
+
+private enum HeightRulerPainter {
+    static let accent = Color(red: 1.0, green: 0.83, blue: 0.16)
+
+    static func draw(ctx: inout GraphicsContext, layout l: HeightRulerLayout) {
+        let s = l.scale
+        let dir: CGFloat = l.towardRight ? 1 : -1
+        let cx = l.rulerX
+        // 主竖线：先画深色衬底再画白线
+        var line = Path()
+        line.move(to: CGPoint(x: cx, y: l.topY))
+        line.addLine(to: CGPoint(x: cx, y: l.bottomY))
+        ctx.stroke(line, with: .color(.black.opacity(0.28)), style: StrokeStyle(lineWidth: 4 * s + 3 * s, lineCap: .round))
+        ctx.stroke(line, with: .color(.white.opacity(0.96)), style: StrokeStyle(lineWidth: 4 * s, lineCap: .round))
+        // 每 10cm 一根圆头短刻度（不标数字、不标单位）
+        for y in l.tickYs {
+            var tick = Path()
+            tick.move(to: CGPoint(x: cx, y: y))
+            tick.addLine(to: CGPoint(x: cx + dir * 15 * s, y: y))
+            ctx.stroke(tick, with: .color(.black.opacity(0.22)), style: StrokeStyle(lineWidth: 3.2 * s, lineCap: .round))
+            ctx.stroke(tick, with: .color(.white.opacity(0.96)), style: StrokeStyle(lineWidth: 2.2 * s, lineCap: .round))
+        }
+        // 两端圆帽：白圈 + 小黄点，可爱一点
+        for y in [l.topY, l.bottomY] {
+            let r = 6.5 * s
+            ctx.fill(Path(ellipseIn: CGRect(x: cx - r, y: y - r, width: r * 2, height: r * 2)), with: .color(.white))
+            let r2 = 3.0 * s
+            ctx.fill(Path(ellipseIn: CGRect(x: cx - r2, y: y - r2, width: r2 * 2, height: r2 * 2)), with: .color(accent))
+        }
+        // 尺子顶端旁的身高胶囊
+        let pillW = 108 * s
+        let pillH = 36 * s
+        let labelY = max(pillH / 2 + 8 * s, l.topY - 30 * s)
+        let center = CGPoint(x: cx, y: labelY)
+        let rect = CGRect(x: center.x - pillW / 2, y: center.y - pillH / 2, width: pillW, height: pillH)
+        ctx.fill(Path(roundedRect: rect, cornerRadius: pillH / 2), with: .color(.white.opacity(0.96)))
+        ctx.draw(Text("\(l.cm) cm")
+                    .font(.system(size: 18 * s, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.black),
+                 at: center, anchor: .center)
+    }
+}
+
+private struct HeightRulerOverlay: View {
+    let meters: CGFloat
+    let marks: [HeightDebug.Mark]
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard let head = marks.first(where: { $0.name == "头" }),
+                  let left = marks.first(where: { $0.name == "左脚" }),
+                  let right = marks.first(where: { $0.name == "右脚" }) else { return }
+            let iw: CGFloat = 720, ih: CGFloat = 1280
+            let sc = max(size.width / iw, size.height / ih)
+            let ox = (size.width - iw * sc) / 2, oy = (size.height - ih * sc) / 2
+            func pt(_ m: HeightDebug.Mark) -> CGPoint {
+                CGPoint(x: ox + CGFloat(m.x) * iw * sc, y: oy + CGFloat(1 - m.y) * ih * sc)
+            }
+            guard let layout = HeightRulerLayout(size: size, head: pt(head), left: pt(left), right: pt(right), meters: meters) else { return }
+            HeightRulerPainter.draw(ctx: &ctx, layout: layout)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+/// 快照合成：相机最近一帧 + 可爱身高尺 + 身高胶囊（构建 138）。
+private enum HeightSnapshotComposer {
+    static func render(base: UIImage, meters: CGFloat, marks: [HeightDebug.Mark]) -> UIImage {
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: base.size, format: format).image { rc in
+            base.draw(in: CGRect(origin: .zero, size: base.size))
+            guard let head = marks.first(where: { $0.name == "头" }),
+                  let left = marks.first(where: { $0.name == "左脚" }),
+                  let right = marks.first(where: { $0.name == "右脚" }) else { return }
+            let W = base.size.width, H = base.size.height
+            func pt(_ m: HeightDebug.Mark) -> CGPoint {
+                CGPoint(x: CGFloat(m.x) * W, y: CGFloat(1 - m.y) * H)
+            }
+            guard let l = HeightRulerLayout(size: base.size, head: pt(head), left: pt(left), right: pt(right), meters: meters) else { return }
+            let s = l.scale
+            let dir: CGFloat = l.towardRight ? 1 : -1
+            let cx = l.rulerX
+            func strokeLine(from a: CGPoint, to b: CGPoint, color: UIColor, width: CGFloat) {
+                let path = UIBezierPath()
+                path.move(to: a); path.addLine(to: b)
+                path.lineCapStyle = .round
+                path.lineWidth = width
+                color.setStroke()
+                path.stroke()
+            }
+            strokeLine(from: CGPoint(x: cx, y: l.topY), to: CGPoint(x: cx, y: l.bottomY),
+                       color: UIColor.black.withAlphaComponent(0.28), width: 4 * s + 3 * s)
+            strokeLine(from: CGPoint(x: cx, y: l.topY), to: CGPoint(x: cx, y: l.bottomY),
+                       color: UIColor.white.withAlphaComponent(0.96), width: 4 * s)
+            for y in l.tickYs {
+                strokeLine(from: CGPoint(x: cx, y: y), to: CGPoint(x: cx + dir * 15 * s, y: y),
+                           color: UIColor.black.withAlphaComponent(0.22), width: 3.2 * s)
+                strokeLine(from: CGPoint(x: cx, y: y), to: CGPoint(x: cx + dir * 15 * s, y: y),
+                           color: UIColor.white.withAlphaComponent(0.96), width: 2.2 * s)
+            }
+            let accent = UIColor(red: 1.0, green: 0.83, blue: 0.16, alpha: 1)
+            for y in [l.topY, l.bottomY] {
+                let r = 6.5 * s
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: CGRect(x: cx - r, y: y - r, width: r * 2, height: r * 2)).fill()
+                let r2 = 3.0 * s
+                accent.setFill()
+                UIBezierPath(ovalIn: CGRect(x: cx - r2, y: y - r2, width: r2 * 2, height: r2 * 2)).fill()
+            }
+            let pillW = 108 * s, pillH = 36 * s
+            let labelY = max(pillH / 2 + 8 * s, l.topY - 30 * s)
+            let rect = CGRect(x: cx - pillW / 2, y: labelY - pillH / 2, width: pillW, height: pillH)
+            UIColor.white.withAlphaComponent(0.96).setFill()
+            UIBezierPath(roundedRect: rect, cornerRadius: pillH / 2).fill()
+            let text = "\(l.cm) cm" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 18 * s, weight: .bold),
+                .foregroundColor: UIColor.black
+            ]
+            let ts = text.size(withAttributes: attrs)
+            text.draw(at: CGPoint(x: cx - ts.width / 2, y: labelY - ts.height / 2), withAttributes: attrs)
+        }
     }
 }
 
@@ -510,13 +778,18 @@ private final class HeightPreview: UIView {
     var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
 }
 
+private final class HeightSnapshotStore: ObservableObject {
+    var latestImage: UIImage?
+}
+
 private struct HeightCamera: UIViewRepresentable {
     @Binding var status: HeightState
     @Binding var debug: HeightDebug
+    let store: HeightSnapshotStore
     let test: Bool
     let front: Bool
     func makeCoordinator() -> HeightCapture {
-        HeightCapture($status, debug: $debug, test: test, front: front)
+        HeightCapture($status, debug: $debug, store: store, test: test, front: front)
     }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
@@ -550,11 +823,13 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var deviceInfo = "-"
     private let status: Binding<HeightState>
     private let debug: Binding<HeightDebug>
-    init(_ status: Binding<HeightState>, debug: Binding<HeightDebug>, test: Bool, front: Bool) {
+    private let store: HeightSnapshotStore
+    init(_ status: Binding<HeightState>, debug: Binding<HeightDebug>, store: HeightSnapshotStore, test: Bool, front: Bool) {
         self.test = test
         self.useFront = test && front
         self.status = status
         self.debug = debug
+        self.store = store
         super.init()
     }
 
@@ -690,6 +965,10 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private func process(_ sampleBuffer: CMSampleBuffer, paired: AVDepthData?) {
         let time = CACurrentMediaTime()
         guard !locked, time - lastFrame >= 0.25 else { return }
+        // 留住最近一帧正确朝上的画面，测完后用来合成快照（构建 138）。
+        if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            store.latestImage = UIImage(ciImage: CIImage(cvPixelBuffer: pixelBuffer).oriented(.right))
+        }
         let motionSample = motion.deviceMotion
         let interval = lastFrame == -.infinity ? 0 : time - lastFrame
         lastFrame = time
