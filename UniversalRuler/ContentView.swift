@@ -1884,6 +1884,10 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
         lastBuiltPrismVersion = -1
     }
 
+    // 测物体重计算降到 30Hz（构建 127）：深度采样、平面检测、投影和界面刷新
+    // 隔帧做一次，相机画面仍 60 帧，肉眼无差别，主线程压力减半。
+    private var frameTick = 0
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard let arView else { return }
         let viewSize = arView.bounds.size
@@ -1899,6 +1903,9 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
             return
         }
 
+        frameTick &+= 1
+        if frameTick % 2 != 0 { return }
+
         let cameraTransform = camera.transform
         let cameraPos = ArPoint(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let cameraDir = -ArPoint(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
@@ -1912,8 +1919,15 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
         )
         let geometryHits = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .any)
             .map(makeARHitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPos))
-        let estimatedHits = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .any)
-            .map(makeARHitCandidate(type: .estimatedPlane, cameraPosition: cameraPos))
+        // 估算平面只是没命中已检测平面时的后备（构建 127），
+        // 已有平面命中就不再查，每帧少做一次重射线检测。
+        let estimatedHits: [HitCandidate]
+        if geometryHits.isEmpty {
+            estimatedHits = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .any)
+                .map(makeARHitCandidate(type: .estimatedPlane, cameraPosition: cameraPos))
+        } else {
+            estimatedHits = []
+        }
 
         model.resolveReticle(
             depthPoint: sampled.depthPoint,
@@ -2302,8 +2316,11 @@ private final class ObjectMeasureModel: ObservableObject {
         guard closed, !fixed, !baseCorners.isEmpty else { return }
         let center = objectBaseCenter(baseCorners)
         let h = objectHeightEstimate(cameraPosition: cameraPosition, cameraDirection: cameraDirection, baseCenter: center)
-        signedHeight = h
-        liveHeight = abs(Double(h))
+        // 变化小于 0.5mm 不重复推给界面，减少无意义的整页刷新（构建 127）。
+        if abs(h - signedHeight) > 0.0005 || abs(Double(h) - liveHeight) > 0.0005 {
+            signedHeight = h
+            liveHeight = abs(Double(h))
+        }
     }
 
     func confirm() {

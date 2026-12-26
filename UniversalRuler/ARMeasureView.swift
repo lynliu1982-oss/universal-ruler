@@ -708,7 +708,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             depthPoint = sampled.depthPoint
             depthZ = sampled.depthZ
             depthNormal = sampled.depthNormal
-        } else if let depthData = frame.sceneDepth {
+        } else if let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
             let depthMap = depthData.depthMap
             let depthSize = CGSize(
                 width: CVPixelBufferGetWidth(depthMap),
@@ -860,7 +860,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         nextRectangleDetectionTime = frame.timestamp + 0.10
         let pixels = frame.capturedImage
         let camera = frame.camera
-        let depthData = frame.sceneDepth
+        let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth
         let timestamp = frame.timestamp
         let size = arView.bounds.size
         autoDetectQueue.async { [weak self] in
@@ -1497,10 +1497,13 @@ func makeARLengthConfiguration(includeSmoothedDepth: Bool) -> (configuration: AR
     }
     let depthSupported = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
     if depthSupported {
-        configuration.frameSemantics.insert(.sceneDepth)
+        // 只请求一路深度（构建 127）：能用平滑深度就只要平滑深度，
+        // 不再同时请求原始+平滑两份深度图，省一份深度处理的算力和内存。
         if includeSmoothedDepth,
            ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .smoothedSceneDepth]) {
             configuration.frameSemantics.insert(.smoothedSceneDepth)
+        } else {
+            configuration.frameSemantics.insert(.sceneDepth)
         }
     }
     return (configuration, depthSupported)
@@ -1516,7 +1519,7 @@ func sampleARLengthDepth(
 ) -> (depthPoint: ArPoint?, depthZ: Float?, depthNormal: ArPoint?) {
     let camera = frame.camera
     let cameraTransform = camera.transform
-    for candidate in [frame.sceneDepth, frame.smoothedSceneDepth] {
+    for candidate in [frame.smoothedSceneDepth, frame.sceneDepth] {
         guard let data = candidate else { continue }
         let map = data.depthMap
         let depthSize = CGSize(width: CVPixelBufferGetWidth(map), height: CVPixelBufferGetHeight(map))
