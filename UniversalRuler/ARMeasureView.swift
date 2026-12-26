@@ -1268,23 +1268,33 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         case .authorized, .limited:
             performPhotoSave(image)
         case .notDetermined:
+            // 没问过就直接弹系统「允许添加照片」弹窗（构建 134）。
             PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if status == .authorized || status == .limited {
                         self.performPhotoSave(image)
                     } else {
-                        self.isSavingPhoto = false
-                        self.model.setMessage("Allow photo access in Settings")
+                        self.handlePhotoDenied()
                     }
                 }
             }
         case .denied, .restricted:
-            isSavingPhoto = false
-            model.setMessage("Allow photo access in Settings")
+            handlePhotoDenied()
         @unknown default:
             isSavingPhoto = false
             model.setMessage("Save failed")
+        }
+    }
+
+    /// 相册权限被拒：弹不出系统允许框了，直接跳到本 App 的设置页让用户把照片权限打开（构建 134）。
+    private func handlePhotoDenied() {
+        isSavingPhoto = false
+        model.setMessage("Allow photo access in Settings")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
         }
     }
 
@@ -1295,10 +1305,20 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             if !success {
                 NSLog("UniversalRuler: save photo failed: %@", error?.localizedDescription ?? "unknown error")
             }
+            let nsError = error as NSError?
+            let permissionError = nsError?.domain == PHPhotosErrorDomain && (nsError?.code == 3311 || nsError?.code == 3312)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.isSavingPhoto = false
-                self.model.setMessage(success ? "Saved to Photos" : "Save failed")
+                if success {
+                    self.isSavingPhoto = false
+                    self.model.setMessage("Saved to Photos")
+                } else if permissionError {
+                    // 保存时才暴露权限问题，同样直接跳设置页（构建 134）。
+                    self.handlePhotoDenied()
+                } else {
+                    self.isSavingPhoto = false
+                    self.model.setMessage("Save failed")
+                }
             }
         }
     }
