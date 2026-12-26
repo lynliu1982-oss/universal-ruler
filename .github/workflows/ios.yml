@@ -164,3 +164,14 @@ jobs:
             exit 1
           fi
           echo "Upload finished"
+
+      - name: Add build to internal TestFlight group
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          python3 -m pip install --quiet --user pyjwt || python3 -m pip install --quiet --break-system-packages pyjwt
+          VERSION=$(grep -m1 "MARKETING_VERSION" UniversalRuler.xcodeproj/project.pbxproj >/dev/null; grep -m1 "CURRENT_PROJECT_VERSION = " UniversalRuler.xcodeproj/project.pbxproj | sed -E 's/[^0-9]//g')
+          echo "Assigning build $VERSION to internal group"
+          python3 scripts/testflight_group.py "$VERSION"
