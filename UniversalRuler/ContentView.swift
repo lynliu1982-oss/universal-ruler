@@ -1878,6 +1878,20 @@ struct ObjectMeasureView: View {
             .ignoresSafeArea()
 
             VStack {
+                HStack {
+                    Spacer()
+                    // 右上角清空，样式对齐 AR 尺（构建 140）
+                    Button { model.reset() } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(.black.opacity(0.4), in: Circle())
+                    }
+                    .accessibilityLabel(Text("Clear"))
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
                 VStack(spacing: 4) {
                     Text(model.prompt)
                         .font(.headline)
@@ -1907,7 +1921,8 @@ struct ObjectMeasureView: View {
                 ZStack {
                     PlusButton { model.confirm() }
                     HStack {
-                        Button("重测") { model.reset() }
+                        // 原来重测的位置改成回退一步（构建 140）
+                        Button("Undo") { model.undo() }
                             .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
                         Spacer()
                     }
@@ -2512,7 +2527,7 @@ private final class ObjectMeasureModel: ObservableObject {
     }
 
     var prompt: String {
-        if fixed { return "测完了，点重测再来" }
+        if fixed { return "测完了，点右上角垃圾箱重来" }
         if !closed {
             return corners.count >= 3 ? "继续点角，瞄回第一个点自动闭合" : "瞄准底面第 \(corners.count + 1) 个角，点加号"
         }
@@ -2650,6 +2665,26 @@ private final class ObjectMeasureModel: ObservableObject {
         if lines != segmentLines { segmentLines = lines }
         if dots != endpointDots { endpointDots = dots }
         if labels != labelOverlays { labelOverlays = labels }
+    }
+
+    /// 回退一步（构建 140）：定高了先退回调高度，闭合了退回最后一个角，
+    /// 没闭合就去掉最后一个角（5 段回退到 4 段）。
+    func undo() {
+        if fixed {
+            fixed = false
+            return
+        }
+        if closed {
+            closed = false
+            baseCorners = []
+            dims = nil
+            signedHeight = 0
+            liveHeight = 0
+            prismVersion += 1
+        }
+        guard !corners.isEmpty else { return }
+        corners.removeLast()
+        lockedFirstCorner = false
     }
 
     func reset() {
