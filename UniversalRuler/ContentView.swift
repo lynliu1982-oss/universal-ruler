@@ -331,10 +331,7 @@ import AVFoundation
 import Vision
 import simd
 
-private enum BodyMode: Hashable { case height, span, shoulders }
-
 private struct HeightMeasureView: View {
-    @State private var mode = BodyMode.height
     @Environment(\.scenePhase) private var phase
     @State private var generation = 0
     @State private var state: HeightState = .frame
@@ -347,7 +344,7 @@ private struct HeightMeasureView: View {
             ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
                 if phase == .active && size.size.height > size.size.width {
-                    HeightCamera(status: $state, debug: $debug, mode: mode, test: humanTest, front: frontTest).id(generation).ignoresSafeArea()
+                    HeightCamera(status: $state, debug: $debug, test: humanTest, front: frontTest).id(generation).ignoresSafeArea()
                 }
                 VStack(spacing: 12) {
                     if size.size.height <= size.size.width {
@@ -355,19 +352,14 @@ private struct HeightMeasureView: View {
                     } else {
                         switch state {
                         case .frame:
-                            switch mode {
-                            case .height: Text("Fit one person in the frame from head to toe")
-                            case .span: Text("Face the camera. Stretch both arms sideways, palms forward, fingers in view.")
-                            case .shoulders: Text("Face the camera with both shoulders relaxed and visible.")
-                            }
+                            Text("Fit one person in the frame from head to toe")
                         case .steady: Text("Stand straight and hold still")
                         case .floor: Text("请露出双脚下方一小片平地，保持手机稳定")
                         case .checking: Text("正在复核身高，请站直别动")
                         case .depth:
                             // "Not measured" means Vision had no usable LiDAR depth on the body;
                             // moving closer would push the feet out of frame, so don't suggest it.
-                            if mode == .height { Text("No height reading. Stand 1–4 m away with head and feet in view.") }
-                            else { Text("Depth unclear. Face the camera and move away from the wall.") }
+                            Text("No height reading. Stand 1–4 m away with head and feet in view.")
                         case .unsupported: Text("A rear LiDAR camera is required")
                         case .denied:
                             Button("Allow camera access in Settings") {
@@ -377,8 +369,6 @@ private struct HeightMeasureView: View {
                             }
                         case .failure: Text("Camera unavailable")
                         case .done(let meters):
-                            if mode == .shoulders { Text("Estimated distance between shoulder joints") }
-                            if mode == .span { Text("Estimated fingertip span") }
                             Text(String(format: "%.0f cm", meters * 100))
                                 .font(.largeTitle.bold()).monospacedDigit()
                         }
@@ -397,23 +387,16 @@ private struct HeightMeasureView: View {
                         }
                         .buttonStyle(.borderedProminent).tint(.blue)
                     }
-                    Picker("Body Measure", selection: $mode) {
-                        Text("Height").tag(BodyMode.height)
-                        Text("Arm span").tag(BodyMode.span)
-                        Text("Shoulder width").tag(BodyMode.shoulders)
-                    }
-                    .pickerStyle(.segmented).environment(\.colorScheme, .dark)
-                    .onChange(of: mode) { _, _ in state = .frame; generation += 1 }
-                    .onChange(of: humanTest) { _, _ in state = .frame; debug = HeightDebug(); generation += 1 }
-                    .onChange(of: frontTest) { _, _ in state = .frame; debug = HeightDebug(); generation += 1 }
                 }
                 .multilineTextAlignment(.center).foregroundStyle(.white)
                 .padding().background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
                 .padding()
+                .onChange(of: humanTest) { _, _ in state = .frame; debug = HeightDebug(); generation += 1 }
+                .onChange(of: frontTest) { _, _ in state = .frame; debug = HeightDebug(); generation += 1 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .topLeading) {
-                if mode != .height || developerMode || humanTest {
+                if developerMode || humanTest {
                     debugPanel.padding(.top, 58).padding(.leading, 8)
                 }
             }
@@ -450,7 +433,7 @@ private struct HeightMeasureView: View {
                                            y: oy + CGFloat(1 - m.y) * ih * scale)
                         }
                         let byName = Dictionary(uniqueKeysWithValues: debug.marks.map { ($0.name, pt($0)) })
-                        for (a, b) in [("头","左肩"),("头","右肩"),("左肩","右肩"),("左肩","左髋"),("右肩","右髋"),("左髋","右髋"),("左髋","左脚"),("右髋","右脚")] {
+                        for (a, b) in [("头","左脚"),("头","右脚"),("左脚","右脚")] {
                             guard let pa = byName[a], let pb = byName[b] else { continue }
                             var line = Path(); line.move(to: pa); line.addLine(to: pb)
                             ctx.stroke(line, with: .color(.yellow.opacity(0.85)), lineWidth: 2)
@@ -530,11 +513,10 @@ private final class HeightPreview: UIView {
 private struct HeightCamera: UIViewRepresentable {
     @Binding var status: HeightState
     @Binding var debug: HeightDebug
-    let mode: BodyMode
     let test: Bool
     let front: Bool
     func makeCoordinator() -> HeightCapture {
-        HeightCapture($status, debug: $debug, mode: mode, test: test, front: front)
+        HeightCapture($status, debug: $debug, test: test, front: front)
     }
     func makeUIView(context: Context) -> HeightPreview {
         let view = HeightPreview()
@@ -550,7 +532,7 @@ private struct HeightCamera: UIViewRepresentable {
     }
 }
 
-private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate, AVCaptureDataOutputSynchronizerDelegate {
+private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDataOutputSynchronizerDelegate {
     private let test: Bool
     private let useFront: Bool
     private var sync: AVCaptureDataOutputSynchronizer?
@@ -561,8 +543,6 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var queue: DispatchQueue { Self.captureQueue }
     private let video = AVCaptureVideoDataOutput()
     private let depth = AVCaptureDepthDataOutput()
-    private var latestDepth: AVDepthData?
-    private var latestDepthTime = -Double.infinity
     private var samples = HeightSamples()
     private var active = true // main queue only
     private var locked = false
@@ -570,13 +550,11 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var deviceInfo = "-"
     private let status: Binding<HeightState>
     private let debug: Binding<HeightDebug>
-    private let mode: BodyMode
-    init(_ status: Binding<HeightState>, debug: Binding<HeightDebug>, mode: BodyMode, test: Bool, front: Bool) {
+    init(_ status: Binding<HeightState>, debug: Binding<HeightDebug>, test: Bool, front: Bool) {
         self.test = test
         self.useFront = test && front
         self.status = status
         self.debug = debug
-        self.mode = mode
         super.init()
     }
 
@@ -676,7 +654,7 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             c.isCameraIntrinsicMatrixDeliveryEnabled = true
         }
         session.commitConfiguration()
-        if mode == .height && !test {
+        if !test {
             guard motion.isDeviceMotionAvailable else { publish(.failure); return }
             motion.deviceMotionUpdateInterval = 1.0 / 60
             motion.startDeviceMotionUpdates()
@@ -686,7 +664,6 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             pair.setDelegate(self, queue: queue)
         } else {
             video.setSampleBufferDelegate(self, queue: queue)
-            depth.setDelegate(self, callbackQueue: queue)
         }
         session.startRunning()
         if !session.isRunning { motion.stopDeviceMotionUpdates(); publish(.failure) }
@@ -703,13 +680,6 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
             return
         }
         process(image.sampleBuffer, paired: lidar.depthData)
-    }
-
-    func depthDataOutput(_ output: AVCaptureDepthDataOutput,
-                         didOutput depthData: AVDepthData, timestamp: CMTime,
-                         connection: AVCaptureConnection) {
-        latestDepth = depthData
-        latestDepthTime = CACurrentMediaTime()
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
@@ -741,28 +711,13 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
         d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
-        let widthDepth = time - latestDepthTime <= 0.5 ? latestDepth : nil
-        guard let depthData = (mode == .height ? paired : widthDepth) else {
+        guard let depthData = paired else {
             d.depth = "等深度"; publish(.depth); updateDebug(d); return
         }
         d.calib = depthData.cameraCalibrationData == nil ? "无" : "有"
         let request = VNDetectHumanBodyPose3DRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer,
             depthData: depthData, orientation: .right, options: [:])
-        if mode != .height {
-            do {
-                let meters = try width(handler, depth: depthData)
-                finish(meters, measured: true, time: time)
-                d.pose = "宽度识别到"; d.height = String(format: "%.1f cm", Double(meters * 100))
-                d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"; updateDebug(d)
-            } catch {
-                samples = HeightSamples()
-                publish(error is MissingDepth ? .depth : .frame)
-                d.pose = error is MissingDepth ? "宽度：没深度" : "宽度：没识别到"
-                d.samples = "0/5"; updateDebug(d)
-            }
-            return
-        }
         func retry(_ state: HeightState, _ reason: String) {
             standing = StandingHeightWindow()
             d.pose = reason; d.samples = "0/5"; d.height = "-"
@@ -795,12 +750,6 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         }
         d.marks = [("头", head), ("左脚", left), ("右脚", right)].map {
             HeightDebug.Mark(name: $0.0, x: Double($0.1.x), y: Double($0.1.y))
-        }
-        if let ls = try? pose.pointInImage(.leftShoulder), let rs = try? pose.pointInImage(.rightShoulder),
-           let lh = try? pose.pointInImage(.leftHip), let rh = try? pose.pointInImage(.rightHip) {
-            d.marks += [("左肩", ls), ("右肩", rs), ("左髋", lh), ("右髋", rh)].map {
-                HeightDebug.Mark(name: $0.0, x: Double($0.1.x), y: Double($0.1.y))
-            }
         }
         d.points = String(format: "h %.2f,%.2f  l %.2f,%.2f  r %.2f,%.2f",
                           Double(head.x), Double(head.y), Double(left.x), Double(left.y),
@@ -845,13 +794,6 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         updateDebug(d)
     }
 
-    private func finish(_ value: Float, measured: Bool, time: Double) {
-        if let meters = samples.add(value, measured: measured, time: time) {
-            locked = true
-            publish(.done(meters))
-            session.stopRunning()
-        } else { publish(measured ? .steady : .depth) }
-    }
 }
 
 private extension HeightCapture {
@@ -936,74 +878,6 @@ private extension HeightCapture {
         return result
     }
 
-    func width(_ handler: VNImageRequestHandler, depth: AVDepthData) throws -> Float {
-        let bodies = VNDetectHumanBodyPoseRequest()
-        let hands = VNDetectHumanHandPoseRequest()
-        hands.maximumHandCount = 2
-        var requests: [VNRequest] = [bodies]
-        if mode == .span { requests.append(hands) }
-        try handler.perform(requests)
-        guard let poses = bodies.results, poses.count == 1 else { throw MissingPose() }
-        let body = poses[0]
-        func visible(_ point: VNRecognizedPoint) throws -> CGPoint {
-            let p = point.location
-            guard point.confidence >= 0.35, p.x > 0.005, p.x < 0.995,
-                  p.y > 0.005, p.y < 0.995 else { throw MissingPose() }
-            return p
-        }
-        let a = try visible(body.recognizedPoint(.leftShoulder))
-        let b = try visible(body.recognizedPoint(.rightShoulder))
-        guard abs(a.x - b.x) > 0.06, abs(a.y - b.y) < 0.06 else { throw MissingPose() }
-
-        guard let calibration = depth.cameraCalibrationData else { throw MissingDepth() }
-        let map = depth.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32).depthDataMap
-        let size = CGSize(width: CVPixelBufferGetWidth(map), height: CVPixelBufferGetHeight(map))
-        let k = scaledDepthIntrinsics(cameraIntrinsics: calibration.intrinsicMatrix,
-                                      imageSize: calibration.intrinsicMatrixReferenceDimensions, depthSize: size)
-        func read(_ p: CGPoint, near reference: Float? = nil) throws -> Float {
-            let pixel = BodyGeometry.pixel(p, size: size)
-            var values = [Float]()
-            for y in -1...1 {
-                for x in -1...1 {
-                    if let z = depthValue(atPixelX: Int(pixel.x) + x, y: Int(pixel.y) + y, depthMap: map) {
-                        values.append(z)
-                    }
-                }
-            }
-            guard let result = BodyGeometry.depth(values, near: reference) else { throw MissingDepth() }
-            return result
-        }
-        func position(_ p: CGPoint, _ z: Float) -> SIMD3<Float> {
-            BodyGeometry.position(BodyGeometry.pixel(p, size: size), z: z, k: k)
-        }
-        let chest = try read(CGPoint(x: (a.x + b.x)/2, y: (a.y + b.y)/2 - 0.035))
-        let za = try read(a, near: chest)
-        let zb = try read(b, near: chest)
-        guard abs(za - zb) < 0.12 else { throw MissingDepth() }
-        if mode == .shoulders { return simd_distance(position(a, za), position(b, zb)) }
-
-        guard let observations = hands.results, observations.count == 2 else { throw MissingPose() }
-        let pairs = try observations.map { hand in
-            (try visible(hand.recognizedPoint(.wrist)), hand)
-        }.sorted { $0.0.x < $1.0.x }
-        func endpoint(_ shoulder: CGPoint, _ elbow: VNRecognizedPoint, _ wrist: VNRecognizedPoint,
-                      _ leftOnScreen: Bool, _ z: Float) throws -> SIMD3<Float> {
-            let w = try visible(wrist)
-            let (base, hand) = pairs[leftOnScreen ? 0 : 1]
-            let knuckle = try visible(hand.recognizedPoint(.middleMCP))
-            let tip = try visible(hand.recognizedPoint(.middleTip))
-            let e = try visible(elbow)
-            guard hypot(w.x - base.x, w.y - base.y) < 0.06,
-                  BodyGeometry.extended([shoulder, e, w, knuckle, tip]),
-                  (tip.x < shoulder.x) == leftOnScreen else { throw MissingPose() }
-            // A thin fingertip can sample the wall. Use the palm plane for outstretched fingers.
-            let palm = CGPoint(x: (base.x + knuckle.x)/2, y: (base.y + knuckle.y)/2)
-            return try position(tip, read(palm, near: z))
-        }
-        let first = try endpoint(a, body.recognizedPoint(.leftElbow), body.recognizedPoint(.leftWrist), a.x < b.x, za)
-        let second = try endpoint(b, body.recognizedPoint(.rightElbow), body.recognizedPoint(.rightWrist), b.x < a.x, zb)
-        return simd_distance(first, second)
-    }
 }
 
 // MARK: - 轮廓测身高（构建 77）：人体分割轮廓头顶/脚底 + 雷达深度实测
