@@ -1707,6 +1707,8 @@ struct ManualHeightView: View {
 
 struct ObjectMeasureView: View {
     @StateObject private var model = ObjectMeasureModel()
+    // 测物体新手演示动画：点叉关掉后永久不再显示（构建 128）。
+    @AppStorage("objectMeasureGuideDismissed") private var guideDismissed = false
     var body: some View {
         ZStack {
             ZStack {
@@ -1760,6 +1762,10 @@ struct ObjectMeasureView: View {
                 .padding(.bottom, 16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !guideDismissed {
+                ObjectMeasureGuideOverlay { guideDismissed = true }
+            }
         }
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
@@ -1771,6 +1777,137 @@ struct ObjectMeasureView: View {
                 isSnapped: new != nil && new != SnapKind.none
             ) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+    }
+}
+
+/// 测物体新手演示：先依次描四个角点，再上拉出立体矩形；右上角叉可关闭，关掉后不再提示。
+private struct ObjectMeasureGuideOverlay: View {
+    var onClose: () -> Void
+    private let teal = Color(red: 0.14, green: 0.78, blue: 0.82)
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack(alignment: .topTrailing) {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    Canvas { context, size in
+                        ObjectMeasureGuidePainter.draw(context: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
+                    }
+                }
+                .frame(width: 204, height: 172)
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 26, height: 26)
+                        .background(.white.opacity(0.18), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+                .padding(.trailing, 6)
+                .accessibilityLabel(Text("Close"))
+            }
+            Text("Tap four corners, then lift your phone to build the rectangle")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+        }
+        .frame(width: 236)
+        .background(.black.opacity(0.74), in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.18), lineWidth: 1))
+    }
+}
+
+private enum ObjectMeasureGuidePainter {
+    static let cycle: Double = 4.6
+
+    static func clamp(_ v: Double) -> Double { min(1, max(0, v)) }
+    static func ease(_ v: Double) -> Double { let x = clamp(v); return x * x * (3 - 2 * x) }
+
+    static func draw(context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
+        let t = time.truncatingRemainder(dividingBy: cycle)
+        let w = size.width, h = size.height
+        func pt(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: x * w, y: y * h) }
+
+        // 底面四个角（近大远小的透视梯形）
+        let base = [pt(0.28, 0.62), pt(0.72, 0.62), pt(0.86, 0.86), pt(0.14, 0.86)]
+        let teal = Color(red: 0.14, green: 0.78, blue: 0.82)
+
+        let fadeIn = ease(t / 0.15)
+        let fadeOut = 1 - ease((t - (cycle - 0.45)) / 0.45)
+        let alpha = fadeIn * fadeOut
+
+        // 第一段：依次点出四个角
+        for (i, p) in base.enumerated() {
+            let appear = ease((t - Double(i) * 0.28) / 0.22)
+            guard appear > 0 else { continue }
+            let r = 5.0 * appear
+            let dot = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+            context.fill(dot, with: .color(.white.opacity(0.95 * alpha * appear)))
+            let ring = Path(ellipseIn: CGRect(x: p.x - r - 4, y: p.y - r - 4, width: (r + 4) * 2, height: (r + 4) * 2))
+            context.stroke(ring, with: .color(teal.opacity(0.55 * alpha * appear)), lineWidth: 1.5)
+        }
+
+        // 底部四边形连线（点完四个角后画出来）
+        let baseLine = ease((t - 1.18) / 0.30)
+        if baseLine > 0 {
+            var path = Path()
+            path.move(to: base[0])
+            for p in base.dropFirst() { path.addLine(to: p) }
+            path.closeSubpath()
+            context.stroke(path, with: .color(.white.opacity(0.45 * alpha * baseLine)), lineWidth: 1.4)
+        }
+
+        // 第二段：向上的箭头，提示把手机往上抬
+        let arrow = ease((t - 1.25) / 0.30) * (1 - ease((t - 2.65) / 0.30))
+        if arrow > 0 {
+            let bob = sin((t - 1.25) * 5.2) * 4.0
+            let x = w * 0.5
+            let topY = h * 0.30 + bob
+            let bottomY = h * 0.54 + bob
+            var shaft = Path()
+            shaft.move(to: CGPoint(x: x, y: bottomY))
+            shaft.addLine(to: CGPoint(x: x, y: topY))
+            context.stroke(shaft, with: .color(teal.opacity(0.95 * arrow * alpha)), style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+            var head = Path()
+            head.move(to: CGPoint(x: x - 8, y: topY + 9))
+            head.addLine(to: CGPoint(x: x, y: topY))
+            head.addLine(to: CGPoint(x: x + 8, y: topY + 9))
+            context.stroke(head, with: .color(teal.opacity(0.95 * arrow * alpha)), style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
+        }
+
+        // 第三段：往上一拉，顶面矩形升起来，连成完整体
+        let r = ease((t - 1.95) / 1.35)
+        if r > 0 {
+            let cx = w * 0.5
+            let rise = 0.34 * h * r
+            let shrink = 1 - 0.16 * r
+            let top = base.map { p in
+                CGPoint(x: cx + (p.x - cx) * shrink, y: p.y - rise)
+            }
+            // 四条竖棱
+            for i in 0..<4 {
+                var edge = Path()
+                edge.move(to: base[i])
+                edge.addLine(to: top[i])
+                context.stroke(edge, with: .color(teal.opacity(0.8 * alpha * r)), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            }
+            // 顶面矩形（高亮）
+            var topPath = Path()
+            topPath.move(to: top[0])
+            for p in top.dropFirst() { topPath.addLine(to: p) }
+            topPath.closeSubpath()
+            context.fill(topPath, with: .color(teal.opacity(0.20 * alpha * r)))
+            context.stroke(topPath, with: .color(teal.opacity(0.95 * alpha * r)), style: StrokeStyle(lineWidth: 2.2, lineJoin: .round))
+            // 顶面四角小点
+            for p in top {
+                let dot = Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7))
+                context.fill(dot, with: .color(.white.opacity(0.95 * alpha * r)))
             }
         }
     }

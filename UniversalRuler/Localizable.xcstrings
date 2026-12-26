@@ -4102,6 +4102,59 @@
           }
         }
       }
+    },
+    "Tap four corners, then lift your phone to build the rectangle": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "依次点四个角，再抬高手机，拉出矩形"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "依序點四個角，再抬高手機，拉出矩形"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "四隅を順にタップし、スマホを上げて直方体を作ります"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vier Ecken antippen, dann das Telefon anheben und den Quader erstellen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touchez quatre coins, puis levez le téléphone pour créer le volume"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toca cuatro esquinas y luego eleva el teléfono para crear el volumen"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toque em quatro cantos e depois levante o telefone para criar o volume"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "네 모서리를 탭한 뒤 휴대폰을 올려 입체 상자를 만드세요"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
