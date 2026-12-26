@@ -2682,19 +2682,24 @@ private struct ReviewCardView: View {
             .overlay(cardShape.stroke(Color.white.opacity(0x88 / 255), lineWidth: 0.8))
             .shadow(color: Color(red: 0x7B / 255, green: 0x80 / 255, blue: 0x8B / 255).opacity(0.28), radius: 4)
             .shadow(color: Color(red: 0x0E / 255, green: 0x1E / 255, blue: 0x2A / 255).opacity(0x16 / 255), radius: 9, x: 0, y: 3)
+            // 关闭叉挪到卡片右上角外边，带小圆圈，不挤在卡片里（构建 130）。
             .overlay(alignment: .topTrailing) {
                 Button {
                     visible = false
                     ReviewKit.dismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 16))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(Color(red: 0x60 / 255, green: 0x60 / 255, blue: 0x64 / 255))
                         .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
+                        .background(Circle().fill(Color.white))
+                        .overlay(Circle().stroke(Color(red: 0x7B / 255, green: 0x80 / 255, blue: 0x8B / 255).opacity(0.28), lineWidth: 0.8))
+                        .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Close"))
+                .offset(x: 8, y: -9)
             }
             .padding(.top, 1)
             .padding(.bottom, 2)
