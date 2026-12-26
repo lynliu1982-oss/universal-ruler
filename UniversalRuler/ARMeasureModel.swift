@@ -1721,7 +1721,9 @@ final class ARMeasureModel: ObservableObject {
             ),
             source: source
         )
-        if mode == .length {
+        // 激光尺和 AR 尺共用同一套准星：圆盘大小按 12cm 世界直径投影，
+        // 远了自然变小（构建 126，之前漏了 .laser 固定 72pt）。
+        if mode == .length || mode == .laser {
             let disc = projectedDisc(at: displayed, normal: displayNormal, camera: cameraPosition,
                                      cameraTransform: cameraTransform, project: project)
             next.diameter = disc.diameter
