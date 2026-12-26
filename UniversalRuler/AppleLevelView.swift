@@ -133,16 +133,6 @@ struct AppleLevelView: View {
     @ViewBuilder
     private func readout(size: CGSize) -> some View {
         ZStack {
-            if level.zone != .flat && !level.isLevel {
-                Capsule()
-                    .fill(Color.white.opacity(0.95))
-                    .frame(width: 39, height: 2.5)
-                    .position(x: 39.5, y: size.height / 2)
-                Capsule()
-                    .fill(Color.white.opacity(0.95))
-                    .frame(width: 39, height: 2.5)
-                    .position(x: size.width - 39.5, y: size.height / 2)
-            }
             Text("\(Int(level.angle.rounded()))°")
                 .font(.system(size: 64, weight: .light).monospacedDigit())
                 .foregroundStyle(.white)
@@ -294,6 +284,17 @@ struct AppleLevelView: View {
                 layer.stroke(line, with: .color(.white.opacity(0.20)), lineWidth: 9)
                 layer.stroke(line, with: .color(.white.opacity(0.50)), lineWidth: 3)
                 layer.stroke(line, with: .color(.white.opacity(0.95)), lineWidth: 1.4)
+            }
+
+            // 读数两侧短横（构建 136）：放进液面同一旋转层、同一高度，
+            // 和液面线对齐成一条连贯的横线（之前画在屏幕中线，永远错位）。
+            if !isGreen {
+                let barW: CGFloat = 39
+                let barH: CGFloat = 2.5
+                let leftBar = CGRect(x: -halfWidth + 39.5 - barW / 2, y: y0 - barH / 2, width: barW, height: barH)
+                let rightBar = CGRect(x: halfWidth - 39.5 - barW / 2, y: y0 - barH / 2, width: barW, height: barH)
+                layer.fill(Path(roundedRect: leftBar, cornerRadius: barH / 2), with: .color(.white.opacity(0.95)))
+                layer.fill(Path(roundedRect: rightBar, cornerRadius: barH / 2), with: .color(.white.opacity(0.95)))
             }
         }
     }
