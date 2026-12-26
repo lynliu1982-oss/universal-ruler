@@ -641,6 +641,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     private var rootAnchor: AnchorEntity?
     private var lastBuiltSceneVersion = -1
+    /// 拍照存相册进行中（含权限弹窗等待），防止连点重复提交（构建 120）。
+    private var isSavingPhoto = false
 
     /// 已放点位的 ARAnchor（构建 36）：key 与 model.anchorSlots 对应，
     /// 把点钉在真实表面上，ARKit 修正世界坐标时点跟着修正、不滑。
@@ -1226,22 +1228,66 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// 覆盖层，不在快照里——按同一份屏幕坐标用 CoreGraphics 补画上去。
     /// snapshot 是异步回调（iOS 17 的 RealityKit 没有同步返回 UIImage 的版本）。
     func capturePhoto() {
+        guard !isSavingPhoto else { return }
         guard let arView else {
             model.setMessage("Capture failed. Try again.")
             return
         }
+        isSavingPhoto = true
         arView.snapshot(saveToHDR: false) { [weak self] image in
-            guard let self, let image else {
-                self?.model.setMessage("Capture failed. Try again.")
-                return
-            }
-            let finalImage = self.drawMeasurementOverlay(on: image)
-            PHPhotoLibrary.shared().performChanges({
-                PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
-            }) { [weak self] success, _ in
-                DispatchQueue.main.async {
-                    self?.model.setMessage(success ? "Saved to Photos" : "Save failed")
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let image else {
+                    self.isSavingPhoto = false
+                    self.model.setMessage("Capture failed. Try again.")
+                    return
                 }
+                let finalImage = self.drawMeasurementOverlay(on: image)
+                self.saveToPhotos(finalImage)
+            }
+        }
+    }
+
+    /// 存相册前先确认「添加照片」权限（构建 120）：以前直接 performChanges，
+    /// 权限被拒/受限时系统不会再弹窗，回调只给 success=false，界面永远只显示
+    /// 「保存失败」，用户也不知道去设置里开。现在按授权状态分流：
+    /// 未决定 → 主动申请 addOnly；被拒 → 直接提示去设置；允许 → 保存并把真实错误打进日志。
+    private func saveToPhotos(_ image: UIImage) {
+        switch PHPhotoLibrary.authorizationStatus(for: .addOnly) {
+        case .authorized, .limited:
+            performPhotoSave(image)
+        case .notDetermined:
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if status == .authorized || status == .limited {
+                        self.performPhotoSave(image)
+                    } else {
+                        self.isSavingPhoto = false
+                        self.model.setMessage("Allow photo access in Settings")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            isSavingPhoto = false
+            model.setMessage("Allow photo access in Settings")
+        @unknown default:
+            isSavingPhoto = false
+            model.setMessage("Save failed")
+        }
+    }
+
+    private func performPhotoSave(_ image: UIImage) {
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.creationRequestForAsset(from: image)
+        }) { [weak self] success, error in
+            if !success {
+                NSLog("UniversalRuler: save photo failed: %@", error?.localizedDescription ?? "unknown error")
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isSavingPhoto = false
+                self.model.setMessage(success ? "Saved to Photos" : "Save failed")
             }
         }
     }
