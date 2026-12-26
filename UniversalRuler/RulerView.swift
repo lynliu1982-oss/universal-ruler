@@ -119,19 +119,15 @@ private struct MeasurementLinesOverlay: View {
             Rectangle()
                 .fill(Color.teal)
                 .frame(width: width, height: 2)
-            // 把手：白底胶囊里两条青绿色横杠（构建 122）
-            VStack(spacing: 5) {
+            // 把手：两条细横杠直接压在线上，不要胶囊边框（构建 123）
+            VStack(spacing: 4) {
                 Capsule()
                     .fill(Color.teal)
-                    .frame(width: 24, height: 4)
+                    .frame(width: 22, height: 2.5)
                 Capsule()
                     .fill(Color.teal)
-                    .frame(width: 24, height: 4)
+                    .frame(width: 22, height: 2.5)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.95), in: Capsule())
-            .overlay(Capsule().stroke(Color.teal.opacity(0.45), lineWidth: 1))
         }
         .frame(width: width, height: 44)
         .contentShape(Rectangle())
