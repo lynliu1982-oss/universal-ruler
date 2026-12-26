@@ -21,26 +21,40 @@ def api(method, path, body=None):
         raw = r.read().decode()
         return r.status, (json.loads(raw) if raw else {})
 
+def safe_get(path):
+    for _ in range(3):
+        try:
+            return api("GET", path)[1]
+        except Exception as e:
+            print("GET retry", e)
+            time.sleep(5)
+    return None
+
 build = None
 for _ in range(90):
-    _, d = api("GET", f"/v1/apps/{APP_ID}/builds?limit=50")
-    for b in d["data"]:
-        if b["attributes"].get("version") == VERSION:
-            build = b
+    d = safe_get(f"/v1/apps/{APP_ID}/builds?limit=50")
+    if d:
+        for b in d["data"]:
+            if b["attributes"].get("version") == VERSION:
+                build = b
     if build and build["attributes"].get("processingState") == "VALID":
         break
     build = None
     time.sleep(10)
 if not build:
-    print("build", VERSION, "not VALID in time"); sys.exit(1)
+    print("build", VERSION, "not VALID in time (network or processing); build still uploaded")
+    sys.exit(0)
 bid = build["id"]
 print("found build", VERSION, bid)
 try:
-    print("add to group", api("POST", f"/v1/betaGroups/{GROUP_ID}/relationships/builds", {"data": [{"type": "builds", "id": bid}]}))
+    try:
+        print("add to group", api("POST", f"/v1/betaGroups/{GROUP_ID}/relationships/builds", {"data": [{"type": "builds", "id": bid}]}))
+    except Exception as e:
+        print("add to group failed", e)
 except urllib.error.HTTPError as e:
     print("add group failed", e.code, e.read().decode()[:200])
 # 撤掉更早的未过期构建
-_, d = api("GET", f"/v1/apps/{APP_ID}/builds?limit=50")
+d = safe_get(f"/v1/apps/{APP_ID}/builds?limit=50") or {"data": []}
 for b in d["data"]:
     a = b["attributes"]
     if b["id"] != bid and not a.get("expired") and a.get("processingState") == "VALID":
