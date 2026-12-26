@@ -9,7 +9,8 @@ struct RulerView: View {
     var body: some View {
         GeometryReader { geometry in
             let scale = model.calibration.pxPerMm
-            let top = geometry.safeAreaInsets.top
+            // 顶部再留 14pt 安全距离（构建 129）：尺身和零刻度都不顶到灵动岛。
+            let top = geometry.safeAreaInsets.top + 14
             let bottom = geometry.safeAreaInsets.bottom + 12
             ZStack(alignment: .topLeading) {
                 LinearGradient(colors: [Color(red: 0.87, green: 0.94, blue: 0.87), .white,
@@ -157,8 +158,8 @@ private struct RulerCanvas: View {
             let bodyWidth: CGFloat = 84
             let rightGap: CGFloat = 5
             let bodyX = size.width - rightGap - bodyWidth
-            // 尺身上端比零刻度高一点（盖住零刻度线），下端到屏幕底部附近。
-            let bodyTop = max(0, topInset - 16)
+            // 尺身上端比零刻度高 4pt（盖住零刻度线），留在顶部安全距离内不顶屏幕头（构建 129）。
+            let bodyTop = max(0, topInset - 4)
             let bodyBottom = size.height - 6
             let bodyRect = CGRect(x: bodyX, y: bodyTop, width: bodyWidth, height: max(0, bodyBottom - bodyTop))
 
