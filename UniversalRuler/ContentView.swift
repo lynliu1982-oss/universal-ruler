@@ -143,11 +143,12 @@ struct ContentView: View {
                 .resizable().scaledToFit()
                 .frame(width: 58, height: 58)
                 .accessibilityHidden(true)
+            // 表头字号稍微收小，英文名保证单行放得下（构建 139）。
             Text("Universal Ruler")
-                .font(.largeTitle.bold())
+                .font(.title.bold())
                 .foregroundStyle(ink)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                .minimumScaleFactor(0.72)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .minimumScaleFactor(0.62)
                 .accessibilityAddTraits(.isHeader)
         }
     }
