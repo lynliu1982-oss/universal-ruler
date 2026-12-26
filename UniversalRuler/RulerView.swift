@@ -1,6 +1,16 @@
 import UIKit
 import SwiftUI
 
+/// 读取当前窗口的真实安全区（灵动岛/刘海高度），外层忽略安全区时用它兜底。
+private enum RulerWindowInsets {
+    static var current: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets ?? .zero
+    }
+}
+
 /// 直尺沿竖屏右侧长边显示。
 struct RulerView: View {
     @Environment(\.dismiss) private var dismiss
@@ -9,9 +19,13 @@ struct RulerView: View {
     var body: some View {
         GeometryReader { geometry in
             let scale = model.calibration.pxPerMm
-            // 顶部再留 14pt 安全距离（构建 129）：尺身和零刻度都不顶到灵动岛。
-            let top = geometry.safeAreaInsets.top + 14
-            let bottom = geometry.safeAreaInsets.bottom + 12
+            // 真机安全区从窗口取（构建 135）：外层 ignoresSafeArea 后 geometry 的安全区是 0，
+            // 之前顶到灵动岛上面就是把 0 当成了安全区高度。
+            let windowInsets = RulerWindowInsets.current
+            let safeTop = max(geometry.safeAreaInsets.top, windowInsets.top)
+            let safeBottom = max(geometry.safeAreaInsets.bottom, windowInsets.bottom)
+            let top = (safeTop > 0 ? safeTop : 47) + 16
+            let bottom = safeBottom + 12
             ZStack(alignment: .topLeading) {
                 LinearGradient(colors: [Color(red: 0.87, green: 0.94, blue: 0.87), .white,
                                         Color(red: 1, green: 0.96, blue: 0.85)],
@@ -23,7 +37,8 @@ struct RulerView: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 MeasurementLinesOverlay(inches: inches, pxPerMm: scale, size: geometry.size,
                                         topInset: top, bottomInset: bottom)
-                HStack(spacing: 8) {
+                // 回退键和单位切换上下排开，都放在灵动岛下方的安全区里（构建 135）。
+                VStack(alignment: .leading, spacing: 10) {
                     Button { dismiss() } label: {
                         Image(systemName: "chevron.left").font(.headline)
                             .frame(width: 44, height: 44).background(.regularMaterial, in: Circle())
@@ -31,10 +46,9 @@ struct RulerView: View {
                     Picker("Units", selection: $inches) {
                         Text("cm").tag(false)
                         Text("in").tag(true)
-                    }.pickerStyle(.segmented).frame(maxWidth: 148)
+                    }.pickerStyle(.segmented).frame(width: 128)
                 }
                 .padding(.leading, 12).padding(.top, top)
-                .frame(width: max(1, geometry.size.width - 96), alignment: .leading)
             }
         }
         .ignoresSafeArea()
