@@ -146,7 +146,8 @@ struct ARMeasureView: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(Color(red: 0.95, green: 0.65, blue: 0.1).opacity(0.9), in: Capsule())
-                        } else if model.reticle == nil {
+                        } else if model.reticle == nil && model.mode != .laser {
+                            // 激光尺瞄点丢失时不切提示，底部距离框直接变灰（构建 124）。
                             Text("Move your phone and aim at a surface")
                                 .font(.system(size: 14))
                                 .foregroundStyle(.white)
@@ -170,6 +171,9 @@ struct ARMeasureView: View {
                         // 激光测距读数（构建 43）：与 AR 尺同一个准星
                         // 落点，显示手机到落点的距离。
                         if model.mode == .laser {
+                            // 瞄点丢失时不换提示文案，只把距离框整体变灰（构建 124），
+                            // 框大小固定，避免来回切提示导致晃。
+                            let hasDistance = model.laserDistanceMeters != nil
                             VStack(spacing: 4) {
                                 Text("Distance to target")
                                     .font(.subheadline)
@@ -180,14 +184,21 @@ struct ARMeasureView: View {
                                         .font(.system(size: 16, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.8))
                                 } else {
-                                    Text("Move closer or try another angle")
-                                        .font(.system(size: 20, weight: .semibold))
+                                    Text("-- m")
+                                        .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
+                                    Text("-- cm")
+                                        .font(.system(size: 16, weight: .semibold))
                                 }
                             }
                             .foregroundStyle(.white)
+                            .opacity(hasDistance ? 1 : 0.38)
+                            .frame(minWidth: 190)
                             .padding(.horizontal, 20)
                             .padding(.vertical, 14)
-                            .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 16))
+                            .background(
+                                hasDistance ? Color.black.opacity(0.65) : Color(white: 0.32).opacity(0.5),
+                                in: RoundedRectangle(cornerRadius: 16)
+                            )
                         }
                         if model.mode != .laser, let shape = model.activeShapes.first {
                             Text(formatArArea(shape.areaSquareMeters, unit: model.unit))
