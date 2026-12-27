@@ -53,10 +53,12 @@ try:
         print("add to group failed", e)
 except urllib.error.HTTPError as e:
     print("add group failed", e.code, e.read().decode()[:200])
-# Confirm membership before reporting the upload as ready.
 for _ in range(12):
-    assigned = safe_get(f"/v1/builds/{bid}/betaGroups")
-    if assigned and any(group["id"] == GROUP_ID for group in assigned["data"]):
+    assigned = safe_get(f"/v1/betaGroups/{GROUP_ID}/builds?limit=200")
+    detail = safe_get(f"/v1/builds/{bid}/buildBetaDetail") or {}
+    state = detail.get("data", {}).get("attributes", {}).get("internalBuildState")
+    print("Internal beta state", state)
+    if assigned and any(b["id"] == bid for b in assigned["data"]):
         print("Verified internal group for build", VERSION)
         break
     time.sleep(5)

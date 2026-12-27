@@ -1,0 +1,58 @@
+name: Check TestFlight 145
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install 'PyJWT[crypto]' --quiet
+      - name: Verify internal status
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+          import jwt
+          
+          KEY_ID = os.environ["ASC_KEY_ID"]
+          ISSUER = os.environ["ASC_ISSUER"]
+          PRIV = os.environ["ASC_PRIVATE_KEY"]
+          APP_ID = "6842782412"
+          GROUP_ID = "6b9c8578-0846-4d78-9791-cddea037e2df"  # 万能尺 内部测试
+          VERSION = "145"
+          BASE = "https://api.appstoreconnect.apple.com"
+          
+          def token():
+              now = int(time.time())
+              return jwt.encode({"iss": ISSUER, "iat": now, "exp": now + 900, "aud": "appstoreconnect-v1"},
+                                PRIV, algorithm="ES256", headers={"kid": KEY_ID, "typ": "JWT"})
+          
+          def api(method, path, body=None):
+              req = urllib.request.Request(BASE + path, data=json.dumps(body).encode() if body is not None else None,
+                                           method=method, headers={"Authorization": "Bearer " + token(), "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read().decode()
+                  return r.status, (json.loads(raw) if raw else {})
+          
+          def safe_get(path):
+              for _ in range(3):
+                  try:
+                      return api("GET", path)[1]
+                  except Exception as e:
+                      print("GET retry", e)
+                      time.sleep(5)
+              return None
+          
+          
+          bid = "a9f6c749-3d34-4002-ac43-dbb2972cb7e8"
+          detail = api("GET", f"/v1/builds/{bid}/buildBetaDetail")[1]
+          print("Internal beta state", detail["data"]["attributes"]["internalBuildState"])
+          group = api("GET", f"/v1/betaGroups/{GROUP_ID}/builds?limit=100")[1]
+          assert any(b["id"] == bid for b in group["data"])
+          print("Verified internal group for build 145")
+          PY
