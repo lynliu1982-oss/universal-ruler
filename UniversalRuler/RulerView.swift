@@ -41,12 +41,19 @@ struct RulerView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Button { dismiss() } label: {
                         Image(systemName: "chevron.left").font(.headline)
-                            .frame(width: 44, height: 44).background(.regularMaterial, in: Circle())
-                    }.accessibilityLabel("Back")
+                            .frame(width: 44, height: 44)
+                            .modifier(RulerButtonGlass(shape: Circle()))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
                     Picker("Units", selection: $inches) {
                         Text("cm").tag(false)
                         Text("in").tag(true)
-                    }.pickerStyle(.segmented).frame(width: 128)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(4)
+                    .frame(width: 128)
+                    .modifier(RulerButtonGlass(shape: Capsule()))
                 }
                 .padding(.leading, 12).padding(.top, top)
             }
@@ -55,6 +62,28 @@ struct RulerView: View {
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.layoutDirection, .leftToRight)
         .environment(\.colorScheme, .light)
+    }
+}
+
+// Match the home screen's native Liquid Glass, retaining a material fallback.
+private struct RulerButtonGlass<S: InsettableShape>: ViewModifier {
+    let shape: S
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(
+                .regular.tint(Color(white: 0.72).opacity(0.24)).interactive(),
+                in: shape
+            )
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay {
+                    shape.strokeBorder(.white.opacity(0.85), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.09), radius: 8, x: 0, y: 3)
+        }
     }
 }
 
@@ -173,7 +202,7 @@ private struct RulerCanvas: View {
             let rightGap: CGFloat = 5
             let bodyX = size.width - rightGap - bodyWidth
             // 只向上延伸黄色尺身，保持零刻度和测量线原位。
-            let bodyTop = max(0, topInset - 12)
+            let bodyTop = max(0, topInset - 16)
             let bodyBottom = size.height - 6
             let bodyRect = CGRect(x: bodyX, y: bodyTop, width: bodyWidth, height: max(0, bodyBottom - bodyTop))
 
