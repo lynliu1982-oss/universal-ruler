@@ -47,10 +47,10 @@ struct ContentView: View {
                             tool("Laser Distance", detail: "Measure distance to a target", image: "LaserTool") {
                                 ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar)
                             }
-                            tool("Body Measure", detail: "Measure with LiDAR", image: "HeightTool") {
+                            tool("Measure Height", detail: "Measure with LiDAR", image: "HeightStadiometer") {
                                 HeightMeasureView().toolbar(.visible, for: .navigationBar)
                             }
-                            tool("测物体", detail: "地面四点拉长宽高", image: "HeightTool") {
+                            tool("测物体", detail: "地面四点拉长宽高", image: "ObjectChair") {
                                 ObjectMeasureView().toolbar(.visible, for: .navigationBar)
                             }
                             tool("水平仪", detail: "测量平面的水平仪", image: "LevelTool") {
@@ -163,14 +163,7 @@ struct ContentView: View {
     private func tool<Destination: View>(_ title: LocalizedStringKey, detail: LocalizedStringKey, image: String,
                                         @ViewBuilder destination: () -> Destination) -> some View {
         tool(title, detail: detail) {
-            if image == "HeightTool" {
-                HStack(spacing: 3) {
-                    Image(systemName: "figure.stand").font(.system(size: 64))
-                    Image(systemName: "arrow.up.and.down").font(.system(size: 42)).foregroundStyle(.orange)
-                }.foregroundStyle(ink)
-            } else {
-                Image(image).resizable().scaledToFit()
-            }
+            Image(image).resizable().scaledToFit()
         } destination: {
             destination().swipeBackToPrevious()
         }
@@ -417,7 +410,7 @@ private struct HeightMeasureView: View {
         }
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
-        .navigationTitle("Body Measure").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Measure Height").navigationBarTitleDisplayMode(.inline)
         .onChange(of: phase) { _, new in if new != .active && result == nil { reset(start: false) } }
     }
 
