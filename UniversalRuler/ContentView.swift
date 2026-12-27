@@ -14,6 +14,68 @@ struct ContentView: View {
     private var appLocale: Locale { language.isEmpty ? .autoupdatingCurrent : Locale(identifier: language) }
     @State private var showSubscriptions = false
 
+    private enum HomeModule: String, CaseIterable {
+        case ar, height, laser, phone, object, level, protractor
+    }
+    @AppStorage("homeModuleOrder") private var savedOrder = ""
+    @State private var dropTarget: HomeModule?
+
+    private var homeOrder: [HomeModule] {
+        var seen = Set<HomeModule>()
+        let saved = savedOrder.split(separator: ",").compactMap { HomeModule(rawValue: String($0)) }
+        return (saved + HomeModule.allCases).filter { seen.insert($0).inserted }
+    }
+
+    private func moveModule(_ source: HomeModule, to target: HomeModule) -> Bool {
+        dropTarget = nil
+        var order = homeOrder
+        guard let from = order.firstIndex(of: source), let to = order.firstIndex(of: target) else { return false }
+        guard from != to else { return true }
+        order.remove(at: from)
+        order.insert(source, at: to)
+        withAnimation(.easeInOut(duration: 0.25)) {
+            savedOrder = order.map(\.rawValue).joined(separator: ",")
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        return true
+    }
+
+    @ViewBuilder
+    private func homeTile(_ item: HomeModule) -> some View {
+        switch item {
+        case .ar:
+            tool("AR Ruler", detail: "Measure with your camera") {
+                ARToolPreview()
+            } destination: {
+                ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
+            }
+        case .phone:
+            tool("Screen Ruler", detail: "Read the on-screen scale", image: "PhoneRuler") {
+                RulerView()
+            }
+        case .protractor:
+            tool("Protractor", detail: "Measure angles", image: "AngleTool") {
+                ARMeasureView(mode: .angle).toolbar(.visible, for: .navigationBar)
+            }
+        case .laser:
+            tool("Laser Distance", detail: "Measure distance to a target", image: "LaserTool") {
+                ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar)
+            }
+        case .height:
+            tool("Measure Height", detail: "Measure with LiDAR", image: "HeightStadiometer") {
+                HeightMeasureView().toolbar(.visible, for: .navigationBar)
+            }
+        case .object:
+            tool("测物体", detail: "地面四点拉长宽高", image: "ObjectChair") {
+                ObjectMeasureView().toolbar(.visible, for: .navigationBar)
+            }
+        case .level:
+            tool("水平仪", detail: "测量平面的水平仪", image: "LevelTool") {
+                AppleLevelView().toolbar(.visible, for: .navigationBar)
+            }
+        }
+    }
+
     private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
     private var columns: [GridItem] {
         dynamicTypeSize.isAccessibilitySize ? [GridItem(.flexible())] :
@@ -25,36 +87,30 @@ struct ContentView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 13) {
-                        homeHeader
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, 7)
-
                         // 邀请评价卡：紧跟表头下边（构建 125，同步 app-review-kit 标准模板）
                         ReviewCardView()
 
                         LazyVGrid(columns: columns, spacing: 11) {
-                            tool("AR Ruler", detail: "Measure with your camera") {
-                                ARToolPreview()
-                            } destination: {
-                                ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
-                            }
-                            tool("Screen Ruler", detail: "Read the on-screen scale", image: "PhoneRuler") {
-                                RulerView()
-                            }
-                            tool("Protractor", detail: "Measure angles", image: "AngleTool") {
-                                ARMeasureView(mode: .angle).toolbar(.visible, for: .navigationBar)
-                            }
-                            tool("Laser Distance", detail: "Measure distance to a target", image: "LaserTool") {
-                                ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar)
-                            }
-                            tool("Measure Height", detail: "Measure with LiDAR", image: "HeightStadiometer") {
-                                HeightMeasureView().toolbar(.visible, for: .navigationBar)
-                            }
-                            tool("测物体", detail: "地面四点拉长宽高", image: "ObjectChair") {
-                                ObjectMeasureView().toolbar(.visible, for: .navigationBar)
-                            }
-                            tool("水平仪", detail: "测量平面的水平仪", image: "LevelTool") {
-                                AppleLevelView().toolbar(.visible, for: .navigationBar)
+                            ForEach(homeOrder, id: \.self) { item in
+                                homeTile(item)
+                                    .draggable("universal-ruler.home." + item.rawValue)
+                                    .dropDestination(for: String.self) { items, _ in
+                                        guard let token = items.first,
+                                              let source = HomeModule.allCases.first(where: {
+                                                  "universal-ruler.home." + $0.rawValue == token
+                                              }) else { return false }
+                                        return moveModule(source, to: item)
+                                    } isTargeted: { hovering in
+                                        if hovering { dropTarget = item }
+                                        else if dropTarget == item { dropTarget = nil }
+                                    }
+                                    .overlay {
+                                        if dropTarget == item {
+                                            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                                .strokeBorder(.yellow, lineWidth: 3)
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
                             }
                         }
                     }
@@ -63,6 +119,15 @@ struct ContentView: View {
                     .padding(.top, 12)
                     .padding(.bottom, 20)
                     .frame(width: max(1, geometry.size.width))
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    homeHeader
+                        .frame(maxWidth: 544)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity)
+                        .background(.ultraThinMaterial)
+                        .overlay(alignment: .bottom) { Divider() }
                 }
                 .background {
                     LinearGradient(
