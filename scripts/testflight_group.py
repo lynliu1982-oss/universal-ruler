@@ -53,12 +53,12 @@ try:
         print("add to group failed", e)
 except urllib.error.HTTPError as e:
     print("add group failed", e.code, e.read().decode()[:200])
-# 撤掉更早的未过期构建
-d = safe_get(f"/v1/apps/{APP_ID}/builds?limit=50") or {"data": []}
-for b in d["data"]:
-    a = b["attributes"]
-    if b["id"] != bid and not a.get("expired") and a.get("processingState") == "VALID":
-        try:
-            print("expire", a.get("version"), api("PATCH", f"/v1/builds/{b['id']}", {"data": {"type": "builds", "id": b["id"], "attributes": {"expired": True}}})[0])
-        except urllib.error.HTTPError as e:
-            print("expire failed", a.get("version"), e.code)
+# Confirm membership before reporting the upload as ready.
+for _ in range(12):
+    assigned = safe_get(f"/v1/builds/{bid}/betaGroups")
+    if assigned and any(group["id"] == GROUP_ID for group in assigned["data"]):
+        print("Verified internal group for build", VERSION)
+        break
+    time.sleep(5)
+else:
+    sys.exit("Cannot verify internal group membership")

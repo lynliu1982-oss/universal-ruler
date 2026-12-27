@@ -136,7 +136,7 @@ struct AppleLevelView: View {
             Text("\(Int(level.angle.rounded()))°")
                 .font(.system(size: 64, weight: .light).monospacedDigit())
                 .foregroundStyle(.white)
-                .position(x: size.width / 2, y: size.height / 2)
+                .position(x: size.width / 2, y: size.height / 2 + (level.zone == .flat ? 0 : 64))
         }
         .frame(width: size.width, height: size.height)
         .rotationEffect(.degrees(level.zone == .flat ? 0 : -level.angle))
@@ -202,21 +202,18 @@ struct AppleLevelView: View {
         ctx.stroke(grid, with: .color(Color.white.opacity(alpha)), lineWidth: 1)
     }
 
-    /// 竖握液面：液面线在中心上方，随横滚整体旋转；线下为液体渐变，线上黑（绿态整屏绿）。
+    /// 竖握液面：液面线穿过屏幕中心，随横滚整体旋转；线下为液体渐变，线上黑（绿态整屏绿）。
     private func drawLiquid(_ ctx: GraphicsContext, _ size: CGSize, _ c: CGPoint) {
         let isGreen = level.isLevel
         let isRed = !isGreen && level.zone == .transition
         let roll = level.angle
-        let pitch = acos(min(1, max(-1, -level.g.y))) * 180 / .pi // 0 竖直到 90 平放
-        let fraction = max(0.05, 0.165 - 0.10 * pitch / 90)
-        let surfaceOffset = size.height * CGFloat(fraction)
         let span = hypot(size.width, size.height) * 1.2
         let halfWidth = size.width / 2
 
         ctx.drawLayer { layer in
             layer.translateBy(x: c.x, y: c.y)
             layer.rotate(by: .degrees(-roll))
-            let y0 = -surfaceOffset
+            let y0: CGFloat = 0
             let liquidRect = CGRect(x: -span, y: y0, width: span * 2, height: span)
 
             if isGreen {

@@ -501,9 +501,29 @@ private struct HeightMeasureView: View {
     }
 }
 
-// Display-only images. The measurement path always uses the original Vision mask.
+// A rounded guide, independent of the raw mask used by measureStanding.
+private struct HeightPersonGuide: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: 50, y: 0))
+        p.addCurve(to: CGPoint(x: 61, y: 38), control1: CGPoint(x: 75, y: 0), control2: CGPoint(x: 71, y: 29))
+        p.addCurve(to: CGPoint(x: 94, y: 63), control1: CGPoint(x: 55, y: 47), control2: CGPoint(x: 90, y: 41))
+        p.addQuadCurve(to: CGPoint(x: 100, y: 139), control: CGPoint(x: 100, y: 91))
+        p.addCurve(to: CGPoint(x: 84, y: 139), control1: CGPoint(x: 100, y: 152), control2: CGPoint(x: 85, y: 152))
+        p.addQuadCurve(to: CGPoint(x: 79, y: 96), control: CGPoint(x: 81, y: 107))
+        p.addCurve(to: CGPoint(x: 77, y: 283), control1: CGPoint(x: 77, y: 141), control2: CGPoint(x: 81, y: 224))
+        p.addCurve(to: CGPoint(x: 53, y: 281), control1: CGPoint(x: 78, y: 307), control2: CGPoint(x: 53, y: 303))
+        p.addLine(to: CGPoint(x: 51, y: 169))
+        p.addQuadCurve(to: CGPoint(x: 50, y: 165), control: CGPoint(x: 51, y: 165))
+        let mirror = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: 100, ty: 0)
+        let otherHalf = p.applying(mirror)
+        p.addPath(otherHalf)
+        return p.applying(CGAffineTransform(a: rect.width / 100, b: 0, c: 0,
+                                           d: rect.height / 300, tx: rect.minX, ty: rect.minY))
+    }
+}
+
 private struct HeightVisual {
-    var outline: UIImage?
     var photo: UIImage?
     var box: CGRect = .zero
     var aspect: CGFloat = 9.0 / 16
@@ -515,7 +535,6 @@ private struct HeightScene: View {
     let measuring: Bool
     var animate = true
     @State private var pulse = false
-    @State private var flash = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -527,17 +546,19 @@ private struct HeightScene: View {
                 if let photo = frame.photo {
                     Image(uiImage: photo).resizable().frame(width: w, height: h)
                 }
-                if let outline = frame.outline {
-                    Image(uiImage: outline).renderingMode(.template).resizable()
-                        .foregroundStyle(meters != nil || measuring ? gold : Color.white)
-                        .frame(width: w, height: h)
-                        .shadow(color: measuring || meters != nil ? gold : .clear, radius: pulse ? 9 : 3)
-                        .opacity(meters != nil ? 1 : (measuring ? (pulse ? 0.95 : 0.38) : 0.52))
-                    if flash {
-                        Image(uiImage: outline).renderingMode(.template).resizable()
-                            .foregroundStyle(.white).frame(width: w, height: h)
-                            .shadow(color: .white, radius: 10)
-                    }
+                if !frame.box.isEmpty {
+                    let height = frame.box.height * h
+                    let width = min(max(frame.box.width * w, height * 0.28), height * 0.39)
+                    HeightPersonGuide()
+                        .stroke(gold, style: StrokeStyle(lineWidth: meters == nil ? 2 : 2.6,
+                            lineCap: .round, lineJoin: .round))
+                        .frame(width: width + 8, height: height + 8)
+                        .position(x: size.width / 2 + (frame.box.midX - 0.5) * w,
+                                  y: size.height / 2 + (0.5 - frame.box.midY) * h)
+                        .frame(width: size.width, height: size.height)
+                        .opacity(meters != nil ? 1 : (measuring ? (pulse ? 0.88 : 0.65) : 0.6))
+                        .animation(.easeInOut(duration: 0.24), value: frame.box)
+                        .transition(.opacity)
                 }
                 if let meters {
                     let x = min(size.width - 18, max(18, (size.width - w)/2 + frame.box.maxX * w + 12))
@@ -570,15 +591,8 @@ private struct HeightScene: View {
         .task(id: measuring && meters == nil) {
             pulse = false
             if animate && measuring && meters == nil {
-                withAnimation(.easeInOut(duration: 0.58).repeatForever(autoreverses: true)) { pulse = true }
+                withAnimation(.easeInOut(duration: 1.65).repeatForever(autoreverses: true)) { pulse = true }
             }
-        }
-        .task(id: meters) {
-            flash = false
-            guard animate, meters != nil else { return }
-            flash = true
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            withAnimation(.easeOut(duration: 0.32)) { flash = false }
         }
     }
 }
@@ -787,50 +801,37 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         }
     }
 
-    private func visual(_ mask: CVPixelBuffer, sample: CMSampleBuffer, box: CGRect = .zero,
-                        freeze: Bool = false) -> HeightVisual {
-        guard let rgb = CMSampleBufferGetImageBuffer(sample) else { return HeightVisual() }
+    private var lastPersonTime = -Double.infinity
+
+    @discardableResult private func showPerson(_ box: CGRect?, sample: CMSampleBuffer, freeze: Bool = false) -> Bool {
+        let now = CACurrentMediaTime()
+        if box == nil && now - lastPersonTime < 0.45 { return false }
+        if box != nil { lastPersonTime = now }
+        guard let rgb = CMSampleBufferGetImageBuffer(sample) else { return false }
         let photo = CIImage(cvPixelBuffer: rgb).oriented(.right)
-        var image = CIImage(cvPixelBuffer: mask)
-        if image.extent.width > image.extent.height { image = image.oriented(.right) }
-        let extent = image.extent
-        let unit = max(0.5, extent.width / 390)
-        let matte = image.clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: ["inputRadius": 2.4 * unit])
-            .applyingFilter("CIColorControls", parameters: ["inputContrast": 8.0])
-            .applyingFilter("CIColorClamp")
-            .cropped(to: extent)
-        func expanded(_ radius: CGFloat) -> CIImage {
-            matte.applyingFilter("CIMorphologyMaximum", parameters: ["inputRadius": radius * unit])
-        }
-        let edge = expanded(4.5).applyingFilter("CIDifferenceBlendMode",
-            parameters: [kCIInputBackgroundImageKey: expanded(1.8)])
-            .cropped(to: extent).applyingFilter("CIMaskToAlpha")
         var frame = HeightVisual()
         frame.aspect = photo.extent.width / photo.extent.height
-        frame.box = box
-        if let cg = imageContext.createCGImage(edge, from: extent) { frame.outline = UIImage(cgImage: cg) }
+        frame.box = box ?? .zero
         if freeze, let cg = imageContext.createCGImage(photo, from: photo.extent) {
             frame.photo = UIImage(cgImage: cg)
         }
-        return frame
-    }
-
-    private func show(_ frame: HeightVisual) {
+        if freeze && frame.photo == nil { return false }
+        let display = frame
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
-            self.store.frame = frame
+            if freeze { self.store.frame = display }
+            else { withAnimation(.easeInOut(duration: 0.3)) { self.store.frame = display } }
         }
+        return true
     }
 
     private func preview(_ sample: CMSampleBuffer) {
-        let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = .balanced
-        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let request = VNDetectHumanRectanglesRequest()
+        request.upperBodyOnly = false
         let handler = VNImageRequestHandler(cmSampleBuffer: sample, orientation: .right, options: [:])
-        do { try handler.perform([request]) } catch { show(HeightVisual()); return }
-        guard let mask = request.results?.first?.pixelBuffer else { show(HeightVisual()); return }
-        show(visual(mask, sample: sample))
+        try? handler.perform([request])
+        let person = request.results?.filter { $0.confidence > 0.5 }.max { $0.confidence < $1.confidence }
+        showPerson(person?.boundingBox, sample: sample)
     }
 
     private func process(_ sampleBuffer: CMSampleBuffer, paired: AVDepthData?) {
@@ -852,9 +853,8 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         let request = VNDetectHumanBodyPose3DRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer,
             depthData: depthData, orientation: .right, options: [:])
-        var displayMask: CVPixelBuffer?
         func retry(_ state: HeightState, _ reason: String) {
-            if let displayMask { show(visual(displayMask, sample: sampleBuffer)) }
+            if let box = d.humanBox { showPerson(box, sample: sampleBuffer) }
             else { preview(sampleBuffer) }
             d.pose = reason; d.samples = "\(standing.values.count)/\(standing.required)"; d.height = "-"
             publish(state); updateDebug(d)
@@ -883,7 +883,6 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         segmentation.outputPixelFormat = kCVPixelFormatType_OneComponent8
         do { try handler.perform([request, segmentation]) }
         catch { retry(.depth, "等待有效的同步画面"); return }
-        displayMask = segmentation.results?.first?.pixelBuffer
         d.pose = request.results?.isEmpty == false ? "识别到人" : "没识别到人"
         guard let pose = request.results?.first,
               let head = try? pose.pointInImage(.topHead),
@@ -926,15 +925,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         } catch is MissingPose { retry(.frame, "请完整露出头顶、双脚和脚下地面"); return }
         catch { retry(.floor, "请对准脚边平坦地面，保持手机稳定"); return }
         let result = standing.add(reading, vision: vision, time: time, box: box)
-        let display = visual(mask, sample: sampleBuffer, box: box, freeze: result != nil)
-        if result != nil && display.photo == nil {
-            publish(.failure)
-            locked = true
-            motion.stopDeviceMotionUpdates()
-            session.stopRunning()
-            return
-        }
-        show(display)
+        guard showPerson(box, sample: sampleBuffer, freeze: result != nil) else { return }
         d.pose = "头顶至地面"
         d.samples = "\(standing.values.count)/\(standing.required)"
         d.spread = String(format: "%.1f", Double(standing.spread * 100))
@@ -1046,6 +1037,8 @@ private struct PlusButton: View {
 
 struct ObjectMeasureView: View {
     @StateObject private var model = ObjectMeasureModel()
+    @State private var saving = false
+    @State private var feedback: String?
     // 测物体新手演示动画：点叉关掉后永久不再显示（构建 128）。
     @AppStorage("objectMeasureGuideDismissed") private var guideDismissed = false
     var body: some View {
@@ -1106,10 +1099,19 @@ struct ObjectMeasureView: View {
                 ZStack {
                     PlusButton { model.confirm() }
                     HStack {
-                        // 原来重测的位置改成回退一步（构建 140）
+                        // 回退与拍照分列两侧。
                         Button("Undo") { model.undo() }
                             .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
                         Spacer()
+                        Button(action: captureObject) {
+                            ZStack {
+                                Circle().fill(.white)
+                                Circle().strokeBorder(.black.opacity(0.22), lineWidth: 3)
+                                if saving { ProgressView().tint(.black) }
+                                else { Image(systemName: "camera.fill").font(.title2).foregroundStyle(.black) }
+                            }.frame(width: 54, height: 54)
+                        }
+                        .disabled(saving).accessibilityLabel(Text("Save"))
                     }
                     .padding(.horizontal, 24)
                 }
@@ -1117,6 +1119,11 @@ struct ObjectMeasureView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if let feedback {
+                Text(LocalizedStringKey(feedback)).foregroundStyle(.white)
+                    .padding(12).background(.black.opacity(0.75), in: Capsule())
+                    .allowsHitTesting(false)
+            }
             if !guideDismissed {
                 ObjectMeasureGuideOverlay { guideDismissed = true }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -1135,6 +1142,56 @@ struct ObjectMeasureView: View {
             ) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
+        }
+    }
+
+    @MainActor private func captureObject() {
+        guard !saving, let view = model.captureView, view.bounds.width > 0 else { return }
+        saving = true
+        let size = view.bounds.size
+        let lines = model.segmentLines
+        let dots = model.endpointDots
+        let labels = model.labelOverlays
+        let summary = model.dims.map { d in
+            "长 \(formatArDistance(d.length, unit: model.unit))  宽 \(formatArDistance(d.width, unit: model.unit))  高 \(formatArDistance(model.liveHeight, unit: model.unit))"
+        }
+        view.snapshot(saveToHDR: false) { image in
+            DispatchQueue.main.async {
+                guard let image else { finishCapture("Capture failed. Try again."); return }
+                let picture = ZStack(alignment: .bottom) {
+                    Image(uiImage: image).resizable()
+                    ARSegmentLinesCanvas(lines: lines)
+                    AREndpointDotsOverlayView(dots: dots)
+                    ARLabelOverlaysView(overlays: labels)
+                    if let summary {
+                        Text(verbatim: summary).font(.headline).lineLimit(1).minimumScaleFactor(0.6)
+                            .foregroundStyle(.white).padding(12)
+                            .background(.black.opacity(0.7), in: Capsule()).padding()
+                    }
+                }.frame(width: size.width, height: size.height)
+                let renderer = ImageRenderer(content: picture)
+                renderer.scale = CGFloat(image.cgImage?.width ?? Int(size.width)) / size.width
+                guard let photo = renderer.uiImage else { finishCapture("Save failed"); return }
+                PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                    guard status == .authorized || status == .limited else {
+                        DispatchQueue.main.async { finishCapture("Allow photo access in Settings") }
+                        return
+                    }
+                    PHPhotoLibrary.shared().performChanges({
+                        PHAssetChangeRequest.creationRequestForAsset(from: photo)
+                    }) { ok, _ in
+                        DispatchQueue.main.async { finishCapture(ok ? "Saved to Photos" : "Save failed") }
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishCapture(_ message: String) {
+        saving = false
+        feedback = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if feedback == message { feedback = nil }
         }
     }
 }
@@ -1294,6 +1351,7 @@ private struct ObjectMeasureARView: UIViewRepresentable {
         }
         model.setDepthSupported(depthSupported)
         context.coordinator.arView = arView
+        model.captureView = arView
         arView.session.delegateQueue = .main
         arView.session.delegate = context.coordinator
         arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
@@ -1687,6 +1745,7 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
 }
 
 private final class ObjectMeasureModel: ObservableObject {
+    weak var captureView: ARView?
     @Published var unit: RulerUnit = .cm
     @Published var viewSize: CGSize = .zero
     @Published private(set) var corners: [ArPoint] = []

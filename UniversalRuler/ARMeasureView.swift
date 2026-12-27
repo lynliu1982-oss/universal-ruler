@@ -195,10 +195,7 @@ struct ARMeasureView: View {
                             .frame(minWidth: 190)
                             .padding(.horizontal, 20)
                             .padding(.vertical, 14)
-                            .background(
-                                hasDistance ? Color.black.opacity(0.65) : Color(white: 0.32).opacity(0.5),
-                                in: RoundedRectangle(cornerRadius: 16)
-                            )
+                            .modifier(LaserReadoutGlass(available: hasDistance))
                         }
                         if model.mode != .laser, let shape = model.activeShapes.first {
                             Text(formatArArea(shape.areaSquareMeters, unit: model.unit))
@@ -1488,4 +1485,18 @@ func arClampedLabelPoint(_ point: CGPoint, in bounds: CGRect) -> CGPoint {
         x: min(max(point.x, inset.minX), inset.maxX),
         y: min(max(point.y, inset.minY), inset.maxY)
     )
+}
+
+private struct LaserReadoutGlass: ViewModifier {
+    let available: Bool
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(Color.black.opacity(available ? 0.40 : 0.24)), in: shape)
+        } else {
+            content.background(.ultraThinMaterial, in: shape)
+                .background(Color.black.opacity(0.42), in: shape)
+                .overlay(shape.strokeBorder(.white.opacity(0.32), lineWidth: 1))
+        }
+    }
 }
