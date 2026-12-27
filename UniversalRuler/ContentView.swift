@@ -805,7 +805,6 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
     private var queue: DispatchQueue { Self.captureQueue }
     private let video = AVCaptureVideoDataOutput()
     private let depth = AVCaptureDepthDataOutput()
-    private var samples = HeightSamples()
     private var active = true // main queue only
     private var locked = false
     private var lastFrame = -Double.infinity
@@ -953,7 +952,7 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
 
     private func process(_ sampleBuffer: CMSampleBuffer, paired: AVDepthData?) {
         let time = CACurrentMediaTime()
-        guard !locked, time - lastFrame >= 0.25 else { return }
+        guard !locked, time - lastFrame >= (test ? 0.25 : 0.125) else { return }
         // 留住最近一帧正确朝上的画面，测完后用来合成快照（构建 138）。
         if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
             store.latestImage = UIImage(ciImage: CIImage(cvPixelBuffer: pixelBuffer).oriented(.right))
@@ -977,8 +976,9 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         }
         d.depth = "正常"
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
-        d.samples = samples.values.map { String(format: "%.0f", Double($0 * 100)) }.joined(separator: " ") + "  (\(samples.count)/5)"
-        d.spread = samples.count > 0 ? String(format: "%.1f", Double(samples.spread * 100)) : "-"
+        standing.expire(at: time)
+        d.samples = "\(standing.values.count)/\(standing.required)"
+        d.spread = String(format: "%.1f", Double(standing.spread * 100))
         guard let depthData = paired else {
             d.depth = "等深度"; publish(.depth); updateDebug(d); return
         }
@@ -987,21 +987,26 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer,
             depthData: depthData, orientation: .right, options: [:])
         func retry(_ state: HeightState, _ reason: String) {
-            standing = StandingHeightWindow()
-            d.pose = reason; d.samples = "0/5"; d.height = "-"
+            d.pose = reason; d.samples = "\(standing.values.count)/\(standing.required)"; d.height = "-"
             publish(state); updateDebug(d)
         }
         guard let motionSample else { retry(.steady, "等待重力方向"); return }
         let rotation = motionSample.rotationRate
         guard max(abs(rotation.x), abs(rotation.y), abs(rotation.z)) < 0.35 else {
+            standing = StandingHeightWindow()
             retry(.steady, "请握稳手机"); return
         }
         let rectReq = VNDetectHumanRectanglesRequest()
         rectReq.upperBodyOnly = false
         let rh = VNImageRequestHandler(cmSampleBuffer: sampleBuffer, orientation: .right, options: [:])
         try? rh.perform([rectReq])
-        guard let people = rectReq.results?.filter({ $0.confidence > 0.5 }), people.count == 1,
-              let bestRect = people.first else { retry(.frame, "请只让一个人入镜"); return }
+        let people = rectReq.results?.filter { $0.confidence > 0.5 } ?? []
+        guard people.count == 1, let bestRect = people.first else {
+            if people.count > 1 {
+                standing = StandingHeightWindow()
+            }
+            retry(.frame, "请只让一个人入镜"); return
+        }
         let box = bestRect.boundingBox
         d.humanBox = box; d.humanConf = bestRect.confidence
         let segmentation = VNGeneratePersonSegmentationRequest()
@@ -1050,15 +1055,15 @@ private final class HeightCapture: NSObject, AVCaptureVideoDataOutputSampleBuffe
                 right: CGPoint(x: right.x, y: right.y), gravity: gravity)
         } catch is MissingPose { retry(.frame, "请完整露出头顶、双脚和脚下地面"); return }
         catch { retry(.floor, "请对准脚边平坦地面，保持手机稳定"); return }
-        let result = standing.add(reading, vision: vision, time: time)
-        d.pose = standing.verifying ? "正在复核地面与头顶" : "头顶至地面"
+        let result = standing.add(reading, vision: vision, time: time, box: box)
+        d.pose = "头顶至地面"
         d.samples = "\(standing.values.count)/\(standing.required)"
         d.spread = String(format: "%.1f", Double(standing.spread * 100))
         d.height = result.map { String(format: "%.1f cm", Double($0 * 100)) } ?? "复核中"
         if let result {
             locked = true; motion.stopDeviceMotionUpdates()
             publish(.done(result)); session.stopRunning()
-        } else { publish(standing.verifying ? .checking : .steady) }
+        } else { publish(.steady) }
         updateDebug(d)
     }
 

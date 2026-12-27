@@ -1394,11 +1394,32 @@ extension ARMeasureMathTests {
         var samples = StandingHeightWindow()
         let reading = StandingHeight.Reading(meters: 1.65, floorAgreement: 0.005, ankleHeight: 0.08)
         let estimates: [Float] = [1.44, 1.46, 1.45, 1.44, 1.46]
-        for i in 0..<9 {
-            XCTAssertNil(samples.add(reading, vision: estimates[i % 5], time: Double(i) / 4))
+        for i in 0..<4 {
+            XCTAssertNil(samples.add(reading, vision: estimates[i], time: Double(i) / 4))
         }
-        XCTAssertTrue(samples.verifying)
-        XCTAssertEqual(samples.add(reading, vision: 1.45, time: 2.25), 1.65)
+        XCTAssertEqual(samples.add(reading, vision: estimates[4], time: 1), 1.65)
+    }
+
+    func testStandingHeightTakesHighestOfFiveValidFrames() {
+        var samples = StandingHeightWindow()
+        let heights: [Float] = [1.61, 1.67, 1.63, 1.62, 1.64]
+        for (index, height) in heights.enumerated() {
+            let reading = StandingHeight.Reading(meters: height, floorAgreement: 0.01, ankleHeight: 0.08)
+            let result = samples.add(reading, vision: nil, time: Double(index) / 4)
+            if index < 4 { XCTAssertNil(result) } else { XCTAssertEqual(result, 1.67) }
+        }
+    }
+
+    func testStandingHeightSkipsBadFrameAndResetsOnSubjectChange() {
+        var samples = StandingHeightWindow()
+        let good = StandingHeight.Reading(meters: 1.7, floorAgreement: 0.01, ankleHeight: 0.08)
+        let bad = StandingHeight.Reading(meters: 1.9, floorAgreement: 0.025, ankleHeight: 0.08)
+        let box = CGRect(x: 0.1, y: 0.1, width: 0.3, height: 0.8)
+        XCTAssertNil(samples.add(good, vision: nil, time: 0, box: box))
+        XCTAssertNil(samples.add(bad, vision: nil, time: 0.2, box: box))
+        XCTAssertEqual(samples.values, [1.7])
+        XCTAssertNil(samples.add(good, vision: nil, time: 0.4, box: box.offsetBy(dx: 0.5, dy: 0)))
+        XCTAssertEqual(samples.values.count, 1)
     }
 
     func testStandingHeightUsesGravityNotAnkleOrCameraAxis() throws {
@@ -1431,7 +1452,7 @@ extension ARMeasureMathTests {
         XCTAssertNil(measure(floor, .nan)); XCTAssertNil(measure(floor, 5))
     }
 
-    func testStandingHeightRestartsAfterGapOrBadEvidence() {
+    func testStandingHeightRestartsAfterGap() {
         var samples = StandingHeightWindow()
         let reading = StandingHeight.Reading(meters: 1.45, floorAgreement: 0.01, ankleHeight: 0.08)
         for i in 0..<4 { XCTAssertNil(samples.add(reading, vision: 1.46, time: Double(i) / 4)) }
@@ -1439,8 +1460,7 @@ extension ARMeasureMathTests {
         XCTAssertEqual(samples.values.count, 1)
         for i in 1...3 { XCTAssertNil(samples.add(reading, vision: 1.46, time: 3 + Double(i) / 4)) }
         XCTAssertEqual(samples.add(reading, vision: 1.46, time: 4), 1.45)
-        let bad = StandingHeight.Reading(meters: 1.45, floorAgreement: 0.025, ankleHeight: 0.08)
-        XCTAssertNil(samples.add(bad, vision: nil, time: 4.25))
+        samples.expire(at: 6)
         XCTAssertTrue(samples.values.isEmpty)
     }
 

@@ -2439,30 +2439,37 @@ enum StandingHeight {
 }
 
 struct StandingHeightWindow {
-    private var readings: [Float] = []
+    private(set) var values: [Float] = []
     private var last = -Double.infinity
-    private(set) var verifying = false
-    var values: [Float] { readings }
-    var spread: Float { (readings.max() ?? 0) - (readings.min() ?? 0) }
-    var required: Int { verifying ? 10 : 5 }
+    private var previousBox: CGRect?
+    let required = 5
+    var spread: Float { (values.max() ?? 0) - (values.min() ?? 0) }
 
-    mutating func add(_ reading: StandingHeight.Reading, vision: Float?, time: Double) -> Float? {
+    mutating func expire(at time: Double) {
+        if time <= last || time - last > 1.5 { self = Self() }
+    }
+
+    mutating func add(_ reading: StandingHeight.Reading, vision: Float?, time: Double,
+                      box: CGRect? = nil) -> Float? {
+        expire(at: time)
+        if let old = previousBox, let box {
+            let overlap = old.intersection(box)
+            if overlap.isNull || overlap.width * overlap.height < 0.5 * max(old.width * old.height, box.width * box.height) {
+                self = Self()
+            }
+        }
         let h = reading.meters
+        guard h.isFinite, (0.5...2.5).contains(h) else { return nil }
+        // 骨骼不可靠时仍检查本帧地面和脚踝，但不加倍采样或丢弃之前的有效值。
         let conflict = vision.map { !$0.isFinite || abs(h - $0) > 0.08 } ?? true
-        if time <= last || time - last > 1.5 || (readings.last.map { abs($0 - h) > 0.04 } ?? false) {
-            self = Self()
+        if conflict && (reading.floorAgreement > 0.018 || !(0.03...0.16).contains(reading.ankleHeight)) {
+            return nil
         }
-        if conflict && !verifying { readings.removeAll(); verifying = true }
-        // 骨骼偏差大或只有参考值时，重新收集更严格的两组几何读数，不平均或补差。
-        if verifying && (reading.floorAgreement > 0.018 || !(0.03...0.16).contains(reading.ankleHeight)) {
-            readings.removeAll(); return nil
-        }
+        previousBox = box
         last = time
-        readings.append(h)
-        if readings.count > required { readings.removeFirst() }
-        guard readings.count == required, spread <= (verifying ? 0.025 : 0.035) else { return nil }
-        let sorted = readings.sorted()
-        return (sorted[(required - 1) / 2] + sorted[required / 2]) * 0.5
+        values.append(h)
+        if values.count > required { values.removeFirst() }
+        return values.count == required ? values.max() : nil
     }
 }
 
