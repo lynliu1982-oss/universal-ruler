@@ -1402,11 +1402,21 @@ extension ARMeasureMathTests {
 
     func testStandingHeightTakesHighestOfFiveValidFrames() {
         var samples = StandingHeightWindow()
-        let heights: [Float] = [1.61, 1.67, 1.63, 1.62, 1.64]
+        let heights: [Float] = [1.63, 1.67, 1.65, 1.64, 1.66]
         for (index, height) in heights.enumerated() {
             let reading = StandingHeight.Reading(meters: height, floorAgreement: 0.01, ankleHeight: 0.08)
             let result = samples.add(reading, vision: nil, time: Double(index) / 4)
             if index < 4 { XCTAssertNil(result) } else { XCTAssertEqual(result, 1.67) }
+        }
+    }
+
+    func testStandingHeightWaitsUntilFiveReadingsAreWithinFourCentimeters() {
+        var samples = StandingHeightWindow()
+        let heights: [Float] = [1.80, 1.64, 1.65, 1.63, 1.66, 1.67]
+        for (index, height) in heights.enumerated() {
+            let reading = StandingHeight.Reading(meters: height, floorAgreement: 0.01, ankleHeight: 0.08)
+            let result = samples.add(reading, vision: nil, time: Double(index) / 4)
+            if index < 5 { XCTAssertNil(result) } else { XCTAssertEqual(result, 1.67) }
         }
     }
 

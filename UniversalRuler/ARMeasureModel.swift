@@ -2469,7 +2469,9 @@ struct StandingHeightWindow {
         last = time
         values.append(h)
         if values.count > required { values.removeFirst() }
-        return values.count == required ? values.max() : nil
+        // 4 cm 极差限制；1e-6 m 仅用于消除 Float 边界舍入误差。
+        guard values.count == required, spread <= 0.04 + 0.000001 else { return nil }
+        return values.max()
     }
 }
 
