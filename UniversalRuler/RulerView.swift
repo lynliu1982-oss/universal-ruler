@@ -172,8 +172,8 @@ private struct RulerCanvas: View {
             let bodyWidth: CGFloat = 84
             let rightGap: CGFloat = 5
             let bodyX = size.width - rightGap - bodyWidth
-            // 尺身上端比零刻度高 4pt（盖住零刻度线），留在顶部安全距离内不顶屏幕头（构建 129）。
-            let bodyTop = max(0, topInset - 4)
+            // 只向上延伸黄色尺身，保持零刻度和测量线原位。
+            let bodyTop = max(0, topInset - 12)
             let bodyBottom = size.height - 6
             let bodyRect = CGRect(x: bodyX, y: bodyTop, width: bodyWidth, height: max(0, bodyBottom - bodyTop))
 
