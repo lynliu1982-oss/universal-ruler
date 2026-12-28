@@ -13,6 +13,7 @@ struct ContentView: View {
     @State private var showLanguage = false
     private var appLocale: Locale { language.isEmpty ? .autoupdatingCurrent : Locale(identifier: language) }
     @State private var showSubscriptions = false
+    @StateObject private var rulerSubscription = RulerSubscription()
 
     private enum HomeModule: String, CaseIterable {
         case ar, height, laser, phone, object, level, protractor
@@ -265,7 +266,10 @@ struct ContentView: View {
             }
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
-            .manageSubscriptionsSheet(isPresented: $showSubscriptions)
+            .fullScreenCover(isPresented: $showSubscriptions) {
+                RulerPaywall(store: rulerSubscription).environment(\.locale, appLocale)
+            }
+            .task { await rulerSubscription.observe() }
             .sheet(isPresented: $showLanguage) {
                 NavigationStack {
                     List {
@@ -2467,5 +2471,241 @@ private struct ReviewCardView: View {
             failed = !opened
             if opened { visible = false }
         }
+    }
+}
+
+
+// MARK: - Weekly subscription
+
+@MainActor
+private final class RulerSubscription: ObservableObject {
+    static let weeklyID = "com.lennywang1331.universalruler.weekly"
+    @Published private(set) var product: Product?
+    @Published private(set) var trial = false
+    @Published private(set) var active = false
+    @Published private(set) var busy = false
+    @Published var notice: LocalizedStringKey?
+
+    func refreshAccess() async {
+        for await result in StoreKit.Transaction.currentEntitlements {
+            if case .verified(let transaction) = result,
+               transaction.productID == Self.weeklyID, transaction.revocationDate == nil,
+               !transaction.isUpgraded {
+                active = true
+                return
+            }
+        }
+        active = false
+    }
+
+    func observe() async {
+        for await result in StoreKit.Transaction.updates {
+            guard case .verified(let transaction) = result,
+                  transaction.productID == Self.weeklyID else { continue }
+            await refreshAccess()
+            await transaction.finish()
+        }
+    }
+
+    func load() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        await refreshAccess()
+        product = nil
+        trial = false
+        guard !active,
+              let products = try? await Product.products(for: [Self.weeklyID]),
+              let item = products.first, item.type == .autoRenewable,
+              let info = item.subscription, info.subscriptionPeriod.unit == .week,
+              info.subscriptionPeriod.value == 1 else { return }
+        if let offer = info.introductoryOffer {
+            let period = offer.period
+            let week = (period.unit == .day && period.value == 7) ||
+                (period.unit == .week && period.value == 1)
+            let eligible = await info.isEligibleForIntroOffer
+            if eligible {
+                guard offer.paymentMode == .freeTrial, offer.periodCount == 1, week else { return }
+                trial = true
+            }
+        }
+        product = item
+    }
+
+    func purchase() async {
+        guard !busy, !active, let product else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            switch try await product.purchase() {
+            case .success(.verified(let transaction)):
+                guard transaction.productID == Self.weeklyID else { return }
+                await refreshAccess()
+                await transaction.finish()
+                if !active { notice = "Could not verify subscription." }
+            case .pending: notice = "Purchase pending approval."
+            case .userCancelled: break
+            default: notice = "Could not verify subscription."
+            }
+        } catch { notice = "Please try again later." }
+    }
+
+    func restore() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await AppStore.sync()
+            await refreshAccess()
+            if !active { notice = "No active subscription found." }
+        } catch { notice = "Please try again later." }
+    }
+}
+
+private struct RulerPaywall: View {
+    @ObservedObject var store: RulerSubscription
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var privacy = false
+    @State private var manage = false
+    private let tools: [(String, LocalizedStringKey)] = [
+        ("HomeHeight", "Height"), ("HomeLaser", "Distance"), ("HomeChair", "Object Size"),
+        ("HomeScreen", "Screen Ruler"), ("HomeLevel", "Level"), ("HomeAngle", "Protractor")
+    ]
+
+    var body: some View {
+        GeometryReader { proxy in
+            let height = min(880, max(590, proxy.size.height))
+            ScrollView {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image("TapeMeasureLogo").resizable().scaledToFit()
+                            .frame(width: 40, height: 40)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .accessibilityHidden(true)
+                        Text("Universal Ruler").font(.title2.bold()).minimumScaleFactor(0.7)
+                        Spacer()
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark").font(.headline).foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44).background(.white.opacity(0.64), in: Circle())
+                        }.accessibilityLabel(Text("Close"))
+                    }
+                    Spacer(minLength: 0)
+                    Text("One App to\nMeasure It All")
+                        .font(.system(size: min(42, height * 0.049), weight: .heavy))
+                        .lineLimit(2).minimumScaleFactor(0.63).accessibilityAddTraits(.isHeader)
+                    Image("HomeSofa").resizable().scaledToFit()
+                        .frame(height: height * 0.252)
+                        .accessibilityLabel(Text("AR Ruler"))
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6),
+                                             count: typeSize.isAccessibilitySize ? 2 : 3), spacing: 10) {
+                        ForEach(tools.indices, id: \.self) { index in
+                            VStack(spacing: 3) {
+                                Image(tools[index].0).resizable().scaledToFit()
+                                    .frame(height: height * 0.083).accessibilityHidden(true)
+                                Text(tools[index].1).font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.black.opacity(0.72))
+                                    .minimumScaleFactor(0.77).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 2)
+                    checkout
+                    footer
+                }
+                .frame(maxWidth: 480, minHeight: max(0, proxy.size.height - 16))
+                .padding(.horizontal, 20).padding(.vertical, 8)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .buttonStyle(.plain)
+        .foregroundStyle(Color(white: 0.14))
+        .background {
+            ZStack {
+                Color(red: 1, green: 0.985, blue: 0.95)
+                RadialGradient(colors: [Color(red: 0.68, green: 0.96, blue: 0.9), .clear],
+                               center: .topLeading, startRadius: 0, endRadius: 520)
+                RadialGradient(colors: [Color(red: 1, green: 0.85, blue: 0.84), .clear],
+                               center: .bottomTrailing, startRadius: 0, endRadius: 490)
+            }.ignoresSafeArea()
+        }
+        .preferredColorScheme(.light)
+        .task {
+            store.notice = nil
+            await store.load()
+        }
+        .manageSubscriptionsSheet(isPresented: $manage)
+        .onChange(of: manage) { _, showing in
+            if !showing { Task { await store.load() } }
+        }
+        .alert("Universal Ruler", isPresented: Binding(get: { store.notice != nil },
+                                                      set: { if !$0 { store.notice = nil } })) {
+            Button("Done") { store.notice = nil }
+        } message: { if let notice = store.notice { Text(notice) } }
+        .sheet(isPresented: $privacy) {
+            NavigationStack {
+                ScrollView {
+                    Text("Camera and depth data are processed on your device. Saved measurement photos go to your photo library. Apple handles subscriptions and restores. The app contacts Apple for App Store information.")
+                        .padding()
+                }
+                .navigationTitle("Privacy")
+                .toolbar { Button("Done") { privacy = false } }
+            }
+        }
+    }
+
+    private var actionTitle: LocalizedStringKey {
+        if store.active { return "Manage subscription" }
+        if store.product == nil { return "Try again" }
+        return store.trial ? "Start free trial" : "Subscribe"
+    }
+
+    private var checkout: some View {
+        VStack(spacing: 6) {
+            Button {
+                if store.active { manage = true }
+                else if store.product == nil { Task { await store.load() } }
+                else { Task { await store.purchase() } }
+            } label: {
+                Group {
+                    if store.busy { ProgressView().tint(.black) }
+                    else { Text(actionTitle).font(.title2.bold()) }
+                }
+                .foregroundStyle(Color(white: 0.14))
+                .frame(maxWidth: .infinity, minHeight: 56)
+                .background(Color(red: 1, green: 0.81, blue: 0.04), in: Capsule())
+                .contentShape(Capsule())
+            }
+            .disabled(store.busy)
+            if store.active {
+                Text("Subscription active").font(.subheadline)
+            } else if let product = store.product {
+                Text("Cancel anytime").font(.subheadline)
+                VStack(spacing: 2) {
+                    if store.trial {
+                        Text("After the 7-day trial, \(product.displayPrice)/week.")
+                    } else {
+                        Text("\(product.displayPrice)/week.")
+                    }
+                    Text("Renews automatically until canceled.")
+                }.font(.footnote)
+            } else if !store.busy {
+                Text("Subscription unavailable.").font(.footnote)
+            }
+        }.foregroundStyle(Color(white: 0.32))
+    }
+
+    private var footer: some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) :
+            AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Button("Restore Purchases") { Task { await store.restore() } }
+                .disabled(store.busy).frame(minHeight: 44)
+            Link("Terms", destination: URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!)
+                .frame(minHeight: 44)
+            Button("Privacy") { privacy = true }.frame(minHeight: 44)
+        }
+        .font(.footnote).foregroundStyle(Color(white: 0.32))
     }
 }
