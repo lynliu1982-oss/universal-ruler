@@ -53,17 +53,6 @@ try:
         print("add to group failed", e)
 except urllib.error.HTTPError as e:
     print("add group failed", e.code, e.read().decode()[:200])
-if VERSION == "146":
-    for _ in range(30):
-        group = safe_get(f"/v1/betaGroups/{GROUP_ID}/builds?limit=100") or {}
-        detail = safe_get(f"/v1/builds/{bid}/buildBetaDetail") or {}
-        state = detail.get("data", {}).get("attributes", {}).get("internalBuildState")
-        print("Internal beta state", state)
-        if state == "IN_BETA_TESTING" and any(b["id"] == bid for b in group.get("data", [])):
-            print("Verified internal group for build", VERSION)
-            sys.exit(0)
-        time.sleep(10)
-    sys.exit("Internal test status unconfirmed")
 # 撤掉更早的未过期构建
 d = safe_get(f"/v1/apps/{APP_ID}/builds?limit=50") or {"data": []}
 for b in d["data"]:
