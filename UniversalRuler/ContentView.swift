@@ -18,7 +18,17 @@ struct ContentView: View {
         case ar, height, laser, phone, object, level, protractor
     }
     @AppStorage("homeModuleOrder") private var savedOrder = ""
-    @State private var dropTarget: HomeModule?
+    @State private var dragging: HomeModule?
+    @State private var preview: [HomeModule]?
+    @State private var slots: [Int: CGRect] = [:]
+    @Environment(\.layoutDirection) private var direction
+
+    private struct SlotFrames: PreferenceKey {
+        static var defaultValue: [Int: CGRect] { [:] }
+        static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+        }
+    }
 
     private var homeOrder: [HomeModule] {
         var seen = Set<HomeModule>()
@@ -26,18 +36,76 @@ struct ContentView: View {
         return (saved + HomeModule.allCases).filter { seen.insert($0).inserted }
     }
 
-    private func moveModule(_ source: HomeModule, to target: HomeModule) -> Bool {
-        dropTarget = nil
-        var order = homeOrder
-        guard let from = order.firstIndex(of: source), let to = order.firstIndex(of: target) else { return false }
-        guard from != to else { return true }
-        order.remove(at: from)
-        order.insert(source, at: to)
-        withAnimation(.easeInOut(duration: 0.25)) {
-            savedOrder = order.map(\.rawValue).joined(separator: ",")
+    // A cancelled system drag may end without performDrop or dropExited.
+    @State private var dragID: UUID?
+    private final class TileProvider: NSItemProvider, @unchecked Sendable {
+        var cleanup: (@MainActor @Sendable () -> Void)?
+        deinit {
+            if let cleanup { Task { @MainActor in cleanup() } }
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        return true
+    }
+
+    private struct GridDrop: DropDelegate {
+        @Binding var source: HomeModule?
+        @Binding var preview: [HomeModule]?
+        @Binding var saved: String
+        let original: [HomeModule]
+        let slots: [Int: CGRect]
+        let columns: Int
+        let rtl: Bool
+
+        func validateDrop(info: DropInfo) -> Bool { source != nil }
+
+        // Resolve gaps against ordered slots, including the empty preview slot.
+        // Removing that slot before insertion keeps a stationary finger stable.
+        func order(at point: CGPoint) -> [HomeModule]? {
+            let current = preview ?? original
+            guard let source, let from = current.firstIndex(of: source),
+                  let nearest = slots.min(by: {
+                      abs($0.value.midY - point.y) < abs($1.value.midY - point.y)
+                  }) else { return nil }
+            let start = nearest.key / columns * columns
+            let end = min(start + columns, current.count)
+            guard start < end else { return nil }
+            var gap = start
+            for index in start..<end {
+                guard let frame = slots[index] else { return nil }
+                let delta = columns == 1 ? point.y - frame.midY :
+                    (point.x - frame.midX) * (rtl ? -1 : 1)
+                // Keep a small dead zone around each midpoint to avoid jitter.
+                if delta > (index < from ? -6 : 6) { gap += 1 }
+            }
+            var result = current
+            result.remove(at: from)
+            result.insert(source, at: gap > from ? gap - 1 : gap)
+            return result
+        }
+
+        func dropEntered(info: DropInfo) { update(info) }
+
+        func dropUpdated(info: DropInfo) -> DropProposal? {
+            update(info)
+            return DropProposal(operation: .move)
+        }
+
+        private func update(_ info: DropInfo) {
+            guard let next = order(at: info.location), next != preview else { return }
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) { preview = next }
+        }
+
+        func dropExited(info: DropInfo) {
+            withAnimation(.easeOut(duration: 0.18)) { preview = nil }
+        }
+
+        func performDrop(info: DropInfo) -> Bool {
+            defer { preview = nil; source = nil }
+            guard let next = order(at: info.location) ?? preview else { return false }
+            if next != original {
+                saved = next.map(\.rawValue).joined(separator: ",")
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            return true
+        }
     }
 
     @ViewBuilder
@@ -91,28 +159,49 @@ struct ContentView: View {
                         ReviewCardView()
 
                         LazyVGrid(columns: columns, spacing: 11) {
-                            ForEach(homeOrder, id: \.self) { item in
+                            ForEach(Array((preview ?? homeOrder).enumerated()), id: \.element) { index, item in
                                 homeTile(item)
-                                    .draggable("universal-ruler.home." + item.rawValue)
-                                    .dropDestination(for: String.self) { items, _ in
-                                        guard let token = items.first,
-                                              let source = HomeModule.allCases.first(where: {
-                                                  "universal-ruler.home." + $0.rawValue == token
-                                              }) else { return false }
-                                        return moveModule(source, to: item)
-                                    } isTargeted: { hovering in
-                                        if hovering { dropTarget = item }
-                                        else if dropTarget == item { dropTarget = nil }
-                                    }
-                                    .overlay {
-                                        if dropTarget == item {
-                                            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                                .strokeBorder(.yellow, lineWidth: 3)
-                                                .allowsHitTesting(false)
+                                    .background {
+                                        GeometryReader { tile in
+                                            Color.clear.preference(key: SlotFrames.self, value: [
+                                                index: tile.frame(in: .named("homeGrid"))
+                                            ])
                                         }
+                                    }
+                                    .opacity(preview != nil && dragging == item ? 0 : 1)
+                                    .onDrag {
+                                        dragging = item
+                                        preview = nil
+                                        let id = UUID()
+                                        dragID = id
+                                        let provider = TileProvider()
+                                        provider.cleanup = {
+                                            guard dragID == id else { return }
+                                            preview = nil
+                                            dragging = nil
+                                            dragID = nil
+                                        }
+                                        provider.registerDataRepresentation(
+                                            forTypeIdentifier: "app.universalruler.home-module",
+                                            visibility: .ownProcess
+                                        ) { completion in
+                                            completion(Data(item.rawValue.utf8), nil)
+                                            return nil
+                                        }
+                                        return provider
+                                    } preview: {
+                                        homeTile(item).frame(width: slots[index]?.width)
                                     }
                             }
                         }
+                        .coordinateSpace(name: "homeGrid")
+                        .onPreferenceChange(SlotFrames.self) { slots = $0 }
+                        .contentShape(Rectangle())
+                        .onDrop(of: ["app.universalruler.home-module"], delegate: GridDrop(
+                            source: $dragging, preview: $preview, saved: $savedOrder,
+                            original: homeOrder, slots: slots, columns: columns.count,
+                            rtl: direction == .rightToLeft
+                        ))
                     }
                     .frame(width: max(1, min(geometry.size.width - 24, 560)))
                     .padding(.horizontal, 12)
