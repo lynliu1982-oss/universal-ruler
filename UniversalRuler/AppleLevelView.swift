@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 import simd
 
-// MARK: - 苹果平衡仪（构建 121，复刻 iPhone 测距仪·水平仪）
+// MARK: - 水平仪
 
 /// 握持分区：竖握（液面）/ 中间过渡（红色提示）/ 平放（双玻璃球）
 enum AppleLevelZone {
@@ -91,10 +91,11 @@ struct AppleLevelView: View {
         GeometryReader { geo in
             let size = geo.size
             ZStack {
-                Canvas { ctx, canvasSize in
-                    drawScene(ctx, canvasSize)
+                if level.zone == .flat {
+                    glassScene(size: size)
+                } else {
+                    scene(size: size)
                 }
-                readout(size: size)
                 if flashOpacity > 0 {
                     Color.white.opacity(flashOpacity).allowsHitTesting(false)
                 }
@@ -108,7 +109,7 @@ struct AppleLevelView: View {
         }
         .ignoresSafeArea()
         .background(Color.black.ignoresSafeArea())
-        .navigationTitle("Apple Level")
+        .navigationTitle("Level")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarColorScheme(.dark, for: .navigationBar)
         .onAppear {
@@ -128,7 +129,46 @@ struct AppleLevelView: View {
         }
     }
 
-    // MARK: 读数 + 两侧短横
+    private func scene(size: CGSize) -> some View {
+        ZStack {
+            Canvas { ctx, canvasSize in
+                drawScene(ctx, canvasSize)
+            }
+            readout(size: size)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private func glassScene(size: CGSize) -> some View {
+        let radius = min(size.width, size.height) * (100.0 / 390.0)
+        let x = CGFloat(level.g.x)
+        let y = CGFloat(-level.g.y)
+        let magnitude = max(0.0001, hypot(x, y))
+        let travel = level.isLevel ? 0 : min(size.height / 2 - radius - 12,
+                                             CGFloat(sin(level.angle * .pi / 180)) * 600)
+        let offset = SIMD2<Float>(Float(x / magnitude * travel), Float(y / magnitude * travel))
+        // Only the scene is refracted. Keep navigation and sensor warnings clear.
+        return scene(size: size)
+            .drawingGroup(opaque: true)
+            .layerEffect(ShaderLibrary.levelGlass(
+                .float2(SIMD2<Float>(Float(size.width), Float(size.height))),
+                .float2(offset), .float(Float(radius))),
+                maxSampleOffset: CGSize(width: radius + 3, height: radius + 3))
+    }
+
+    private var readoutRotation: Double {
+        guard level.zone == .flat else { return -level.angle }
+        let x = level.g.x
+        let y = -level.g.y
+        let tilt = abs(level.angle)
+        // Keep the digits upright when the two lenses exchange sides.
+        let axis = atan2(-x, y) * 180 / .pi
+        let folded = axis > 90 ? axis - 180 : (axis < -90 ? axis + 180 : axis)
+        let weight = min(1, max(0, (tilt - 1) / 4)) * min(1, abs(y) * 14)
+        return folded * weight
+    }
+
+    // MARK: 角度读数
 
     @ViewBuilder
     private func readout(size: CGSize) -> some View {
@@ -139,7 +179,7 @@ struct AppleLevelView: View {
                 .position(x: size.width / 2, y: size.height / 2 + (level.zone == .flat ? 0 : 64))
         }
         .frame(width: size.width, height: size.height)
-        .rotationEffect(.degrees(level.zone == .flat ? 0 : -level.angle))
+        .rotationEffect(.degrees(readoutRotation))
     }
 
     // MARK: 场景绘制
@@ -164,7 +204,6 @@ struct AppleLevelView: View {
 
         if level.zone == .flat {
             if !level.isLevel { drawGrid(ctx, size, c) }
-            drawGlassBubbles(ctx, size, c)
         } else {
             drawLiquid(ctx, size, c)
             if !level.isLevel { drawGrid(ctx, size, c) }
@@ -296,103 +335,6 @@ struct AppleLevelView: View {
         }
     }
 
-    /// 平放双玻璃球：沿屏面重力投影方向分开，越平越靠近；1.5R 内画融合颈，0 时合成单球。
-    private func drawGlassBubbles(_ ctx: GraphicsContext, _ size: CGSize, _ c: CGPoint) {
-        let r: CGFloat = 100
-        let tilt = abs(level.angle)
-        let sinT = sin(min(90, tilt) * .pi / 180)
-        let maxS = max(0, size.height / 2 - r - 26)
-        let s: CGFloat = level.isLevel ? 0 : min(maxS, CGFloat(sinT) * 600)
-        let mag = hypot(level.g.x, level.g.y)
-        let ux: CGFloat = mag > 0.0001 ? CGFloat(level.g.x / mag) : 0
-        let uy: CGFloat = mag > 0.0001 ? CGFloat(-level.g.y / mag) : 1
-        let c1 = CGPoint(x: c.x + ux * s, y: c.y + uy * s)
-        let c2 = CGPoint(x: c.x - ux * s, y: c.y - uy * s)
-
-        if s > 0.5 && s < r * 1.5 {
-            let neckFactor = max(0, 1 - pow(Double(s / (r * 1.5)), 2))
-            let w = r * CGFloat(sqrt(neckFactor)) * 0.92
-            let px = -uy
-            let py = ux
-            let neckColor = Color(white: 0.12)
-            var bridge = Path()
-            bridge.move(to: CGPoint(x: c1.x + px * w, y: c1.y + py * w))
-            bridge.addQuadCurve(to: CGPoint(x: c2.x + px * w, y: c2.y + py * w),
-                                control: CGPoint(x: c.x + px * w * 0.55, y: c.y + py * w * 0.55))
-            bridge.addLine(to: CGPoint(x: c2.x - px * w, y: c2.y - py * w))
-            bridge.addQuadCurve(to: CGPoint(x: c1.x - px * w, y: c1.y - py * w),
-                                control: CGPoint(x: c.x - px * w * 0.55, y: c.y - py * w * 0.55))
-            bridge.closeSubpath()
-            ctx.fill(bridge, with: .color(neckColor))
-
-            // 融合颈两侧的彩虹折射
-            if !level.isLevel {
-                let colors: [Color] = [
-                    Color(red: 1.0, green: 0.35, blue: 0.35),
-                    Color(red: 1.0, green: 0.85, blue: 0.30),
-                    Color(red: 0.30, green: 0.90, blue: 0.60),
-                    Color(red: 0.35, green: 0.60, blue: 1.0)
-                ]
-                for sign in [CGFloat(1), CGFloat(-1)] {
-                    let p = CGPoint(x: c.x + px * w * sign, y: c.y + py * w * sign)
-                    let n = CGPoint(x: p.x + ux * 18, y: p.y + uy * 18)
-                    var arc = Path()
-                    arc.move(to: p)
-                    arc.addQuadCurve(to: n, control: CGPoint(x: p.x + px * 7 * sign, y: p.y + py * 7 * sign))
-                    ctx.stroke(arc, with: .linearGradient(
-                        Gradient(colors: colors),
-                        startPoint: p, endPoint: n), lineWidth: 3)
-                }
-            }
-        }
-
-        drawGlassSphere(ctx, at: c1, radius: r)
-        if s > 0.5 {
-            drawGlassSphere(ctx, at: c2, radius: r)
-        }
-    }
-
-    /// 单颗玻璃球：径向渐变 + 外缘高光 + 四个椭圆反光环 + 顶部高光；绿态为亮绿玻璃。
-    private func drawGlassSphere(_ ctx: GraphicsContext, at c: CGPoint, radius r: CGFloat) {
-        let rect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
-        if level.isLevel {
-            ctx.fill(Path(ellipseIn: rect), with: .radialGradient(
-                Gradient(colors: [
-                    Color(red: 0.42, green: 0.94, blue: 0.52),
-                    Color(red: 0.30, green: 0.87, blue: 0.40),
-                    Color(red: 0.22, green: 0.80, blue: 0.34)
-                ]),
-                center: CGPoint(x: c.x - r * 0.22, y: c.y - r * 0.28),
-                startRadius: 0, endRadius: r * 1.45))
-            ctx.stroke(Path(ellipseIn: rect.insetBy(dx: 1.5, dy: 1.5)), with: .linearGradient(
-                Gradient(colors: [Color.white.opacity(0.80), Color.white.opacity(0.12), Color.white.opacity(0.55)]),
-                startPoint: CGPoint(x: rect.minX, y: rect.minY),
-                endPoint: CGPoint(x: rect.maxX, y: rect.maxY)), lineWidth: 3)
-        } else {
-            ctx.fill(Path(ellipseIn: rect), with: .radialGradient(
-                Gradient(colors: [Color(white: 0.20), Color(white: 0.13), Color(white: 0.07)]),
-                center: CGPoint(x: c.x - r * 0.25, y: c.y - r * 0.30),
-                startRadius: 0, endRadius: r * 1.5))
-            ctx.stroke(Path(ellipseIn: rect), with: .linearGradient(
-                Gradient(colors: [Color.white.opacity(0.40), Color.white.opacity(0.06), Color.white.opacity(0.28)]),
-                startPoint: CGPoint(x: rect.minX, y: rect.minY),
-                endPoint: CGPoint(x: rect.maxX, y: rect.maxY)), lineWidth: 1.6)
-        }
-
-        let ringOpacity: Double = level.isLevel ? 0.16 : 0.10
-        let rings: [CGRect] = [
-            CGRect(x: c.x - r * 0.50, y: c.y - r * 0.92, width: r * 1.00, height: r * 0.42),
-            CGRect(x: c.x - r * 0.56, y: c.y + r * 0.50, width: r * 1.12, height: r * 0.42),
-            CGRect(x: c.x - r * 0.92, y: c.y - r * 0.42, width: r * 0.42, height: r * 0.84),
-            CGRect(x: c.x + r * 0.50, y: c.y - r * 0.36, width: r * 0.42, height: r * 0.72)
-        ]
-        for ring in rings {
-            ctx.stroke(Path(ellipseIn: ring), with: .color(.white.opacity(ringOpacity)), lineWidth: 5)
-        }
-
-        let hl = CGRect(x: c.x - r * 0.42, y: c.y - r * 0.80, width: r * 0.70, height: r * 0.26)
-        ctx.fill(Path(ellipseIn: hl), with: .color(.white.opacity(level.isLevel ? 0.22 : 0.10)))
-    }
 }
 
 /// 首页卡片预览：无背景色 + 两颗玻璃球 + 0°；颜色对齐主页黄绿（构建 142）：
