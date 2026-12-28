@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>万能尺</string>
+	<string>Universal Ruler</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -23,9 +23,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>AR 尺和激光测距需要使用后置摄像头来定位测量目标。</string>
+	<string>Universal Ruler uses the camera to locate and measure objects.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>保存测量照片到相册需要访问照片图库。</string>
+	<string>Universal Ruler saves measurement photos to your photo library.</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

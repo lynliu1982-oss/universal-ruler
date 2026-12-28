@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		AABBCCDDEEFF000000000004 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = AABBCCDDEEFF000000000003 /* Localizable.xcstrings */; };
+		AABBCCDDEEFF000000000014 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = AABBCCDDEEFF000000000013 /* InfoPlist.xcstrings */; };
 		AABBCCDDEEFF000000000002 /* ARPreview.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = AABBCCDDEEFF000000000001 /* ARPreview.mp4 */; };
 		89DF3367DB30E79CD9F0BF52 /* UniversalRulerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92B1ACDB54575D6307B178A1 /* UniversalRulerApp.swift */; };
 		35C129236A0067C788545EC9 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1CD5EAD37EE7672BF0382E /* ContentView.swift */; };
@@ -25,6 +26,7 @@
 
 /* Begin PBXFileReference section */
 		AABBCCDDEEFF000000000003 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		AABBCCDDEEFF000000000013 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
 		AABBCCDDEEFF000000000001 /* ARPreview.mp4 */ = {isa = PBXFileReference; lastKnownFileType = file; path = ARPreview.mp4; sourceTree = "<group>"; };
 		92B1ACDB54575D6307B178A1 /* UniversalRulerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UniversalRulerApp.swift; sourceTree = "<group>"; };
 		BE1CD5EAD37EE7672BF0382E /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
@@ -59,6 +61,7 @@
 				3FB6BD64A997C517BC11CC6E /* Info.plist */,
 				CFDBAC21689581B04CB7ABB5 /* Assets.xcassets */,
 				AABBCCDDEEFF000000000003 /* Localizable.xcstrings */,
+				AABBCCDDEEFF000000000013 /* InfoPlist.xcstrings */,
 				AABBCCDDEEFF000000000001 /* ARPreview.mp4 */,
 			); path = UniversalRuler; sourceTree = "<group>"; };
 		5151B46607EBC8890D8DFCC2 /* Products */ = {isa = PBXGroup; children = (
@@ -98,6 +101,7 @@
 		E26E44B743A848DED8844ED9 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (
 				BCDEA934D2501353B4C4CE9F /* Assets.xcassets in Resources */,
 				AABBCCDDEEFF000000000004 /* Localizable.xcstrings in Resources */,
+				AABBCCDDEEFF000000000014 /* InfoPlist.xcstrings in Resources */,
 				AABBCCDDEEFF000000000002 /* ARPreview.mp4 in Resources */,
 			); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
