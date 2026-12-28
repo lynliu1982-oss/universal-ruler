@@ -1032,7 +1032,7 @@ struct DetectedRectangle {
         corners.reduce(SIMD3<Float>(0, 0, 0), +) / Float(max(corners.count, 1))
     }
 
-    /// 停留键：角点取整到厘米，抖动 1cm 内算同一个矩形。
+    /// 停留键仅从本次停留的首帧生成。
     var dwellKey: String {
         corners.map { String(format: "%.2f,%.2f,%.2f", $0.x, $0.y, $0.z) }.joined(separator: "|")
     }
@@ -1423,6 +1423,7 @@ final class ARMeasureModel: ObservableObject {
     private var messageToken = 0
     /// 自动识别的停留计时（矩形）。
     private var rectangleDwell = AutoDetectDwell()
+    private var dwellAnchor: DetectedRectangle?
     /// 已锁定的端点吸附（三维坐标锁定，手机挪动时只重投影，不重新算）
     /// + 它当前的屏幕位置（每帧由 resolveReticle 重投影）。
     private var lockedEndpoint: ArPoint?
@@ -1976,6 +1977,7 @@ final class ARMeasureModel: ObservableObject {
         // 量角模式不自动识别矩形（构建 33）：不自动出现角点。
         guard mode == .length, !isEraseMode, let candidate,
               let measured = measureRectangleCorners(candidate.corners) else {
+            dwellAnchor = nil
             rectangleDwell.reset()
             hideAutoRectangle()
             return
@@ -1986,10 +1988,23 @@ final class ARMeasureModel: ObservableObject {
             areaSquareMeters: measured.area, normal: measured.normal,
             source: candidate.source
         )
-        if rectangleDwell.currentKey != rect.dwellKey {
+        // Anchor the entire dwell window to the first observation, not rounded
+        // coordinates from each frame. Vision can rotate the first corner.
+        let matches = dwellAnchor.map { anchor in
+            (0..<4).contains { offset in
+                (0..<4).allSatisfy { i in
+                    let delta = anchor.corners[i] - rect.corners[(i + offset) % 4]
+                    return simd_length(delta) <= kAutoDetectMatchMeters
+                }
+            }
+        } ?? false
+        if !matches {
+            dwellAnchor = rect
+            rectangleDwell.reset()
             hideAutoRectangle()
         }
-        if rectangleDwell.update(key: rect.dwellKey, now: now) {
+        guard let anchor = dwellAnchor else { return }
+        if rectangleDwell.update(key: anchor.dwellKey, now: now) {
             if let current = detectedRectangle, current.isSameAs(rect) {
                 // 同一个矩形，角点挪动超过 1cm 才更新显示，避免每帧重建实体。
                 if !current.isSameAs(rect, tolerance: 0.01) {
