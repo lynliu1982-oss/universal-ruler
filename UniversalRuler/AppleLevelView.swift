@@ -144,8 +144,11 @@ struct AppleLevelView: View {
         let x = CGFloat(level.g.x)
         let y = CGFloat(-level.g.y)
         let magnitude = max(0.0001, hypot(x, y))
+        // Ease out of the joined shape without changing the sensor reading.
+        let blend = CGFloat(min(1, max(0, (level.angle - 16) / 6)))
+        let gain = 3 + 3 * blend * blend * (3 - 2 * blend)
         let travel = level.isLevel ? 0 : min(size.height / 2 - radius - 12,
-                                             CGFloat(sin(level.angle * .pi / 180)) * 600)
+                                             CGFloat(sin(level.angle * .pi / 180)) * radius * gain)
         let offset = SIMD2<Float>(Float(x / magnitude * travel), Float(y / magnitude * travel))
         // Only the scene is refracted. Keep navigation and sensor warnings clear.
         return scene(size: size)
