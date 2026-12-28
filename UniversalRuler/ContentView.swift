@@ -567,22 +567,7 @@ private struct HeightMeasureView: View {
                         }
                         .buttonStyle(.plain).disabled(busy || isSavingPhoto)
                         if result != nil {
-                            Button(action: saveSnapshot) {
-                                ZStack {
-                                    if #available(iOS 26.0, *) {
-                                        Circle()
-                                            .fill(.white.opacity(0.32))
-                                            .glassEffect(.regular.tint(.white.opacity(0.56)).interactive(), in: Circle())
-                                    } else {
-                                        Circle().fill(.white)
-                                    }
-                                    if isSavingPhoto { ProgressView().tint(.black) }
-                                }
-                                .frame(width: 56, height: 56)
-                                .overlay(Circle().stroke(Color(.systemGray3), lineWidth: 3))
-                                .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain).disabled(isSavingPhoto).accessibilityLabel(Text("Save"))
+                            MeasurementShutter(saving: isSavingPhoto, action: saveSnapshot)
                         }
                     }
                 }
@@ -1276,15 +1261,83 @@ private extension HeightCapture {
 
 }
 
-private struct PlusButton: View {
+struct MeasurementTopBar: View {
+    let menu: (() -> Void)?
+    let clear: () -> Void
+
+    var body: some View {
+        HStack {
+            if let menu {
+                Button(action: menu) { icon("list.bullet") }
+            }
+            Spacer()
+            Button(action: clear) { icon("trash") }
+                .accessibilityLabel(Text("Clear"))
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+    }
+
+    private func icon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 44, height: 44)
+            .background(.black.opacity(0.4), in: Circle())
+    }
+}
+
+struct MeasurementShutter: View {
+    let saving: Bool
     let action: () -> Void
+
     var body: some View {
         Button(action: action) {
-            Circle().stroke(.white, lineWidth: 3)
-                .background(Circle().fill(Color.white.opacity(0.15)))
-                .frame(width: 76, height: 76)
-                .overlay(Image(systemName: "plus").font(.system(size: 26, weight: .semibold)).foregroundStyle(.white))
+            ZStack {
+                if #available(iOS 26.0, *) {
+                    Circle().fill(.white.opacity(0.32))
+                        .glassEffect(.regular.tint(.white.opacity(0.56)).interactive(), in: Circle())
+                } else {
+                    Circle().fill(.white)
+                }
+                if saving { ProgressView().tint(.black) }
+            }
+            .frame(width: 56, height: 56)
+            .overlay(Circle().stroke(Color(.systemGray3), lineWidth: 3))
+            .contentShape(Circle())
         }
+        .buttonStyle(.plain)
+        .disabled(saving)
+        .accessibilityLabel(Text("Save"))
+    }
+}
+
+struct MeasurementUndo: View {
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.uturn.backward")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 56, height: 56)
+                .background(.black.opacity(0.4), in: Circle())
+        }
+        .disabled(!enabled)
+        .accessibilityLabel(Text("Undo"))
+    }
+}
+
+struct MeasurementPoint: View {
+    let erasing: Bool
+
+    var body: some View {
+        Circle().stroke(.white, lineWidth: 3)
+            .background(Circle().fill(erasing ? Color.red.opacity(0.25) : Color.white.opacity(0.15)))
+            .frame(width: 76, height: 76)
+            .overlay(Image(systemName: erasing ? "eraser" : "plus")
+                .font(.system(size: 26, weight: .semibold)).foregroundStyle(.white))
     }
 }
 
@@ -1309,20 +1362,7 @@ struct ObjectMeasureView: View {
             .ignoresSafeArea()
 
             VStack {
-                HStack {
-                    Spacer()
-                    // 右上角清空，样式对齐 AR 尺（构建 140）
-                    Button { model.reset() } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
-                    .accessibilityLabel(Text("Clear"))
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                MeasurementTopBar(menu: nil, clear: { model.reset() })
                 VStack(spacing: 4) {
                     Text(model.prompt)
                         .font(.headline)
@@ -1338,6 +1378,13 @@ struct ObjectMeasureView: View {
                 }
                 .padding(.top, 12)
                 Spacer()
+                    .frame(maxWidth: .infinity)
+                    .overlay(alignment: .topTrailing) {
+                        if !guideDismissed {
+                            ObjectMeasureGuideOverlay { guideDismissed = true }
+                                .padding(.trailing, 16)
+                        }
+                    }
                 if let dims = model.dims {
                     Text(verbatim: "长 \(formatArDistance(dims.length, unit: model.unit))  宽 \(formatArDistance(dims.width, unit: model.unit))  高 \(formatArDistance(model.liveHeight, unit: model.unit))")
                         .lineLimit(1)
@@ -1349,25 +1396,14 @@ struct ObjectMeasureView: View {
                         .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 18))
                         .padding(.horizontal, 12)
                 }
-                ZStack {
-                    PlusButton { model.confirm() }
-                    HStack {
-                        // 回退与拍照分列两侧。
-                        Button("Undo") { model.undo() }
-                            .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
-                        Spacer()
-                        Button(action: captureObject) {
-                            ZStack {
-                                Circle().fill(.white)
-                                Circle().strokeBorder(.black.opacity(0.22), lineWidth: 3)
-                                if saving { ProgressView().tint(.black) }
-                                else { Image(systemName: "camera.fill").font(.title2).foregroundStyle(.black) }
-                            }.frame(width: 54, height: 54)
-                        }
-                        .disabled(saving).accessibilityLabel(Text("Save"))
-                    }
-                    .padding(.horizontal, 24)
+                HStack {
+                    MeasurementUndo(enabled: !model.corners.isEmpty || model.closed || model.fixed) { model.undo() }
+                    Spacer()
+                    Button { model.confirm() } label: { MeasurementPoint(erasing: false) }
+                    Spacer()
+                    MeasurementShutter(saving: saving, action: captureObject)
                 }
+                .padding(.horizontal, 24)
                 .padding(.bottom, 16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1376,12 +1412,6 @@ struct ObjectMeasureView: View {
                 Text(LocalizedStringKey(feedback)).foregroundStyle(.white)
                     .padding(12).background(.black.opacity(0.75), in: Capsule())
                     .allowsHitTesting(false)
-            }
-            if !guideDismissed {
-                ObjectMeasureGuideOverlay { guideDismissed = true }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(.top, 8)
-                    .padding(.trailing, 12)
             }
         }
         .toolbarBackground(.hidden, for: .navigationBar)
