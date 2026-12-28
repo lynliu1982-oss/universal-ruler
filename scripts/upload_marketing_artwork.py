@@ -43,10 +43,15 @@ if version is None:
     raise SystemExit(0)
 version_id = version["id"]
 localizations = api("GET", f"/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations?limit=50")["data"]
+print("Existing listing locales:", [l["attributes"]["locale"] for l in localizations], flush=True)
 locale = next((l for l in localizations if l["attributes"]["locale"] == "en-US"), None)
 if locale is None:
-    print("No en-US listing localization; skipping external upload to avoid creating incomplete metadata.")
-    raise SystemExit(0)
+    locale = next((l for l in localizations if l["attributes"]["locale"].startswith("en-")), None)
+if locale is None:
+    locale = api("POST", "/v1/appStoreVersionLocalizations", {"data": {
+        "type": "appStoreVersionLocalizations", "attributes": {"locale": "en-US"},
+        "relationships": {"appStoreVersion": {"data": {"type": "appStoreVersions", "id": version_id}}}}})["data"]
+    print("Created English US draft localization for marketing screenshots.", flush=True)
 print("Using editable listing", version["attributes"]["versionString"], "locale", locale["attributes"]["locale"], flush=True)
 lid = locale["id"]
 sets = api("GET", f"/v1/appStoreVersionLocalizations/{lid}/appScreenshotSets?limit=50")["data"]
