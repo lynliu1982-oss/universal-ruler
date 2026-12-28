@@ -385,6 +385,7 @@ struct ContentView: View {
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: 204)
             .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 32, style: .continuous)))
+            .scaleEffect(0.94, anchor: .center)
             .contentShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
         }
         .buttonStyle(.plain)
