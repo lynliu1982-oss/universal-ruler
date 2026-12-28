@@ -708,8 +708,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         autoDetectQueue.async { [weak self] in
             guard let self else { return }
             let request = VNDetectRectanglesRequest()
-            request.minimumConfidence = 0.65
-            request.maximumObservations = 8
+            request.minimumConfidence = 0.45
+            request.quadratureTolerance = 35
+            request.maximumObservations = 24
             request.minimumSize = 0.08
             try? VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up).perform([request])
             var candidates: [AutoRectangleCandidate] = []
@@ -729,11 +730,30 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     corners.append(resolved.point)
                 }
                 guard valid, corners.count == 4 else { continue }
+                // If noisy corner depths fail, retry on the tracked surface
+                // only when every hit agrees with that surface.
+                if measureRectangleCorners(corners) == nil,
+                   let plane, let normal = plane.normal,
+                   corners.allSatisfy({ abs(simd_dot($0 - plane.position, normal)) <= 0.04 }) {
+                    let projected = normalized.compactMap { corner -> ArPoint? in
+                        let uv = CGPoint(x: corner.x, y: 1 - corner.y).applying(displayTransform)
+                        let point = CGPoint(x: uv.x * size.width, y: uv.y * size.height)
+                        return resolveSurfacePoint(
+                            screenPoint: point, viewSize: size, displayTransform: displayTransform,
+                            depthData: nil, camera: camera, plane: plane, orientation: orientation
+                        )?.point
+                    }
+                    corners = projected
+                    allDepth = false
+                }
+                guard measureRectangleCorners(corners) != nil else { continue }
                 candidates.append(AutoRectangleCandidate(corners: corners, source: allDepth ? .depth : .plane))
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.rectangleDetectionInFlight = false
+                // Bridge a brief missed detection without refreshing its timestamp.
+                if candidates.isEmpty && timestamp - self.rectangleCandidatesAt < 0.25 { return }
                 self.rectangleCandidates = candidates
                 self.rectangleCandidatesAt = timestamp
             }
