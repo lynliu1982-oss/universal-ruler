@@ -5,12 +5,34 @@ import UIKit
 import Photos
 import CoreImage
 
+// All SwiftUI pages and strings rendered outside SwiftUI use this language selection.
+enum RulerLanguage {
+    static let supported = ["en", "zh-Hans", "zh-Hant", "ja", "de", "fr", "es", "pt", "ko"]
+
+    static func identifier(_ selection: String) -> String {
+        if supported.contains(selection) { return selection }
+        return Bundle.preferredLocalizations(from: supported, forPreferences: Locale.preferredLanguages).first ?? "en"
+    }
+
+    static var current: String {
+        identifier(UserDefaults.standard.string(forKey: "rulerLanguage") ?? "")
+    }
+
+    static func text(_ key: String, _ arguments: CVarArg...) -> String {
+        let language = current
+        let bundle = Bundle.main.path(forResource: language, ofType: "lproj")
+            .flatMap { Bundle(path: $0) } ?? Bundle.main
+        let value = bundle.localizedString(forKey: key, value: key, table: nil)
+        return arguments.isEmpty ? value : String(format: value, locale: Locale(identifier: language), arguments: arguments)
+    }
+}
+
 struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("rulerLanguage") private var language = ""
     @State private var showSettings = false
-    private var appLocale: Locale { language.isEmpty ? .autoupdatingCurrent : Locale(identifier: language) }
+    private var appLocale: Locale { Locale(identifier: RulerLanguage.identifier(language)) }
     @State private var showSubscriptions = false
     @StateObject private var rulerSubscription = RulerSubscription()
 
@@ -128,11 +150,11 @@ struct ContentView: View {
                 HeightMeasureView().toolbar(.visible, for: .navigationBar)
             }
         case .object:
-            tool("测物体", detail: "地面四点拉长宽高", image: "HomeChair") {
+            tool("Object Size", detail: "Measure length, width and height", image: "HomeChair") {
                 ObjectMeasureView().toolbar(.visible, for: .navigationBar)
             }
         case .level:
-            tool("水平仪", detail: "测量平面的水平仪", image: "HomeLevel") {
+            tool("Level", detail: "Check if a surface is level", image: "HomeLevel") {
                 AppleLevelView().toolbar(.visible, for: .navigationBar)
             }
         }
@@ -662,7 +684,7 @@ private struct HeightMeasureView: View {
                             }
                         }
                     case .failure: Text("Camera unavailable")
-                    case .floor: Text("请露出双脚下方一小片平地，保持手机稳定")
+                    case .floor: Text("Show a small patch of floor beneath both feet and hold the phone steady.")
                     case .depth: Text("No height reading. Stand 1–4 m away with head and feet in view.")
                     case .frame:
                         if measuring { Text("Fit one person in the frame from head to toe") }
@@ -780,11 +802,11 @@ private struct HeightMeasureView: View {
 
     private var debugPanel: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("状态 \(debug.state)")
-            Text("认人 \(debug.pose)")
-            Text("头脚位置 \(debug.points)")
-            Text("深度 \(debug.estimate)  最高值 \(debug.height)")
-            Text("采样 \(debug.sampleValues.count)/\(debug.sampleLimit)（厘米，旧 → 新）")
+            Text(verbatim: RulerLanguage.text("Status") + ": " + RulerLanguage.text(debug.state))
+            Text(verbatim: RulerLanguage.text("Person detection") + ": " + RulerLanguage.text(debug.pose))
+            Text(verbatim: RulerLanguage.text("Head and feet") + ": " + debug.points)
+            Text(verbatim: RulerLanguage.text("Depth") + ": " + debug.estimate + "  " + RulerLanguage.text("Highest value") + ": " + RulerLanguage.text(debug.height))
+            Text(verbatim: RulerLanguage.text("Samples (cm, oldest first)") + " \(debug.sampleValues.count)/\(debug.sampleLimit)")
             HStack(spacing: 6) {
                 ForEach(0..<debug.sampleLimit, id: \.self) { index in
                     VStack(spacing: 1) {
@@ -798,8 +820,8 @@ private struct HeightMeasureView: View {
                     .frame(width: 46)
                 }
             }
-            Text("波动 \(debug.spread) 厘米（窗口内）")
-            Text(debug.humanBox == nil ? "人形框：没人" : String(format: "人形框：有人 置信度 %.2f", debug.humanConf))
+            Text(verbatim: RulerLanguage.text("Spread (cm)") + ": " + debug.spread)
+            Text(verbatim: debug.humanBox == nil ? RulerLanguage.text("No person in frame") : RulerLanguage.text("Person confidence") + " " + String(format: "%.2f", debug.humanConf))
         }
         .font(.system(size: 13, weight: .medium, design: .monospaced))
         .foregroundStyle(.green)
@@ -913,8 +935,8 @@ private enum HeightState: Equatable {
 
 // Live diagnostics for the optional Developer mode overlay.
 private struct HeightDebug: Equatable {
-    var state = "starting"
-    var pose = "no person"
+    var state = "Starting"
+    var pose = "No person in frame"
     var points = "-"
     var estimate = "-"
     var height = "-"
@@ -993,7 +1015,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
             self.status.wrappedValue = value
-            self.debug.wrappedValue.state = ["frame":"等全身入镜","steady":"站直别动","floor":"等脚下地面","checking":"复核中","depth":"没测到深度","unsupported":"不支持","denied":"没相机权限","failure":"相机不可用"].first { String(describing: value).hasPrefix($0.key) }?.value ?? "已测出"
+            self.debug.wrappedValue.state = ["frame":"Waiting for full body","steady":"Stand still","floor":"Waiting for floor","checking":"Verifying","depth":"No depth reading","unsupported":"Unsupported","denied":"Camera permission denied","failure":"Camera unavailable"].first { String(describing: value).hasPrefix($0.key) }?.value ?? "Measured"
         }
     }
 
@@ -1161,7 +1183,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
             withTransaction(transaction) {
                 self.store.frame = display
                 self.status.wrappedValue = .done(result)
-                self.debug.wrappedValue.state = "已测出"
+                self.debug.wrappedValue.state = "Measured"
             }
             self.queue.async {
                 self.motion.stopDeviceMotionUpdates()
@@ -1191,13 +1213,13 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         lastFrame = time
         var d = HeightDebug()
         d.device = deviceInfo
-        d.depth = "正常"
+        d.depth = "OK"
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         standing.expire(at: time)
         guard let depthData = paired else {
-            d.depth = "等深度"; publish(.depth); updateDebug(d); return
+            d.depth = "Waiting for depth"; publish(.depth); updateDebug(d); return
         }
-        d.calib = depthData.cameraCalibrationData == nil ? "无" : "有"
+        d.calib = depthData.cameraCalibrationData == nil ? "No" : "Yes"
         let request = VNDetectHumanBodyPose3DRequest()
         let handler = VNImageRequestHandler(cmSampleBuffer: sampleBuffer,
             depthData: depthData, orientation: .right, options: [:])
@@ -1207,11 +1229,11 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
             d.pose = reason; d.height = "-"
             publish(state); updateDebug(d)
         }
-        guard let motionSample else { retry(.steady, "等待重力方向"); return }
+        guard let motionSample else { retry(.steady, "Waiting for gravity"); return }
         let rotation = motionSample.rotationRate
         guard max(abs(rotation.x), abs(rotation.y), abs(rotation.z)) < 0.35 else {
             standing = StandingHeightWindow()
-            retry(.steady, "请握稳手机"); return
+            retry(.steady, "Hold the phone steady"); return
         }
         let rectReq = VNDetectHumanRectanglesRequest()
         rectReq.upperBodyOnly = false
@@ -1222,7 +1244,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
             if people.count > 1 {
                 standing = StandingHeightWindow()
             }
-            retry(.frame, "请只让一个人入镜"); return
+            retry(.frame, "Only one person in frame"); return
         }
         let box = bestRect.boundingBox
         d.humanBox = box; d.humanConf = bestRect.confidence
@@ -1230,27 +1252,27 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         segmentation.qualityLevel = .balanced
         segmentation.outputPixelFormat = kCVPixelFormatType_OneComponent8
         do { try handler.perform([request, segmentation]) }
-        catch { retry(.depth, "等待有效的同步画面"); return }
-        d.pose = request.results?.isEmpty == false ? "识别到人" : "没识别到人"
+        catch { retry(.depth, "Waiting for synchronized frames"); return }
+        d.pose = request.results?.isEmpty == false ? "Person detected" : "No person in frame"
         guard let pose = request.results?.first,
               let head = try? pose.pointInImage(.topHead),
               let left = try? pose.pointInImage(.leftAnkle),
               let right = try? pose.pointInImage(.rightAnkle) else {
-            retry(.frame, "请完整露出头和双脚"); return
+            retry(.frame, "Show head and both feet"); return
         }
-        d.marks = [("头", head), ("左脚", left), ("右脚", right)].map {
+        d.marks = [("Head", head), ("Left foot", left), ("Right foot", right)].map {
             HeightDebug.Mark(name: $0.0, x: Double($0.1.x), y: Double($0.1.y))
         }
         d.points = String(format: "h %.2f,%.2f  l %.2f,%.2f  r %.2f,%.2f",
                           Double(head.x), Double(head.y), Double(left.x), Double(left.y),
                           Double(right.x), Double(right.y))
         let vision: Float? = pose.heightEstimation == .measured ? pose.bodyHeight : nil
-        d.estimate = vision.map { String(format: "骨骼 %.0f cm", Double($0 * 100)) } ?? "无骨骼实测"
+        d.estimate = vision.map { RulerLanguage.text("Body pose %@", String(format: "%.0f cm", Double($0 * 100))) } ?? RulerLanguage.text("No measured body pose")
         let pointsInFrame: Bool = [head, left, right].allSatisfy { (point: VNPoint) -> Bool in
             point.x > 0 && point.x < 1 && point.y > 0.01 && point.y < 0.995
         }
         guard pointsInFrame, head.y > max(left.y, right.y) else {
-            retry(.frame, "请完整露出头和双脚"); return
+            retry(.frame, "Show head and both feet"); return
         }
         // 框内比例把关（构建 91）：头贴框顶、脚贴框底、跨度占框高六成以上，
         // 框角落里的小人三维点不算
@@ -1261,7 +1283,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         let xInBox = [head, left, right].allSatisfy { $0.x > box.minX - box.width * 0.2 && $0.x < box.maxX + box.width * 0.2 }
         guard headInBox, feetInBox, spanOK, xInBox, boxH > 0.28,
               let mask = segmentation.results?.first?.pixelBuffer else {
-            retry(.frame, "请站直并露出双脚"); return
+            retry(.frame, "Stand straight with feet visible"); return
         }
         let g = motionSample.gravity
         let gravity = SIMD3(Float(g.x), Float(g.y), Float(g.z))
@@ -1270,8 +1292,8 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
             reading = try measureStanding(mask: mask, depth: depthData, box: box,
                 head: CGPoint(x: head.x, y: head.y), left: CGPoint(x: left.x, y: left.y),
                 right: CGPoint(x: right.x, y: right.y), gravity: gravity)
-        } catch is MissingPose { retry(.frame, "请完整露出头顶、双脚和脚下地面"); return }
-        catch { retry(.floor, "请对准脚边平坦地面，保持手机稳定"); return }
+        } catch is MissingPose { retry(.frame, "Show head, feet and floor"); return }
+        catch { retry(.floor, "Aim at flat floor near feet"); return }
         let previous = standing.values
         let result = standing.add(reading, vision: vision, time: time, box: box)
         let samples = standing.values
@@ -1300,8 +1322,8 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
             updateDebug(d)
             return
         }
-        d.pose = "头顶至地面"
-        d.height = result.map { String(format: "%.1f cm", Double($0 * 100)) } ?? "复核中"
+        d.pose = "Head to floor"
+        d.height = result.map { String(format: "%.1f cm", Double($0 * 100)) } ?? "Verifying"
         if result == nil { publish(.steady) }
         updateDebug(d)
     }
@@ -1489,7 +1511,7 @@ struct ObjectMeasureView: View {
             VStack {
                 MeasurementTopBar(clear: { model.reset() })
                 VStack(spacing: 4) {
-                    Text(model.prompt)
+                    Text(verbatim: model.prompt)
                         .font(.headline)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
@@ -1511,7 +1533,7 @@ struct ObjectMeasureView: View {
                         }
                     }
                 if let dims = model.dims {
-                    Text(verbatim: "长 \(formatArDistance(dims.length, unit: model.unit))  宽 \(formatArDistance(dims.width, unit: model.unit))  高 \(formatArDistance(model.liveHeight, unit: model.unit))")
+                    Text(verbatim: RulerLanguage.text("Length %@  Width %@  Height %@", formatArDistance(dims.length, unit: model.unit), formatArDistance(dims.width, unit: model.unit), formatArDistance(model.liveHeight, unit: model.unit)))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .font(.title3.bold())
@@ -1541,7 +1563,7 @@ struct ObjectMeasureView: View {
         }
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
-        .navigationTitle("测物体")
+        .navigationTitle("Object Size")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: model.reticle?.snapKind) { old, new in
             if shouldVibrateOnSnapChange(
@@ -1561,7 +1583,7 @@ struct ObjectMeasureView: View {
         let dots = model.endpointDots
         let labels = model.labelOverlays
         let summary = model.dims.map { d in
-            "长 \(formatArDistance(d.length, unit: model.unit))  宽 \(formatArDistance(d.width, unit: model.unit))  高 \(formatArDistance(model.liveHeight, unit: model.unit))"
+            RulerLanguage.text("Length %@  Width %@  Height %@", formatArDistance(d.length, unit: model.unit), formatArDistance(d.width, unit: model.unit), formatArDistance(model.liveHeight, unit: model.unit))
         }
         view.snapshot(saveToHDR: false) { image in
             DispatchQueue.main.async {
@@ -2111,7 +2133,7 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
                 if let edge = closestCandidate(lengthCandidates) {
                     labels.append(LabelOverlay(
                         id: "dim-length",
-                        text: "长 \(formatArDistance(dims.length, unit: model.unit))",
+                        text: RulerLanguage.text("Length %@", formatArDistance(dims.length, unit: model.unit)),
                         point: edge.labelPoint,
                         tint: .white
                     ))
@@ -2119,7 +2141,7 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
                 if let edge = closestCandidate(widthCandidates) {
                     labels.append(LabelOverlay(
                         id: "dim-width",
-                        text: "宽 \(formatArDistance(dims.width, unit: model.unit))",
+                        text: RulerLanguage.text("Width %@", formatArDistance(dims.width, unit: model.unit)),
                         point: edge.labelPoint,
                         tint: .white
                     ))
@@ -2141,7 +2163,7 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
             if hasHeight, let vEdge = closestCandidate(verticalCandidates) {
                 labels.append(LabelOverlay(
                     id: "dim-height",
-                    text: "高 \(formatArDistance(model.liveHeight, unit: model.unit))",
+                    text: RulerLanguage.text("Height %@", formatArDistance(model.liveHeight, unit: model.unit)),
                     point: vEdge.labelPoint,
                     tint: .white
                 ))
@@ -2179,11 +2201,11 @@ private final class ObjectMeasureModel: ObservableObject {
     }
 
     var prompt: String {
-        if fixed { return "测完了，点右上角垃圾箱重来" }
+        if fixed { return RulerLanguage.text("Measurement complete. Tap the trash icon to start over.") }
         if !closed {
-            return corners.count >= 3 ? "继续点角，瞄回第一个点自动闭合" : "瞄准底面第 \(corners.count + 1) 个角，点加号"
+            return corners.count >= 3 ? RulerLanguage.text("Add corners or aim at the first point to close the shape.") : RulerLanguage.text("Aim at base corner %@ and tap +.", String(corners.count + 1))
         }
-        return "抬/降手机让顶面与物体顶相平，点加号定高"
+        return RulerLanguage.text("Raise or lower your phone to align the top, then tap +.")
     }
 
     func setDepthSupported(_ supported: Bool) {
