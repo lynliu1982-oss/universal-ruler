@@ -94,29 +94,7 @@ struct ARMeasureView: View {
                 // 顶部：左上菜单、右上清空（圆形半透明钮，苹果测距仪样式）。
                 // 激光测距只读距离，不需要菜单和清空（构建 43）。
                 if model.mode != .laser {
-                HStack {
-                    Button {
-                        showMenu = true
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
-                    Spacer()
-                    Button {
-                        model.clearAll()
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                    MeasurementTopBar(menu: { showMenu = true }, clear: { model.clearAll() })
                 }
 
                 // 提示 / 落点来源（测量时才显示）。
@@ -244,31 +222,11 @@ struct ARMeasureView: View {
                         // 撤销 / 放点 / 拍照（苹果测距仪样式）。激光模式不用。
                         if model.mode != .laser {
                         HStack {
-                            Button {
-                                model.undo()
-                            } label: {
-                                Image(systemName: "arrow.uturn.backward")
-                                    .font(.system(size: 20, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 56, height: 56)
-                                    .background(.black.opacity(0.4), in: Circle())
-                            }
-                            .disabled(!model.canUndo)
-
+                            MeasurementUndo(enabled: model.canUndo) { model.undo() }
                             Spacer()
 
                             // 底部圆钮：点按放点（橡皮擦模式下删线）；按住拖动可平移准星，稳住后松手放点。
-                            Circle()
-                                .stroke(.white, lineWidth: 3)
-                                .background(
-                                    Circle().fill(model.isEraseMode ? Color.red.opacity(0.25) : Color.white.opacity(0.15))
-                                )
-                                .frame(width: 76, height: 76)
-                                .overlay(
-                                    Image(systemName: model.isEraseMode ? "eraser" : "plus")
-                                        .font(.system(size: 26, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                )
+                            MeasurementPoint(erasing: model.isEraseMode)
                                 .gesture(
                                     DragGesture(minimumDistance: 0)
                                         .onChanged { value in
@@ -281,14 +239,7 @@ struct ARMeasureView: View {
 
                             Spacer()
 
-                            Button {
-                                model.capturePhotoHandler?()
-                            } label: {
-                                Circle()
-                                    .fill(.white)
-                                    .frame(width: 56, height: 56)
-                                    .overlay(Circle().stroke(Color(.systemGray3), lineWidth: 3))
-                            }
+                            MeasurementShutter(saving: false) { model.capturePhotoHandler?() }
                         }
                         .padding(.horizontal, 24)
                         }
