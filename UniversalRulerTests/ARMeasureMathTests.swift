@@ -326,77 +326,6 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertGreaterThan(simd_length(point), 0.8)
     }
 
-    // MARK: - 同平面约束（构建 12）
-    //
-    // 背景：真机截图（浴室洗手台）里 17.5 厘米的线横跨了台面边沿——
-    // 上端点在台面水平面上，下端点在台面正面的竖面上。根因不是构建 10
-    // 记过的 noPlane 口子（那条路其实走不到：ReticleState.normal 永远
-    // 有值，checkSamePlane 根本返回不了 .noPlane），而是 05d857e 重写
-    // 放点流程时把 placePoint 里的同平面门整个删了：checkSamePlane 只剩
-    // 死代码，一个调用方都没有。另有两个次因一并修掉：锚点 id 相同的
-    // 快捷通道会跳过几何校验；“正对相机”的猜测法线会被当成实测法线。
-    // 这组测试把修好的门钉住：跨两个垂直面的第二点必须被拒。
-
-    func testSamePlaneRejectsPerpendicularFaces() {
-        // 截图复现：第一点在台面水平面（法线 +Y），第二点在台面正面的
-        // 竖面（法线 +Z，朝向相机），两点相距约 17.5cm 跨过边沿。
-        let first = PlacedPoint(
-            position: SIMD3<Float>(0, 0.90, -0.60), planeId: UUID(),
-            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
-        )
-        let second = PlacedPoint(
-            position: SIMD3<Float>(0.05, 0.75, -0.55), planeId: UUID(),
-            normal: SIMD3<Float>(0, 0, 1), normalReliable: true
-        )
-        XCTAssertEqual(first.position.distance(to: second.position), 0.166, accuracy: 0.01)
-        XCTAssertEqual(checkSamePlane(first, second), .differentPlane)
-    }
-
-    func testSamePlaneIdDoesNotBypassGeometry() {
-        // 同一锚点 id 也不再直接放行：法线垂直 → 必须判不同平面。
-        // 旧版 id 快捷通道会在这里直接返回 .samePlane。
-        let id = UUID()
-        let first = PlacedPoint(
-            position: SIMD3<Float>(0, 0.90, -0.60), planeId: id,
-            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
-        )
-        let second = PlacedPoint(
-            position: SIMD3<Float>(0.05, 0.75, -0.55), planeId: id,
-            normal: SIMD3<Float>(0, 0, 1), normalReliable: true
-        )
-        XCTAssertEqual(checkSamePlane(first, second), .differentPlane)
-    }
-
-    func testSamePlaneAcceptsSamePlane() {
-        // 同一水平面上的两点：法线平行、第二点到第一点平面距离为 0，
-        // 必须判同平面（门不能误拦正常量测）。
-        let first = PlacedPoint(
-            position: SIMD3<Float>(0, 0.90, -0.60), planeId: UUID(),
-            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
-        )
-        let second = PlacedPoint(
-            position: SIMD3<Float>(0.20, 0.90, -0.60), planeId: UUID(),
-            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
-        )
-        XCTAssertEqual(checkSamePlane(first, second), .samePlane)
-    }
-
-    func testSamePlaneNoPlaneWhenNormalUnreliable() {
-        // 任一方法线是猜的（“正对相机”的显示兜底）→ 无法判定，
-        // 必须返回 .noPlane（调用方拦住，不许悄悄放行）。
-        // 旧版会把猜的法线当实测法线：两个垂直面上的点可能都指向
-        // 相机、夹角很小，几何校验就被蒙过去了。
-        let first = PlacedPoint(
-            position: SIMD3<Float>(0, 0.90, -0.60), planeId: UUID(),
-            normal: SIMD3<Float>(0, 1, 0), normalReliable: true
-        )
-        let second = PlacedPoint(
-            position: SIMD3<Float>(0.05, 0.75, -0.55), planeId: nil,
-            normal: SIMD3<Float>(0, 0.3, 0.95).normalized, normalReliable: false
-        )
-        XCTAssertEqual(checkSamePlane(first, second), .noPlane)
-    }
-
     // MARK: 自动识别：矩形
 
     func testRectangleCornersMeasureSidesAndArea() {
@@ -510,35 +439,12 @@ final class ARMeasureMathTests: XCTestCase {
         ))
     }
 
-    func testProjectPointOntoPlane() throws {
-        // 落点高出平面 1.5cm，沿与相机连线投影回平面上。
-        let projected = try XCTUnwrap(projectPointOntoPlane(
-            ArPoint(0.3, 0.015, -1.4),
-            cameraPosition: ArPoint(0, 1, 0),
-            planePoint: ArPoint(0, 0, -1),
-            planeNormal: ArPoint(0, 1, 0)
-        ))
-        XCTAssertEqual(projected.y, 0, accuracy: 0.001)
-        XCTAssertEqual(projected.x, 0.3046, accuracy: 0.001)
-        // 已在平面上的点原样返回。
-        let same = try XCTUnwrap(projectPointOntoPlane(
-            ArPoint(0.3, 0, -1.4),
-            cameraPosition: ArPoint(0, 1, 0),
-            planePoint: ArPoint(0, 0, -1),
-            planeNormal: ArPoint(0, 1, 0)
-        ))
-        XCTAssertEqual(same.x, 0.3, accuracy: 0.001)
-        XCTAssertEqual(same.z, -1.4, accuracy: 0.001)
-    }
-
-    func testPlacePointProjectsSecondPointOntoPendingPlane() throws {
+    func testLegacyPlaneSettingDoesNotProjectSecondPoint() throws {
         // 相机在平面上方 1 米处（不在平面上，否则射线平行平面无交点）。
-        // 构建 21：同一平面检查默认关，测投影先把开关打开。
-        // 构建 31：用专用 suite，别把开关写进标准 defaults 污染后面的测试。
         let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
         defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
+        defaults.set(true, forKey: "ar.samePlaneCheck")
         let model = ARMeasureModel(defaults: defaults)
-        model.samePlaneCheck = true
         model.viewSize = CGSize(width: 400, height: 800)
         let cameraPosition = ArPoint(0, 1, 0)
         var cameraTransform = matrix_identity_float4x4
@@ -558,12 +464,9 @@ final class ARMeasureMathTests: XCTestCase {
 
         place(ArPoint(0, 0, -1), normal: ArPoint(0, 1, 0))
         XCTAssertNotNil(model.pendingPoint)
-        // 第二点高出待定点平面 1.5cm（门内容差 2cm，放行）；投影后两端
-        // 严格共面，长度是投影点到第一点的距离（0.5199），不是两点的
-        // 三维距离（0.5002）——差的就是那 1.5cm 高度误差。
         place(ArPoint(0.3, 0.015, -1.4), normal: ArPoint(0, 1, 0))
         XCTAssertNil(model.pendingPoint)
-        XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.5199, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.500225, accuracy: 0.001)
     }
 
     // MARK: - 构建 19：设置开关
@@ -678,17 +581,14 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertFalse(stability.isStable)
     }
 
-    // MARK: - 构建 21：同一平面检查开关（默认关）
-
-    func testSamePlaneCheckOffAllowsCrossPlaneSegment() throws {
-        // 默认关：跨面第二点直接放，不拦、也不投影，量的是两点之间的
+    func testCrossPlaneSegmentUsesDirectDistance() throws {
+        // 跨面第二点直接放，不拦、也不投影，量的是两点之间的
         // 直线距离。第一点在水平面 y=0（法线 +Y），第二点在竖面
         // （法线 +Z），直线距离约 0.539 米；若仍投影到 y=0 平面，
         // 距离会变成约 0.706 米——断言 0.539 就能钉住“没投影”。
         let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
         defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
         let model = ARMeasureModel(defaults: defaults)
-        XCTAssertFalse(model.samePlaneCheck)
         model.viewSize = CGSize(width: 400, height: 800)
         let camera = SIMD3<Float>(0, 1.5, 0)
 
@@ -719,45 +619,6 @@ final class ARMeasureMathTests: XCTestCase {
         model.placePoint()
         XCTAssertNil(model.pendingPoint)
         XCTAssertEqual(try XCTUnwrap(model.segments.first).meters, 0.5385, accuracy: 0.002)
-    }
-
-    func testSamePlaneCheckOnStillRejectsCrossPlane() {
-        // 开关打开：门和投影全部恢复，跨面第二点照样被拒、不成段。
-        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
-        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
-        let model = ARMeasureModel(defaults: defaults)
-        model.samePlaneCheck = true
-        model.viewSize = CGSize(width: 400, height: 800)
-        let camera = SIMD3<Float>(0, 1.5, 0)
-
-        func place(_ point: ArPoint, normal: ArPoint) {
-            for _ in 0..<4 {
-                model.resolveReticle(
-                    depthPoint: point, depthZ: -point.z, depthNormal: normal,
-                    geometryHits: [], estimatedHits: [],
-                    cameraPosition: camera, cameraTransform: matrix_identity_float4x4,
-                    project: { _ in nil }
-                )
-            }
-            model.placePoint()
-        }
-
-        place(ArPoint(0, 0, -1), normal: ArPoint(0, 1, 0))
-        XCTAssertNotNil(model.pendingPoint)
-        place(ArPoint(0.3, 0.2, -1.4), normal: ArPoint(0, 0, 1))
-        XCTAssertNotNil(model.pendingPoint)
-        XCTAssertTrue(model.segments.isEmpty)
-    }
-
-    func testSamePlaneCheckDefaultOffAndPersisted() {
-        // 默认关；打开后新建 model 能读回（存 UserDefaults，重启还在）。
-        let defaults = UserDefaults(suiteName: "UniversalRulerSettingsTests")!
-        defaults.removePersistentDomain(forName: "UniversalRulerSettingsTests")
-        let model = ARMeasureModel(defaults: defaults)
-        XCTAssertFalse(model.samePlaneCheck)
-        model.samePlaneCheck = true
-        let reopened = ARMeasureModel(defaults: defaults)
-        XCTAssertTrue(reopened.samePlaneCheck)
     }
 
     // MARK: - 构建 21：L 形补全删除，U 形补全保留
@@ -890,13 +751,11 @@ final class ARMeasureMathTests: XCTestCase {
 
     /// 白圈吸附测试共用搭台：先量出 A(0,0,-1) → B(0.3,0,-1) 一段，
     /// 再用可变的 B 投影点模拟准星在白圈内外的移动。
-    /// 专用 suite + 显式关同平面检查：别被别的测试留在标准 defaults 里的开关影响。
     private func makeEndpointSnapModel() -> (ARMeasureModel, ArPoint) {
         let defaults = UserDefaults(suiteName: "UniversalRulerBuild31Tests")!
         defaults.removePersistentDomain(forName: "UniversalRulerBuild31Tests")
         let model = ARMeasureModel(defaults: defaults)
         model.autoSnapEndpoints = true
-        model.samePlaneCheck = false
         model.viewSize = CGSize(width: 400, height: 800)
         let cameraPosition = ArPoint(0, 1, 0)
         func place(_ point: ArPoint) {
@@ -1020,13 +879,10 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(model.pendingPoint?.z ?? 1, -1, accuracy: 0.0001)
     }
 
-    /// 构建 31 测试共用建模：专用 suite + 显式关同平面检查，
-    /// 别被别的测试留在标准 defaults 里的开关影响。
     private func makeBuild31Model(mode: ARMeasureMode = .length) -> ARMeasureModel {
         let defaults = UserDefaults(suiteName: "UniversalRulerBuild31Tests")!
         defaults.removePersistentDomain(forName: "UniversalRulerBuild31Tests")
         let model = ARMeasureModel(mode: mode, defaults: defaults)
-        model.samePlaneCheck = false
         return model
     }
 
