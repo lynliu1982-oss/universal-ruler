@@ -397,6 +397,7 @@ private struct HeightMeasureView: View {
         state = .frame
         debug = HeightDebug()
         measuring = start
+        snapshotStore.cameraStopped = false
         snapshotStore.frame = HeightVisual()
         saveMessage = nil
     }
@@ -404,7 +405,7 @@ private struct HeightMeasureView: View {
     var body: some View {
         ZStack {
             Color.black
-            if phase == .active && result == nil {
+            if (phase == .active || result != nil) && !snapshotStore.cameraStopped {
                 HeightCamera(status: $state, debug: $debug, store: snapshotStore, measuring: measuring)
                     .id(generation)
             }
@@ -611,17 +612,17 @@ private struct HeightScene: View {
                 if let photo = frame.photo {
                     Image(uiImage: photo).resizable().frame(width: w, height: h)
                 }
-                if !frame.box.isEmpty {
+                if meters == nil && !frame.box.isEmpty {
                     let height = frame.box.height * h
                     let width = min(max(frame.box.width * w, height * 0.28), height * 0.39)
                     HeightPersonGuide()
-                        .stroke(gold, style: StrokeStyle(lineWidth: meters == nil ? 2 : 2.6,
+                        .stroke(gold, style: StrokeStyle(lineWidth: 2,
                             lineCap: .round, lineJoin: .round))
                         .frame(width: width + 8, height: height + 8)
                         .position(x: size.width / 2 + (frame.box.midX - 0.5) * w,
                                   y: size.height / 2 + (0.5 - frame.box.midY) * h)
                         .frame(width: size.width, height: size.height)
-                        .opacity(meters != nil ? 1 : (measuring ? (pulse ? 0.88 : 0.65) : 0.6))
+                        .opacity(measuring ? (pulse ? 0.88 : 0.65) : 0.6)
                         .animation(.easeInOut(duration: 0.24), value: frame.box)
                         .transition(.opacity)
                 }
@@ -692,6 +693,7 @@ private final class HeightPreview: UIView {
 
 private final class HeightSnapshotStore: ObservableObject {
     @Published var frame = HeightVisual()
+    @Published var cameraStopped = false
 }
 
 private struct HeightCamera: UIViewRepresentable {
@@ -779,7 +781,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
             self.sync = nil
             self.video.setSampleBufferDelegate(nil, queue: nil)
             self.depth.setDelegate(nil, callbackQueue: nil)
-            self.session.stopRunning()
+            if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
@@ -868,7 +870,8 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
 
     private var lastPersonTime = -Double.infinity
 
-    @discardableResult private func showPerson(_ box: CGRect?, sample: CMSampleBuffer, freeze: Bool = false) -> Bool {
+    @discardableResult private func showPerson(_ box: CGRect?, sample: CMSampleBuffer, result: Float? = nil) -> Bool {
+        let freeze = result != nil
         let now = CACurrentMediaTime()
         if box == nil && now - lastPersonTime < 0.45 { return false }
         if box != nil { lastPersonTime = now }
@@ -880,12 +883,34 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         if freeze, let cg = imageContext.createCGImage(photo, from: photo.extent) {
             frame.photo = UIImage(cgImage: cg)
         }
-        if freeze && frame.photo == nil { return false }
+        if freeze {
+            guard frame.photo != nil else { return false }
+            locked = true
+        }
         let display = frame
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active else { return }
-            if freeze { self.store.frame = display }
-            else { withAnimation(.easeInOut(duration: 0.3)) { self.store.frame = display } }
+            guard let result else {
+                withAnimation(.easeInOut(duration: 0.3)) { self.store.frame = display }
+                return
+            }
+            // Commit the photo and ruler together. Keep the preview attached
+            // until stopRunning finishes so teardown cannot block this update.
+            var transaction = SwiftUI.Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                self.store.frame = display
+                self.status.wrappedValue = .done(result)
+                self.debug.wrappedValue.state = "已测出"
+            }
+            self.queue.async {
+                self.motion.stopDeviceMotionUpdates()
+                if self.session.isRunning { self.session.stopRunning() }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.active else { return }
+                    self.store.cameraStopped = true
+                }
+            }
         }
         return true
     }
@@ -990,15 +1015,12 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         } catch is MissingPose { retry(.frame, "请完整露出头顶、双脚和脚下地面"); return }
         catch { retry(.floor, "请对准脚边平坦地面，保持手机稳定"); return }
         let result = standing.add(reading, vision: vision, time: time, box: box)
-        guard showPerson(box, sample: sampleBuffer, freeze: result != nil) else { return }
+        guard showPerson(box, sample: sampleBuffer, result: result) else { return }
         d.pose = "头顶至地面"
         d.samples = "\(standing.values.count)/\(standing.required)"
         d.spread = String(format: "%.1f", Double(standing.spread * 100))
         d.height = result.map { String(format: "%.1f cm", Double($0 * 100)) } ?? "复核中"
-        if let result {
-            locked = true; motion.stopDeviceMotionUpdates()
-            publish(.done(result)); session.stopRunning()
-        } else { publish(.steady) }
+        if result == nil { publish(.steady) }
         updateDebug(d)
     }
 
