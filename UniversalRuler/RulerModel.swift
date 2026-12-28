@@ -15,6 +15,12 @@ enum RulerUnit: String, CaseIterable, Identifiable {
     case cm
     case inch
 
+    // Retain the original key so existing screen-ruler preferences carry over.
+    static let inchesKey = "screenRulerUsesInches"
+    static func preferred(_ defaults: UserDefaults = .standard) -> RulerUnit {
+        defaults.bool(forKey: inchesKey) ? .inch : .cm
+    }
+
     var id: String { rawValue }
 
     var title: String {

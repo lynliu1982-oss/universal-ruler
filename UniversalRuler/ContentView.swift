@@ -9,8 +9,7 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("rulerLanguage") private var language = ""
-    @AppStorage("developerMode") private var developerMode = false
-    @State private var showLanguage = false
+    @State private var showSettings = false
     private var appLocale: Locale { language.isEmpty ? .autoupdatingCurrent : Locale(identifier: language) }
     @State private var showSubscriptions = false
     @StateObject private var rulerSubscription = RulerSubscription()
@@ -255,14 +254,7 @@ struct ContentView: View {
                         .background(.ultraThinMaterial)
                         .overlay(alignment: .bottom) { Divider() }
                 }
-                .background {
-                    LinearGradient(
-                        colors: colorScheme == .dark ?
-                        [Color(red: 0.16, green: 0.24, blue: 0.17), Color(red: 0.26, green: 0.24, blue: 0.18)] :
-                        [Color(red: 0.82, green: 0.90, blue: 0.79), Color(red: 0.96, green: 0.96, blue: 0.89), Color(red: 1.0, green: 0.95, blue: 0.84)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing)
-                        .ignoresSafeArea()
-                }
+                .background { RulerBackdrop() }
             }
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
@@ -270,26 +262,8 @@ struct ContentView: View {
                 RulerPaywall(store: rulerSubscription).environment(\.locale, appLocale)
             }
             .task { await rulerSubscription.observe() }
-            .sheet(isPresented: $showLanguage) {
-                NavigationStack {
-                    List {
-                        Picker("Language", selection: $language) {
-                            Text("Follow System").tag("")
-                            Text(verbatim: "English").tag("en")
-                            Text(verbatim: "简体中文").tag("zh-Hans")
-                            Text(verbatim: "繁體中文").tag("zh-Hant")
-                            Text(verbatim: "日本語").tag("ja")
-                            Text(verbatim: "Deutsch").tag("de")
-                            Text(verbatim: "Français").tag("fr")
-                            Text(verbatim: "Español").tag("es")
-                            Text(verbatim: "Português").tag("pt")
-                            Text(verbatim: "한국어").tag("ko")
-                        }.pickerStyle(.inline)
-                        Toggle("Developer mode", isOn: $developerMode)
-                    }
-                    .navigationTitle("Settings")
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showLanguage = false } } }
-                }.environment(\.locale, appLocale)
+            .sheet(isPresented: $showSettings) {
+                RulerSettings(language: $language).environment(\.locale, appLocale)
             }
         }.environment(\.locale, appLocale)
         .onAppear { ReviewKit.scheduleOnLaunch() }
@@ -335,7 +309,7 @@ struct ContentView: View {
                 showSubscriptions = true
             }
             headerButton("gearshape", label: "Settings", color: ink) {
-                showLanguage = true
+                showSettings = true
             }
         }
         .fixedSize()
@@ -396,6 +370,156 @@ struct ContentView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
         .accessibilityHint(Text(detail))
+    }
+}
+
+private struct RulerBackdrop: View {
+    @Environment(\.colorScheme) private var colorScheme
+    var body: some View {
+        LinearGradient(
+            colors: colorScheme == .dark ?
+            [Color(red: 0.16, green: 0.24, blue: 0.17), Color(red: 0.26, green: 0.24, blue: 0.18)] :
+            [Color(red: 0.82, green: 0.90, blue: 0.79), Color(red: 0.96, green: 0.96, blue: 0.89), Color(red: 1.0, green: 0.95, blue: 0.84)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
+            .ignoresSafeArea()
+    }
+}
+
+// Keep a separate counter at each entrance. A pause starts a new sequence.
+private struct DeveloperBadge: View {
+    let compact: Bool
+    @AppStorage("developerMode") private var enabled = false
+    @State private var taps = 0
+    @State private var previous: TimeInterval = 0
+    @State private var presented = false
+
+    var body: some View {
+        Button {
+            let now = ProcessInfo.processInfo.systemUptime
+            taps = now - previous < 1.2 ? taps + 1 : 1
+            previous = now
+            guard taps == 7 else { return }
+            taps = 0
+            enabled = true
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            presented = true
+        } label: {
+            HStack(spacing: 7) {
+                Image("TapeMeasureLogo").resizable().scaledToFit()
+                    .frame(width: compact ? 23 : 38, height: compact ? 23 : 38)
+                    .clipShape(RoundedRectangle(cornerRadius: compact ? 6 : 10))
+                if !compact {
+                    Text("Universal Ruler").font(.title3.bold()).lineLimit(1).minimumScaleFactor(0.65)
+                }
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("Universal Ruler"))
+        .sheet(isPresented: $presented) {
+            VStack(spacing: 20) {
+                Toggle("Developer mode", isOn: $enabled).font(.headline)
+                Button("Done") { presented = false }.buttonStyle(.borderedProminent)
+            }
+            .padding(24)
+            .background { RulerBackdrop() }
+            .presentationDetents([.height(200), .medium])
+        }
+    }
+}
+
+private struct RulerSettings: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Binding var language: String
+    @AppStorage(RulerUnit.inchesKey) private var inches = false
+    @AppStorage("ar.autoSnapEndpoints") private var snap = true
+    @AppStorage("ar.autoDetectSegments") private var detect = true
+    private let languages = [
+        ("en", "English"), ("zh-Hans", "简体中文"), ("zh-Hant", "繁體中文"),
+        ("ja", "日本語"), ("de", "Deutsch"), ("fr", "Français"),
+        ("es", "Español"), ("pt", "Português"), ("ko", "한국어")
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                DeveloperBadge(compact: false)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .font(.subheadline.bold())
+                    .padding(.horizontal, 16).frame(minHeight: 44)
+                    .modifier(HomeToolGlass(shape: Capsule()))
+                    .buttonStyle(.plain)
+            }
+            .padding(.vertical, 10)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Settings").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                    group("Language", symbol: "globe") {
+                        option(Text("Follow System"), selected: language.isEmpty) { language = "" }
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6),
+                                                 count: typeSize.isAccessibilitySize ? 1 : 3), spacing: 6) {
+                            ForEach(languages.indices, id: \.self) { index in
+                                let entry = languages[index]
+                                option(Text(verbatim: entry.1), selected: language == entry.0) {
+                                    language = entry.0
+                                }
+                            }
+                        }
+                    }
+                    group("Units", symbol: "ruler") {
+                        HStack(spacing: 6) {
+                            option(Text("Centimeters (cm)"), selected: !inches) { inches = false }
+                            option(Text("Inches (in)"), selected: inches) { inches = true }
+                        }
+                    }
+                    group("AR Ruler", symbol: "viewfinder") {
+                        Toggle("Snap to endpoints", isOn: $snap).frame(minHeight: 40)
+                        Divider()
+                        Toggle("Detect rectangles", isOn: $detect).frame(minHeight: 40)
+                    }
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                       let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                        Text(verbatim: "v\(version) (\(build))")
+                            .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.bottom, 18)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .frame(maxWidth: 550)
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity)
+        .background { RulerBackdrop() }
+    }
+
+    private func group<Content: View>(_ title: LocalizedStringKey, symbol: String,
+                                      @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: symbol).font(.headline)
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 24, style: .continuous)))
+    }
+
+    private func option(_ title: Text, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            title.font(.subheadline.weight(.semibold))
+                .minimumScaleFactor(0.75).multilineTextAlignment(.center)
+                .foregroundStyle(selected ? Color.black : Color.primary)
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(selected ? Color(red: 1, green: 0.82, blue: 0.17) : Color.secondary.opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -761,7 +885,9 @@ private struct HeightScene: View {
                     .frame(width: size.width, height: size.height)
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(gold)
-                        Text(String(format: "%.0f cm", meters * 100)).foregroundStyle(.white)
+                        Text(verbatim: RulerUnit.preferred() == .inch
+                             ? String(format: "%.1f in", Double(meters) / 0.0254)
+                             : String(format: "%.0f cm", meters * 100)).foregroundStyle(.white)
                     }
                     .font(.system(size: 17, weight: .semibold)).monospacedDigit().fixedSize()
                     .padding(.horizontal, 10).padding(.vertical, 7)
@@ -1267,14 +1393,10 @@ private extension HeightCapture {
 }
 
 struct MeasurementTopBar: View {
-    let menu: (() -> Void)?
     let clear: () -> Void
 
     var body: some View {
         HStack {
-            if let menu {
-                Button(action: menu) { icon("list.bullet") }
-            }
             Spacer()
             Button(action: clear) { icon("trash") }
                 .accessibilityLabel(Text("Clear"))
@@ -1335,13 +1457,11 @@ struct MeasurementUndo: View {
 }
 
 struct MeasurementPoint: View {
-    let erasing: Bool
-
     var body: some View {
         Circle().stroke(.white, lineWidth: 3)
-            .background(Circle().fill(erasing ? Color.red.opacity(0.25) : Color.white.opacity(0.15)))
+            .background(Circle().fill(Color.white.opacity(0.15)))
             .frame(width: 76, height: 76)
-            .overlay(Image(systemName: erasing ? "eraser" : "plus")
+            .overlay(Image(systemName: "plus")
                 .font(.system(size: 26, weight: .semibold)).foregroundStyle(.white))
     }
 }
@@ -1367,7 +1487,7 @@ struct ObjectMeasureView: View {
             .ignoresSafeArea()
 
             VStack {
-                MeasurementTopBar(menu: nil, clear: { model.reset() })
+                MeasurementTopBar(clear: { model.reset() })
                 VStack(spacing: 4) {
                     Text(model.prompt)
                         .font(.headline)
@@ -1404,7 +1524,7 @@ struct ObjectMeasureView: View {
                 HStack {
                     MeasurementUndo(enabled: !model.corners.isEmpty || model.closed || model.fixed) { model.undo() }
                     Spacer()
-                    Button { model.confirm() } label: { MeasurementPoint(erasing: false) }
+                    Button { model.confirm() } label: { MeasurementPoint() }
                     Spacer()
                     MeasurementShutter(saving: saving, action: captureObject)
                 }
@@ -2034,7 +2154,7 @@ private final class ObjectMeasureCoordinator: NSObject, ARSessionDelegate {
 
 private final class ObjectMeasureModel: ObservableObject {
     weak var captureView: ARView?
-    @Published var unit: RulerUnit = .cm
+    let unit = RulerUnit.preferred()
     @Published var viewSize: CGSize = .zero
     @Published private(set) var corners: [ArPoint] = []
     @Published private(set) var baseCorners: [ArPoint] = []
@@ -2611,7 +2731,10 @@ private struct RulerPaywall: View {
                     }
                     Spacer(minLength: 2)
                     checkout
-                    footer
+                    HStack(spacing: 0) {
+                        footer.frame(maxWidth: .infinity)
+                        DeveloperBadge(compact: true)
+                    }
                 }
                 .frame(maxWidth: 480, minHeight: max(0, proxy.size.height - 16))
                 .padding(.horizontal, 20).padding(.vertical, 8)

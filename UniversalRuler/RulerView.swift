@@ -15,7 +15,7 @@ private enum RulerWindowInsets {
 struct RulerView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = RulerModel()
-    @AppStorage("screenRulerUsesInches") private var inches = false
+    @AppStorage(RulerUnit.inchesKey) private var inches = false
     var body: some View {
         GeometryReader { geometry in
             let scale = model.calibration.pxPerMm
@@ -37,24 +37,13 @@ struct RulerView: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 MeasurementLinesOverlay(inches: inches, pxPerMm: scale, size: geometry.size,
                                         topInset: top, bottomInset: bottom)
-                // 回退键和单位切换上下排开，都放在灵动岛下方的安全区里（构建 135）。
-                VStack(alignment: .leading, spacing: 10) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.left").font(.headline)
-                            .frame(width: 44, height: 44)
-                            .modifier(RulerButtonGlass(shape: Circle()))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Back")
-                    Picker("Units", selection: $inches) {
-                        Text("cm").tag(false)
-                        Text("in").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(4)
-                    .frame(width: 128)
-                    .modifier(RulerButtonGlass(shape: Capsule()))
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left").font(.headline)
+                        .frame(width: 44, height: 44)
+                        .modifier(RulerButtonGlass(shape: Circle()))
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back")
                 .padding(.leading, 12).padding(.top, top)
             }
         }

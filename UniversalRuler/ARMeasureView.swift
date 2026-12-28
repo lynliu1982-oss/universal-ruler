@@ -20,9 +20,6 @@ import simd
 
 struct ARMeasureView: View {
     @StateObject private var model: ARMeasureModel
-    @State private var showMenu = false
-    /// 底部药丸切换：false = 测量（测距仪 / 量角器），true = 水平仪。
-
 
     init(mode: ARMeasureMode = .length) {
         _model = StateObject(wrappedValue: ARMeasureModel(mode: mode))
@@ -91,10 +88,8 @@ struct ARMeasureView: View {
             }.ignoresSafeArea()
 
             VStack {
-                // 顶部：左上菜单、右上清空（圆形半透明钮，苹果测距仪样式）。
-                // 激光测距只读距离，不需要菜单和清空（构建 43）。
                 if model.mode != .laser {
-                    MeasurementTopBar(menu: { showMenu = true }, clear: { model.clearAll() })
+                    MeasurementTopBar(clear: { model.clearAll() })
                 }
 
                 // 提示 / 落点来源（测量时才显示）。
@@ -110,7 +105,7 @@ struct ARMeasureView: View {
                             .background(.black.opacity(0.65), in: Capsule())
                         }
                         if model.isOutOfRange {
-                            Text("Stay within 5 m")
+                            Text(LocalizedStringKey(model.rangeWarning))
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
@@ -156,15 +151,17 @@ struct ARMeasureView: View {
                                 Text("Distance to target")
                                     .font(.subheadline)
                                 if let distance = model.laserDistanceMeters {
-                                    Text(String(format: "%.2f m", distance))
+                                    Text(verbatim: model.unit == .inch
+                                         ? String(format: "%.2f ft", distance / 0.3048)
+                                         : String(format: "%.2f m", distance))
                                         .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
-                                    Text(String(format: "%.1f cm", distance * 100))
+                                    Text(verbatim: formatArDistance(distance, unit: model.unit))
                                         .font(.system(size: 16, weight: .semibold))
                                         .foregroundStyle(.white.opacity(0.8))
                                 } else {
-                                    Text("-- m")
+                                    Text(verbatim: model.unit == .inch ? "-- ft" : "-- m")
                                         .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
-                                    Text("-- cm")
+                                    Text(verbatim: model.unit == .inch ? "-- in" : "-- cm")
                                         .font(.system(size: 16, weight: .semibold))
                                 }
                             }
@@ -185,7 +182,7 @@ struct ARMeasureView: View {
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.35, green: 0.85, blue: 1.0))
                         }
-                        if model.mode == .angle && !model.isEraseMode {
+                        if model.mode == .angle {
                             Text(LocalizedStringKey(model.pendingPoint == nil ? "Select the vertex first" :
                                 model.isChainActive ? "Select the second endpoint" : "Select the first endpoint"))
                                 .font(.headline).foregroundStyle(.black)
@@ -225,8 +222,8 @@ struct ARMeasureView: View {
                             MeasurementUndo(enabled: model.canUndo) { model.undo() }
                             Spacer()
 
-                            // 底部圆钮：点按放点（橡皮擦模式下删线）；按住拖动可平移准星，稳住后松手放点。
-                            MeasurementPoint(erasing: model.isEraseMode)
+                            // 点按放点，按住拖动平移准星。
+                            MeasurementPoint()
                                 .gesture(
                                     DragGesture(minimumDistance: 0)
                                         .onChanged { value in
@@ -252,9 +249,6 @@ struct ARMeasureView: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationTitle(LocalizedStringKey(model.mode == .angle ? "Protractor" : model.mode == .laser ? "Laser Distance" : "AR Ruler"))
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showMenu) {
-            ARMeasureMenuView(model: model)
-        }
         .onChange(of: model.reticle?.snapKind) { old, new in
             // 吸附震动：只在“没吸住变吸住”的瞬间轻震一次。
             if shouldVibrateOnSnapChange(wasSnapped: old != nil && old != SnapKind.none, isSnapped: new != nil && new != SnapKind.none) {
@@ -281,38 +275,6 @@ struct ARMeasureView: View {
 
 // MARK: - AR 尺菜单（构建 31，苹果测距仪左上菜单钮进来）
 
-/// 左上菜单钮进来的菜单页：单位切换、橡皮擦、设置开关，立即生效，存 UserDefaults。
-private struct ARMeasureMenuView: View {
-    @ObservedObject var model: ARMeasureModel
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Units") {
-                    Picker("Units", selection: $model.unit) {
-                        Text("cm").tag(RulerUnit.cm)
-                        Text("in").tag(RulerUnit.inch)
-                    }
-                    .pickerStyle(.segmented)
-                }
-                Section("Tools") {
-                    Toggle("Eraser", isOn: Binding(
-                        get: { model.isEraseMode },
-                        set: { newValue in if newValue != model.isEraseMode { model.toggleEraseMode() } }
-                    ))
-                }
-                Section {
-                    Toggle("Snap to endpoints", isOn: $model.autoSnapEndpoints)
-                    Toggle("Detect lines", isOn: $model.autoDetectSegments)
-                } header: {
-                    Text("Settings")
-                }
-            }
-            .navigationTitle("Menu")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-}
 
 private struct ARViewContainer: UIViewRepresentable {
     let model: ARMeasureModel
@@ -560,9 +522,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---
         // nearSegment 在下面自动识别的门控里复用：准星附近有已量线段时，
         // 只展示 L/U 形补边，不展示自动识别的矩形，两边互不干扰。
-        // 注意：这里直接读 model 的 segments 列表做点到线段距离，不经过
-        // measurement（Model 内部的 findSegmentNear 只对 coordinator
-        // 暴露 segments）。
         let nearSegment: ArSegment? = model.reticle.flatMap { nearestSegment(to: $0.position, in: model.segments) }
         model.updateActiveShapes(nearSegment: nearSegment)
 
@@ -592,7 +551,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     }
 
     /// 点位锚点同步（构建 36）：model 里每个已放的点对应一个
-    /// ARAnchor。新点加锚、撤销/擦除/清空后撤锚；ARKit 修正锚点
+    /// ARAnchor。新点加锚、撤销/清空后撤锚；ARKit 修正锚点
     /// 位置超过 1 毫米时回填 model，虚线/标签/小球一起跟上，
     /// 点钉在真实表面上不随跟踪修正滑动。
     private func syncPointAnchors(session: ARSession) {
@@ -646,7 +605,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         plane: HitCandidate?
     ) {
         // 量角模式不跑自动识别（构建 33）：选点时不自动出现别的点。
-        guard model.mode == .length, model.autoDetectSegments, !model.isEraseMode,
+        guard model.mode == .length, model.autoDetectSegments,
               !rectangleDetectionInFlight,
               frame.timestamp >= nextRectangleDetectionTime else { return }
         rectangleDetectionInFlight = true
@@ -713,7 +672,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     private func evaluateAutoDetection(arView: ARView, now: TimeInterval, shapesActive: Bool) {
         guard model.mode == .length, model.autoDetectSegments,
-              !model.isEraseMode, !shapesActive else {
+              !shapesActive else {
             model.updateAutoRectangle(nil, now: now)
             return
         }
@@ -747,7 +706,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     private func nearestSegment(to point: ArPoint, in segments: [ArSegment]) -> ArSegment? {
         var nearest: ArSegment?
-        var nearestDist = kErasePickRadiusMeters
+        var nearestDist = kSegmentProximityMeters
         for s in segments {
             let d = pointToSegmentDistance(point, s)
             if d < nearestDist {

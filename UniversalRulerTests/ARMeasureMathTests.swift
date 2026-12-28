@@ -21,6 +21,24 @@ import XCTest
 /// 与被测代码的约定一致（不是把两边同时写错来自洽）。
 
 final class ARMeasureMathTests: XCTestCase {
+    func testSharedSettingsApplyToNewMeasurementSessions() throws {
+        let suite = "ruler.settings." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let initial = ARMeasureModel(defaults: defaults)
+        XCTAssertEqual(initial.unit, .cm)
+        XCTAssertTrue(initial.autoSnapEndpoints)
+        defaults.set(true, forKey: "screenRulerUsesInches")
+        defaults.set(false, forKey: "ar.autoSnapEndpoints")
+        defaults.set(false, forKey: "ar.autoDetectSegments")
+        let next = ARMeasureModel(defaults: defaults)
+        XCTAssertEqual(next.unit, .inch)
+        XCTAssertFalse(next.autoSnapEndpoints)
+        XCTAssertFalse(next.autoDetectSegments)
+        XCTAssertEqual(ARMeasureModel(mode: .laser, defaults: defaults).unit, .inch)
+        XCTAssertEqual(RulerUnit.preferred(defaults), .inch)
+    }
+
 
     // MARK: - 辅助
 

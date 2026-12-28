@@ -73,7 +73,7 @@ func formatArArea(_ sqMeters: Double, unit: RulerUnit) -> String {
 
 /// 两个点之间的一段距离。
 struct ArSegment: Identifiable {
-    /// 线段编号（量完一条加一），橡皮擦按它删。
+    /// 已完成线段的编号。
     let id: Int
     /// 端点可被 ARAnchor 修正（构建 36）：ARKit 跟踪修正世界坐标时，
     /// 锚点位置跟着修正，端点同步过来，点才钉在真实表面上不滑。
@@ -202,23 +202,9 @@ final class ArMeasurement {
         if !current.isEmpty { current.removeLast() }
     }
 
-    /// 橡皮擦：删掉一条已完成的整条线段，其他线段不动。
+    /// 撤销测量时移除指定线段。
     func removeSegment(id: Int) {
         completed.removeAll { $0.id == id }
-    }
-
-    /// 找到离 point 最近的线段，在 maxDistance 内返回它，否则返回 nil。
-    func findSegmentNear(_ point: ArPoint, maxDistance: Float = kErasePickRadiusMeters) -> ArSegment? {
-        var nearest: ArSegment?
-        var nearestDist = maxDistance
-        for s in completed {
-            let d = pointToSegmentDistance(point, s)
-            if d < nearestDist {
-                nearestDist = d
-                nearest = s
-            }
-        }
-        return nearest
     }
 
     func clear() {
@@ -832,8 +818,8 @@ func shouldVibrateOnSnapChange(wasSnapped: Bool, isSnapped: Bool) -> Bool {
     !wasSnapped && isSnapped
 }
 
-/// 橡皮擦选中半径：十字对准的点离某条线段 10 厘米内就选中它擦掉。
-let kErasePickRadiusMeters: Float = 0.10
+/// 用于识别准星附近线段的距离阈值。
+let kSegmentProximityMeters: Float = 0.10
 
 // MARK: 图形识别：矩形 / 平行四边形自动补齐
 
@@ -1342,7 +1328,8 @@ final class ARMeasureModel: ObservableObject {
 
     // MARK: 发布给 View 的状态
 
-    @Published var unit: RulerUnit = .cm
+    let unit: RulerUnit
+    var rangeWarning: String { unit == .inch ? "Stay within 16.4 ft" : "Stay within 5 m" }
     @Published private(set) var reticle: ReticleState?
     /// 屏幕上线段的虚线（每段两个投影端点 + 待定段），coordinator 每帧填入。
     @Published private(set) var segmentLines: [SegmentLineOverlay] = []
@@ -1351,14 +1338,14 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var segments: [ArSegment] = []
     @Published private(set) var pendingPoint: ArPoint?
     /// 量角模式当前这个角已完成的段数（构建 33）：满 2 段（一个角）
-    /// 就自动停、不再续链；撤销 / 擦除 / 断开 / 清空时归零重数。
+    /// 就自动停、不再续链；撤销 / 断开 / 清空时归零重数。
     private var angleChainSegmentCount = 0
     /// 正在量的本段实时长度（有待定点时 = 待定点到准星的距离；否则为最后一段）。
     @Published private(set) var liveCurrentMeters: Double?
     @Published private(set) var activeShapes: [ArShape] = []
     @Published private(set) var labelOverlays: [LabelOverlay] = []
     /// 共用端点夹角（构建 28）：两段共用一个端点时自动出现，
-    /// 撤销 / 擦除 / 清空时相关的角一起消失。
+    /// 撤销 / 清空时相关的角一起消失。
     @Published private(set) var angles: [ArAngle] = []
     /// 实时预览角（构建 28）：放第二段时准星移动，角度实时变；
     /// 放下第二点就锁定、变成正式角，预览清掉。
@@ -1368,7 +1355,6 @@ final class ARMeasureModel: ObservableObject {
     /// 自动识别出的矩形（准星停留 0.5 秒后才出现；准星挪开即消失）。
     @Published private(set) var detectedRectangle: DetectedRectangle?
     @Published private(set) var message: String?
-    @Published private(set) var isEraseMode = false
     /// 准星落点超出激光雷达可靠测距范围（构建 39，用户定）：
     /// 超过 5 米提示「超出测距范围，建议 5 米以内」。
     @Published private(set) var isOutOfRange = false
@@ -1432,6 +1418,7 @@ final class ARMeasureModel: ObservableObject {
     init(mode: ARMeasureMode = .length, defaults: UserDefaults = .standard) {
         self.mode = mode
         self.defaults = defaults
+        unit = RulerUnit.preferred(defaults)
         autoSnapEndpoints = defaults.object(forKey: Self.autoSnapEndpointsKey) as? Bool ?? true
         autoDetectSegments = defaults.object(forKey: Self.autoDetectSegmentsKey) as? Bool ?? true
     }
@@ -1678,23 +1665,16 @@ final class ARMeasureModel: ObservableObject {
         hypot(first.x - second.x, first.y - second.y)
     }
 
-    // MARK: 放点 / 撤销 / 擦除 / 清除
+    // MARK: 放点 / 撤销 / 清除
 
-    /// 圆钮点按：放点；橡皮擦模式下改为删准星对准的线段。
-    func handleRoundButtonTap() {
-        if isEraseMode {
-            eraseSegmentAtReticle()
-        } else {
-            placePoint()
-        }
-    }
+    func handleRoundButtonTap() { placePoint() }
 
     /// Confirm against the position shown just before the release.
     func handleReticleDragEnded(at offset: CGSize) {
         dragOffset = hypot(offset.width, offset.height) < 12 ? .zero : offset
         defer { dragOffset = .zero }
         guard reticle != nil else {
-            setMessage(isOutOfRange ? "Stay within 5 m" : "Move your phone and aim at a surface")
+            setMessage(isOutOfRange ? rangeWarning : "Move your phone and aim at a surface")
             return
         }
         guard let lastTarget, screenDistance(lastTarget, currentReticleScreenPoint()) <= 3 else {
@@ -1874,38 +1854,6 @@ final class ARMeasureModel: ObservableObject {
     }
 
 
-    /// 橡皮擦：对准线段按圆钮，删整条用户线段（补边不是用户线段，不参与）。
-    func eraseSegmentAtReticle() {
-        guard let current = reticle else {
-            setMessage("Aim at a line")
-            return
-        }
-        guard let target = measurement.findSegmentNear(current.position) else {
-            setMessage("Aim at a line and tap")
-            return
-        }
-        // 链条锚点正挂在这条段的终点上：删段后锚点退到上一段终点（没有就断开）。
-        var anchorWasOnErasedEnd = false
-        if mode == .angle, let pending = pendingPoint {
-            anchorWasOnErasedEnd = pending.distance(to: target.to) <= kSharedEndpointToleranceMeters
-        }
-
-        measurement.removeSegment(id: target.id)
-        segments = measurement.completed
-        segmentsVersion += 1
-        sceneVersion += 1
-        if anchorWasOnErasedEnd {
-            angleChainSegmentCount = 0
-            measurement.undo()
-            pendingPoint = nil
-        }
-        clearEndpointLock()
-        recomputeAngles()
-        recomputeActiveShapes(force: true)
-    }
-
-
-    /// 清除：全清，并退出擦除模式。
     func clearAll() {
         angleChainSegmentCount = 0
         measurement.clear()
@@ -1918,17 +1866,8 @@ final class ARMeasureModel: ObservableObject {
         protractorDiscs = []
         segmentsVersion += 1
         sceneVersion += 1
-        isEraseMode = false
         liveCurrentMeters = nil
         lastNearSegmentId = nil
-    }
-
-    func toggleEraseMode() {
-        isEraseMode.toggle()
-    }
-
-    func toggleUnit() {
-        unit = unit == .cm ? .inch : .cm
     }
 
     // MARK: 图形识别门控
@@ -1975,7 +1914,7 @@ final class ARMeasureModel: ObservableObject {
     /// 校验 + 同一矩形停留满 0.5 秒后才发布；准星挪开、矩形换了就隐藏重计。
     func updateAutoRectangle(_ candidate: AutoRectangleCandidate?, now: TimeInterval) {
         // 量角模式不自动识别矩形（构建 33）：不自动出现角点。
-        guard mode == .length, !isEraseMode, let candidate,
+        guard mode == .length, let candidate,
               let measured = measureRectangleCorners(candidate.corners) else {
             dwellAnchor = nil
             rectangleDwell.reset()
