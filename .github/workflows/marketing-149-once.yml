@@ -5,7 +5,7 @@ on:
     branches: [main]
 jobs:
   upload-artwork:
-    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Upload artwork to App Asset Library'
+    if: github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Upload marketing to editable version 1.0'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,4 +16,4 @@ jobs:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
           python3 -m pip install --quiet 'PyJWT[crypto]'
-          python3 scripts/upload_marketing_library.py
+          python3 scripts/upload_marketing_artwork.py

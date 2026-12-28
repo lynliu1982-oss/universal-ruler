@@ -36,10 +36,10 @@ def api(method, path, body=None):
 
 versions = api("GET", f"/v1/apps/{APP_ID}/appStoreVersions?filter[platform]=IOS&limit=50")["data"]
 editable = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"}
-version = next((v for v in versions if v["attributes"].get("versionString") == "1.0.0" and
+version = next((v for v in versions if v["attributes"].get("versionString") in {"1.0", "1.0.0"} and
                 v["attributes"].get("appStoreState") in editable), None)
 if version is None:
-    print("No editable 1.0.0 iOS store listing. Artwork remains in the repository.")
+    print("No editable 1.0 iOS store listing. Artwork remains in the repository.")
     raise SystemExit(0)
 version_id = version["id"]
 localizations = api("GET", f"/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations?limit=50")["data"]
@@ -47,6 +47,7 @@ locale = next((l for l in localizations if l["attributes"]["locale"] == "en-US")
 if locale is None:
     print("No en-US listing localization; skipping external upload to avoid creating incomplete metadata.")
     raise SystemExit(0)
+print("Using editable listing", version["attributes"]["versionString"], "locale", locale["attributes"]["locale"], flush=True)
 lid = locale["id"]
 sets = api("GET", f"/v1/appStoreVersionLocalizations/{lid}/appScreenshotSets?limit=50")["data"]
 target = next((s for s in sets if s["attributes"]["screenshotDisplayType"] == DISPLAY_TYPE), None)
