@@ -353,7 +353,6 @@ private struct ARMeasureMenuView: View {
                 Section {
                     Toggle("Snap to endpoints", isOn: $model.autoSnapEndpoints)
                     Toggle("Detect lines", isOn: $model.autoDetectSegments)
-                    Toggle("Check for a shared plane", isOn: $model.samePlaneCheck)
                 } header: {
                     Text("Settings")
                 }
