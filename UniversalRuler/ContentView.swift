@@ -376,6 +376,37 @@ import CoreMotion
 import ARKit
 import RealityKit
 
+private struct HeightSampleProgress: View {
+    let filled: Int
+    let total: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(0..<total, id: \.self) { index in
+                    Capsule()
+                        .fill(index < filled ? Color.yellow : Color.white.opacity(0.28))
+                        .frame(width: 23, height: 6)
+                }
+            }
+            if filled == total {
+                Label("Done", systemImage: "checkmark").foregroundStyle(.white)
+            } else {
+                Text(verbatim: "\(filled)/\(total)").monospacedDigit()
+            }
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14).frame(height: 34)
+        .background(.black.opacity(0.62), in: Capsule())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: filled)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(filled == total ? Text("Done") : Text("Measuring…"))
+        .accessibilityValue(Text(verbatim: "\(filled)/\(total)"))
+    }
+}
+
 private struct HeightMeasureView: View {
     @Environment(\.scenePhase) private var phase
     @State private var generation = 0
@@ -439,6 +470,10 @@ private struct HeightMeasureView: View {
                 .font(.subheadline).foregroundStyle(.white).shadow(radius: 3)
                 if let saveMessage {
                     Text(LocalizedStringKey(saveMessage)).font(.footnote).foregroundStyle(.white).shadow(radius: 3)
+                }
+                if measuring && state != .failure && state != .denied && state != .unsupported {
+                    HeightSampleProgress(filled: result == nil ? debug.progress : debug.sampleLimit,
+                                         total: debug.sampleLimit)
                 }
                 if state != .denied && state != .unsupported {
                     HStack(spacing: 14) {
@@ -687,6 +722,7 @@ private struct HeightDebug: Equatable {
     var points = "-"
     var estimate = "-"
     var height = "-"
+    var progress = 0
     var sampleValues: [Float] = []
     var sampleLimit = StandingHeightWindow().required
     var depth = "-"
@@ -765,9 +801,14 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         }
     }
 
+    // Presentation only. The measurement window alone decides when to lock.
+    private var sampleProgress = 0
+
     private func updateDebug(_ value: HeightDebug) {
         // Snapshot the exact rolling window on the capture queue, including resets.
         var current = value
+        if standing.values.isEmpty { sampleProgress = 0 }
+        current.progress = sampleProgress
         current.sampleValues = standing.values
         current.sampleLimit = standing.required
         current.spread = String(format: "%.1f", Double(standing.spread * 100))
@@ -1035,7 +1076,30 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
                 right: CGPoint(x: right.x, y: right.y), gravity: gravity)
         } catch is MissingPose { retry(.frame, "请完整露出头顶、双脚和脚下地面"); return }
         catch { retry(.floor, "请对准脚边平坦地面，保持手机稳定"); return }
+        let previous = standing.values
         let result = standing.add(reading, vision: vision, time: time, box: box)
+        let samples = standing.values
+        if samples.isEmpty {
+            sampleProgress = 0
+        } else if samples == previous && result == nil {
+            // Rejected reading. A missing camera frame alone does not count.
+            sampleProgress = max(0, sampleProgress - 1)
+        } else {
+            let tolerance: Float = 0.04 + 0.000001
+            if standing.spread <= tolerance {
+                sampleProgress = min(samples.count, standing.required - 1)
+            } else {
+                // Keep the largest mutually consistent group in view. A new
+                // outlier costs one segment until a replacement agrees.
+                var best = 0
+                for low in samples {
+                    let group = samples.filter { $0 >= low && $0 - low <= tolerance }
+                    let score = group.count - (group.contains(reading.meters) ? 0 : 1)
+                    best = max(best, score)
+                }
+                sampleProgress = min(best, standing.required - 1)
+            }
+        }
         guard showPerson(box, sample: sampleBuffer, result: result) else {
             updateDebug(d)
             return
