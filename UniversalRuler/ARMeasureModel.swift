@@ -8,7 +8,7 @@ import simd
 // MARK: - AR 尺纯逻辑层
 //
 // 本文件放全部可脱离 ARKit 会话单独推理的逻辑（点/向量运算、吸附、
-// 同平面判定、图形识别、落点平滑与稳定、深度图采样与反投影）。
+// 图形识别、落点平滑与稳定、深度图采样与反投影）。
 // ARMeasureView.swift 只负责：ARView 会话、每帧 raycast / 深度采样、
 // RealityKit 实体同步、SwiftUI 覆盖层与手势。
 //
@@ -766,60 +766,8 @@ final class PlacementStability {
     func reset() { recent.removeAll() }
 }
 
-// MARK: 同平面约束
-
-/// 同平面判定容差：法线夹角 ≤10°，第二点到第一个点所在平面的距离 ≤2cm。
-let kSamePlaneNormalAngleDegrees = 10.0
+// MARK: 矩形四角共面容差与射线求交
 let kSamePlaneDistanceMeters: Float = 0.02
-
-/// 一次放点的平面信息：落点 + 平面标识 + 平面法线。
-/// normalReliable 表示法线是不是实测的：false 表示法线是“正对相机”
-/// 的猜测值（深度梯度退化时的显示兜底），不能用来判定同平面。
-struct PlacedPoint {
-    let position: ArPoint
-    let planeId: UUID?
-    let normal: ArPoint?
-    let normalReliable: Bool
-}
-
-/// 同平面判定结果。
-enum PlaneCheck: Equatable {
-    case samePlane
-    case differentPlane
-    case noPlane
-}
-
-/// 判定两个放点是否在同一个平面上：
-/// - 任一方法线不可靠（“正对相机”的猜测值）或没有法线：算无法判定，
-///   调用方必须拦住，不许悄悄放行（构建 12）；
-/// - 几何判定：法线夹角 ≤10°（法线无朝向，取夹角与补角的较小值），
-///   且第二点到第一个点所在平面的距离 ≤2cm 才算同一平面
-///   （平面锚点会分裂/合并，不能只认 id，同一桌面两次命中可能拿到
-///   不同的锚点 id）；
-/// - 注意：锚点 id 相同不再直接放行。构建 12 根因：05d857e 删门之前，
-///   这里的 id 快捷通道会跳过几何校验，而深度点可能借来别的面的
-///   平面 id；几何校验必须每次都跑。
-func checkSamePlane(_ first: PlacedPoint, _ second: PlacedPoint) -> PlaneCheck {
-    guard first.normalReliable, second.normalReliable else {
-        return .noPlane
-    }
-    guard let n1 = first.normal, let n2 = second.normal else {
-        return .noPlane
-    }
-    let angle = angleBetween(n1, n2)
-    let effectiveAngle = min(angle, 180 - angle)
-    if effectiveAngle > kSamePlaneNormalAngleDegrees {
-        return .differentPlane
-    }
-    let dist = abs(simd_dot(second.position - first.position, n1.normalized))
-    if dist > kSamePlaneDistanceMeters {
-        return .differentPlane
-    }
-    return .samePlane
-}
-
-// MARK: 同一平面投影（构建 18）
-
 /// 射线与平面求交：射线 origin + t·direction 与过 planePoint、法线
 /// planeNormal 的平面相交；射线平行平面、或交点在相机身后时返回 nil。
 /// 纯函数，可测试（ChatGPT 方案 §3.6 的 intersectPlane）。
@@ -833,22 +781,6 @@ func intersectPlane(
     let t = simd_dot(planePoint - origin, n) / denom
     guard t > 0 else { return nil }
     return origin + direction * t
-}
-
-/// 把一个落点沿它与相机的连线投影到指定平面上：落点已在平面上时
-/// 原样返回；射线平行平面时返回 nil（调用方用原点，不硬算）。
-/// 两端各读各的深度时高度误差直接进长度；投影后两端严格共面。
-/// 纯函数，可测试。
-func projectPointOntoPlane(
-    _ point: ArPoint, cameraPosition: ArPoint,
-    planePoint: ArPoint, planeNormal: ArPoint
-) -> ArPoint? {
-    let direction = point - cameraPosition
-    guard simd_length(direction) > 1e-9 else { return nil }
-    return intersectPlane(
-        origin: cameraPosition, direction: direction.normalized,
-        planePoint: planePoint, planeNormal: planeNormal
-    )
 }
 
 // MARK: 圆盘准星（2D 屏幕椭圆）
@@ -1461,21 +1393,10 @@ final class ARMeasureModel: ObservableObject {
             defaults.set(autoDetectSegments, forKey: Self.autoDetectSegmentsKey)
         }
     }
-    /// 同一平面检查（构建 21）：默认关，存 UserDefaults，重启 App 后还在。
-    /// 关掉后放点不再拦跨面、也不再把第二点投影到待定点所在平面上，
-    /// 量的是两点之间的直线距离（和苹果测距仪一样）；开时门和投影
-    /// 全部恢复（先拦后投影）。法线估计误差大时这道门常把同一个面
-    /// 误判成不在同一面，所以先默认关掉。
-    @Published var samePlaneCheck: Bool = false {
-        didSet {
-            defaults.set(samePlaneCheck, forKey: Self.samePlaneCheckKey)
-        }
-    }
     /// 快门拍照回调（coordinator 在建会话时注册）：View 的快门钮调它。
     var capturePhotoHandler: (() -> Void)?
     private static let autoSnapEndpointsKey = "ar.autoSnapEndpoints"
     private static let autoDetectSegmentsKey = "ar.autoDetectSegments"
-    private static let samePlaneCheckKey = "ar.samePlaneCheck"
     private let defaults: UserDefaults
     @Published var dragOffset: CGSize = .zero
     @Published var viewSize: CGSize = .zero
@@ -1494,12 +1415,7 @@ final class ARMeasureModel: ObservableObject {
     /// 圆盘法线平滑状态（构建 41）。
     private var smoothedNormal: ArPoint?
     private let stability = PlacementStability()
-    /// 待定点（第一点）的平面信息：同平面门以它为准（构建 12 恢复）。
-    private var pendingPlaced: PlacedPoint?
     private var lastResolvedTime: TimeInterval = 0
-    /// 最近一帧的相机位置：放点时第二点沿它与相机的连线投影到
-    /// 待定点所在平面上（构建 18 同一平面投影）。
-    private var lastCameraPosition: ArPoint?
     private var lastTarget: CGPoint?
     private var lastNearSegmentId: Int?
     private var lastShapeSegmentVersion = -1
@@ -1517,7 +1433,6 @@ final class ARMeasureModel: ObservableObject {
         self.defaults = defaults
         autoSnapEndpoints = defaults.object(forKey: Self.autoSnapEndpointsKey) as? Bool ?? true
         autoDetectSegments = defaults.object(forKey: Self.autoDetectSegmentsKey) as? Bool ?? true
-        samePlaneCheck = defaults.object(forKey: Self.samePlaneCheckKey) as? Bool ?? false
     }
 
     // MARK: 会话配置
@@ -1701,7 +1616,6 @@ final class ARMeasureModel: ObservableObject {
         let projected = (mode == .length && endpoint == nil) ? target : (project(displayed) ?? target)
         lastTarget = target
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
-        lastCameraPosition = cameraPosition
 
         // 法线平滑（构建 41）：逐帧法线噪声让圆盘椭圆颤动，
         // 指数滑动平均后圆盘贴面稳定；方向翻转时直接换新法线。
@@ -1737,21 +1651,7 @@ final class ARMeasureModel: ObservableObject {
             isOutOfRange = outOfRange
         }
         laserDistanceMeters = Double(cameraPosition.distance(to: displayed))
-        // 实时长度：门开时，有待定点时用投影到待定点所在平面上的点算
-        // （与最终成段一致，预览和结果不差那 2cm 内的高度误差）；
-        // 门关时（构建 21）不投影，直接算两点之间的直线距离；
-        // 靠上已有端点时不投影（共享端点不能挪走）。
-        let liveTarget: ArPoint
-        if samePlaneCheck, let pending = pendingPlaced, snapKind != .endpoint,
-           let normal = pending.normal,
-           let projectedPoint = projectPointOntoPlane(
-               displayed, cameraPosition: cameraPosition,
-               planePoint: pending.position, planeNormal: normal
-           ) {
-            liveTarget = projectedPoint
-        } else {
-            liveTarget = displayed
-        }
+        let liveTarget = displayed
         liveCurrentMeters = pendingPoint.map { Double($0.distance(to: liveTarget)) }
             ?? measurement.lastSegmentMeters
         // 实时预览角（构建 28）：放第二段时准星移动，角度实时变。
@@ -1803,9 +1703,8 @@ final class ARMeasureModel: ObservableObject {
         handleRoundButtonTap()
     }
 
-    private func didComplete(_ segment: ArSegment, endPlaced: PlacedPoint? = nil) {
+    private func didComplete(_ segment: ArSegment) {
         pendingPoint = nil
-        pendingPlaced = nil
         clearEndpointLock()
         segments = measurement.completed
         segmentsVersion += 1
@@ -1824,7 +1723,6 @@ final class ARMeasureModel: ObservableObject {
             } else {
                 measurement.addPoint(segment.to)
                 pendingPoint = segment.to
-                pendingPlaced = endPlaced
             }
         }
     }
@@ -1883,89 +1781,30 @@ final class ARMeasureModel: ObservableObject {
         // 就是那个端点的精确坐标），直接用它，不再另取锁定坐标。
         let position = current.position
         if measurement.hasPendingPoint {
-            // 同平面门（构建 12 恢复，构建 21 加开关：默认关）：
-            // 开时第二点必须和待定点在同一平面上，否则不成段。
-            // 05d857e 重写放点流程时把这道门删了，17.5 厘米那条线就是
-            // 这样横跨台面边沿量出来的——门删了之后，checkSamePlane
-            // 只剩死代码，一个调用方都没有。
-            // 关时整道门跳过（checkSamePlane 那路和靠上已有端点时只查
-            // 端点到待定点平面距离那路都跳过），第二点直接放——法线
-            // 估计误差大时这道门常把同一个面误判成不在同一面。
-            if samePlaneCheck, let pending = pendingPlaced {
-                let check: PlaneCheck
-                if current.snapKind == .endpoint {
-                    // 靠上已有端点：只看端点到待定点所在平面的距离；
-                    // 待定点法线不可靠时无法验证，不放行。
-                    if !pending.normalReliable {
-                        check = .noPlane
-                    } else {
-                        let dist = abs(simd_dot(current.position - pending.position, pending.normal?.normalized ?? SIMD3<Float>(0, 1, 0)))
-                        check = dist <= kSamePlaneDistanceMeters ? .samePlane : .differentPlane
-                    }
-                } else {
-                    let placed = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal, normalReliable: current.normalReliable)
-                    check = checkSamePlane(pending, placed)
-                }
-                switch check {
-                case .differentPlane:
-                    setMessage("Choose points on the same plane")
-                    return
-                case .noPlane:
-                    setMessage("Change the angle to verify the plane")
-                    return
-                case .samePlane:
-                    break
-                }
-            }
-            // 同一平面投影（构建 18，构建 21 加开关：门关时停）：
-            // 开时第二点沿它与相机的连线投影到待定点所在平面上再成段
-            // ——两端各读各的深度时，高度误差直接进长度；投影后两端
-            // 严格共面。待定点的射线与平面相交就是它自己（它就在平面
-            // 上），所以只投影第二点。
-            // 关时跳过投影：门关了就没法再保证两点共面，继续投影会把
-            // 跨面的真距离悄悄压扁，数字是错的还看不出来；关时量的是
-            // 两点之间的直线距离（和苹果测距仪一样）。
-            // 靠上已有端点时不投影（共享端点不能挪走）；
-            // 射线平行平面时投影失败，用原点（门已保证在 2cm 内）。
-            var finalPosition = position
-            if samePlaneCheck, current.snapKind != .endpoint,
-               let pending = pendingPlaced, let normal = pending.normal,
-               let camera = lastCameraPosition,
-               let projected = projectPointOntoPlane(
-                   position, cameraPosition: camera,
-                   planePoint: pending.position, planeNormal: normal
-               ) {
-                finalPosition = projected
-            }
             if mode == .angle, let vertex = pendingPoint {
-                guard vertex.distance(to: finalPosition) >= kMinAngleRayMeters else {
+                guard vertex.distance(to: position) >= kMinAngleRayMeters else {
                     setMessage("Move farther from the vertex")
                     return
                 }
                 if angleChainSegmentCount == 0 {
                     // Store the first ray toward the vertex so both rays share the first tap.
-                    let origin = pendingPlaced
                     measurement.undo()
-                    let firstRay = measurement.addSegment(from: finalPosition, to: vertex)
-                    didComplete(firstRay, endPlaced: origin)
+                    let firstRay = measurement.addSegment(from: position, to: vertex)
+                    didComplete(firstRay)
                     return
                 }
                 if let first = measurement.completed.last,
-                   first.from.distance(to: finalPosition) < kMinAngleRayMeters {
+                   first.from.distance(to: position) < kMinAngleRayMeters {
                     setMessage("Choose a different endpoint")
                     return
                 }
             }
-            if let segment = measurement.addPoint(finalPosition) {
-                didComplete(segment, endPlaced: PlacedPoint(
-                    position: finalPosition, planeId: current.planeId,
-                    normal: current.normal, normalReliable: current.normalReliable
-                ))
+            if let segment = measurement.addPoint(position) {
+                didComplete(segment)
             }
         } else {
             measurement.addPoint(position)
             pendingPoint = position
-            pendingPlaced = PlacedPoint(position: position, planeId: current.planeId, normal: current.normal, normalReliable: current.normalReliable)
             clearEndpointLock()
             sceneVersion += 1
         }
@@ -1991,7 +1830,6 @@ final class ARMeasureModel: ObservableObject {
             // 普通待定点（用户刚放的第一点）：只撤它。
             measurement.undo()
             pendingPoint = nil
-            pendingPlaced = nil
             clearEndpointLock()
             sceneVersion += 1
             return
@@ -2005,7 +1843,6 @@ final class ARMeasureModel: ObservableObject {
            newLast.to.distance(to: last.from) <= kSharedEndpointToleranceMeters {
             angleChainSegmentCount = 1
             pendingPoint = newLast.to
-            pendingPlaced = nil
             measurement.addPoint(newLast.to)
         }
         clearEndpointLock()
@@ -2021,7 +1858,6 @@ final class ARMeasureModel: ObservableObject {
         angleChainSegmentCount = 0
         measurement.undo()
         pendingPoint = nil
-        pendingPlaced = nil
         clearEndpointLock()
         sceneVersion += 1
     }
@@ -2061,7 +1897,6 @@ final class ARMeasureModel: ObservableObject {
             angleChainSegmentCount = 0
             measurement.undo()
             pendingPoint = nil
-            pendingPlaced = nil
         }
         clearEndpointLock()
         recomputeAngles()
@@ -2075,7 +1910,6 @@ final class ARMeasureModel: ObservableObject {
         measurement.clear()
         clearEndpointLock()
         pendingPoint = nil
-        pendingPlaced = nil
         segments = []
         activeShapes = []
         angles = []
