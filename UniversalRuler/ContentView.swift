@@ -555,7 +555,20 @@ private struct HeightMeasureView: View {
             Text("认人 \(debug.pose)")
             Text("头脚位置 \(debug.points)")
             Text("深度 \(debug.estimate)  最高值 \(debug.height)")
-            Text("采样 \(debug.samples)")
+            Text("采样 \(debug.sampleValues.count)/\(debug.sampleLimit)（厘米，旧 → 新）")
+            HStack(spacing: 6) {
+                ForEach(0..<debug.sampleLimit, id: \.self) { index in
+                    VStack(spacing: 1) {
+                        Text("#\(index + 1)").font(.caption2)
+                        if debug.sampleValues.indices.contains(index) {
+                            Text(String(format: "%.1f", Double(debug.sampleValues[index] * 100)))
+                        } else {
+                            Text("—")
+                        }
+                    }
+                    .frame(width: 46)
+                }
+            }
             Text("波动 \(debug.spread) 厘米（窗口内）")
             Text(debug.humanBox == nil ? "人形框：没人" : String(format: "人形框：有人 置信度 %.2f", debug.humanConf))
         }
@@ -674,7 +687,8 @@ private struct HeightDebug: Equatable {
     var points = "-"
     var estimate = "-"
     var height = "-"
-    var samples = "0/5"
+    var sampleValues: [Float] = []
+    var sampleLimit = StandingHeightWindow().required
     var depth = "-"
     var fps = "-"
     var device = "-"
@@ -752,9 +766,14 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
     }
 
     private func updateDebug(_ value: HeightDebug) {
-        DispatchQueue.main.async { [weak self] in
+        // Snapshot the exact rolling window on the capture queue, including resets.
+        var current = value
+        current.sampleValues = standing.values
+        current.sampleLimit = standing.required
+        current.spread = String(format: "%.1f", Double(standing.spread * 100))
+        DispatchQueue.main.async { [weak self, current] in
             guard let self, self.active else { return }
-            var updated = value
+            var updated = current
             updated.state = self.debug.wrappedValue.state
             self.debug.wrappedValue = updated
         }
@@ -846,7 +865,11 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         }
         guard let lidar = data.synchronizedData(for: depth) as? AVCaptureSynchronizedDepthData,
               !lidar.depthDataWasDropped else {
-            if time - lastFrame > 1.5 { standing = StandingHeightWindow(); publish(.depth) }
+            if time - lastFrame > 1.5 {
+                standing = StandingHeightWindow()
+                publish(.depth)
+                updateDebug(HeightDebug())
+            }
             return
         }
         process(image.sampleBuffer, paired: lidar.depthData)
@@ -934,8 +957,6 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         d.depth = "正常"
         d.fps = interval > 0 ? String(format: "%.1f/s", 1 / interval) : "-"
         standing.expire(at: time)
-        d.samples = "\(standing.values.count)/\(standing.required)"
-        d.spread = String(format: "%.1f", Double(standing.spread * 100))
         guard let depthData = paired else {
             d.depth = "等深度"; publish(.depth); updateDebug(d); return
         }
@@ -946,7 +967,7 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         func retry(_ state: HeightState, _ reason: String) {
             if let box = d.humanBox { showPerson(box, sample: sampleBuffer) }
             else { preview(sampleBuffer) }
-            d.pose = reason; d.samples = "\(standing.values.count)/\(standing.required)"; d.height = "-"
+            d.pose = reason; d.height = "-"
             publish(state); updateDebug(d)
         }
         guard let motionSample else { retry(.steady, "等待重力方向"); return }
@@ -1015,10 +1036,11 @@ private final class HeightCapture: NSObject, AVCaptureDataOutputSynchronizerDele
         } catch is MissingPose { retry(.frame, "请完整露出头顶、双脚和脚下地面"); return }
         catch { retry(.floor, "请对准脚边平坦地面，保持手机稳定"); return }
         let result = standing.add(reading, vision: vision, time: time, box: box)
-        guard showPerson(box, sample: sampleBuffer, result: result) else { return }
+        guard showPerson(box, sample: sampleBuffer, result: result) else {
+            updateDebug(d)
+            return
+        }
         d.pose = "头顶至地面"
-        d.samples = "\(standing.values.count)/\(standing.required)"
-        d.spread = String(format: "%.1f", Double(standing.spread * 100))
         d.height = result.map { String(format: "%.1f cm", Double($0 * 100)) } ?? "复核中"
         if result == nil { publish(.steady) }
         updateDebug(d)
