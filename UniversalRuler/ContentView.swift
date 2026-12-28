@@ -21,7 +21,6 @@ struct ContentView: View {
     @State private var dragging: HomeModule?
     @State private var preview: [HomeModule]?
     @State private var slots: [Int: CGRect] = [:]
-    @Environment(\.layoutDirection) private var direction
 
     private struct SlotFrames: PreferenceKey {
         static var defaultValue: [Int: CGRect] { [:] }
@@ -52,32 +51,27 @@ struct ContentView: View {
         let original: [HomeModule]
         let slots: [Int: CGRect]
         let columns: Int
-        let rtl: Bool
 
         func validateDrop(info: DropInfo) -> Bool { source != nil }
 
-        // Resolve gaps against ordered slots, including the empty preview slot.
-        // Removing that slot before insertion keeps a stationary finger stable.
+        // Hit-test the slot itself, including the gaps between cards. Always
+        // insert into the saved order so repeated updates never shift a neighbour twice.
         func order(at point: CGPoint) -> [HomeModule]? {
-            let current = preview ?? original
-            guard let source, let from = current.firstIndex(of: source),
-                  let nearest = slots.min(by: {
-                      abs($0.value.midY - point.y) < abs($1.value.midY - point.y)
-                  }) else { return nil }
-            let start = nearest.key / columns * columns
-            let end = min(start + columns, current.count)
-            guard start < end else { return nil }
-            var gap = start
-            for index in start..<end {
-                guard let frame = slots[index] else { return nil }
-                let delta = columns == 1 ? point.y - frame.midY :
-                    (point.x - frame.midX) * (rtl ? -1 : 1)
-                // Keep a small dead zone around each midpoint to avoid jitter.
-                if delta > (index < from ? -6 : 6) { gap += 1 }
+            guard let source, let from = original.firstIndex(of: source),
+                  slots.count == original.count else { return nil }
+            var row = 0
+            while row + columns < original.count {
+                guard let next = slots[row + columns] else { return nil }
+                if point.y < next.minY - TileGrid.rowGap / 2 { break }
+                row += columns
             }
-            var result = current
+            let indices = row..<min(row + columns, original.count)
+            guard let target = indices.min(by: {
+                abs((slots[$0]?.midX ?? 0) - point.x) < abs((slots[$1]?.midX ?? 0) - point.x)
+            }) else { return nil }
+            var result = original
             result.remove(at: from)
-            result.insert(source, at: gap > from ? gap - 1 : gap)
+            result.insert(source, at: target)
             return result
         }
 
@@ -145,9 +139,49 @@ struct ContentView: View {
     }
 
     private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
-    private var columns: [GridItem] {
-        dynamicTypeSize.isAccessibilitySize ? [GridItem(.flexible())] :
-            Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: 2)
+    private var columnCount: Int { dynamicTypeSize.isAccessibilitySize ? 1 : 2 }
+
+    private struct TileSlot: LayoutValueKey {
+        static let defaultValue = 0
+    }
+
+    // Keep all seven views mounted in saved order throughout the system drag.
+    // Only their placement changes. Each row fits its tallest localized label.
+    private struct TileGrid: Layout {
+        static let rowGap: CGFloat = 11
+        let columns: Int
+
+        private func arrange(width: CGFloat, subviews: Subviews, origin: CGPoint?) -> CGFloat {
+            let gap: CGFloat = 10
+            let cellWidth = max(1, (width - CGFloat(columns - 1) * gap) / CGFloat(columns))
+            let proposal = ProposedViewSize(width: cellWidth, height: nil)
+            let ordered = subviews.sorted { $0[TileSlot.self] < $1[TileSlot.self] }
+            var y: CGFloat = 0
+            var rowHeight: CGFloat = 0
+            for (index, tile) in ordered.enumerated() {
+                let column = index % columns
+                if column == 0 && index > 0 {
+                    y += rowHeight + Self.rowGap
+                    rowHeight = 0
+                }
+                rowHeight = max(rowHeight, tile.sizeThatFits(proposal).height)
+                if let origin {
+                    let x = CGFloat(column) * (cellWidth + gap)
+                    tile.place(at: CGPoint(x: origin.x + x, y: origin.y + y),
+                               anchor: .topLeading, proposal: proposal)
+                }
+            }
+            return y + rowHeight
+        }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let width = proposal.width ?? 560
+            return CGSize(width: width, height: arrange(width: width, subviews: subviews, origin: nil))
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            _ = arrange(width: bounds.width, subviews: subviews, origin: bounds.origin)
+        }
     }
 
     var body: some View {
@@ -158,8 +192,9 @@ struct ContentView: View {
                         // 邀请评价卡：紧跟表头下边（构建 125，同步 app-review-kit 标准模板）
                         ReviewCardView()
 
-                        LazyVGrid(columns: columns, spacing: 11) {
-                            ForEach(Array((preview ?? homeOrder).enumerated()), id: \.element) { index, item in
+                        TileGrid(columns: columnCount) {
+                            ForEach(homeOrder, id: \.self) { item in
+                                let index = (preview ?? homeOrder).firstIndex(of: item) ?? 0
                                 homeTile(item)
                                     .background {
                                         GeometryReader { tile in
@@ -191,7 +226,9 @@ struct ContentView: View {
                                         return provider
                                     } preview: {
                                         homeTile(item).frame(width: slots[index]?.width)
+                                            .scaleEffect(0.78)
                                     }
+                                    .layoutValue(key: TileSlot.self, value: index)
                             }
                         }
                         .coordinateSpace(name: "homeGrid")
@@ -199,8 +236,7 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                         .onDrop(of: ["app.universalruler.home-module"], delegate: GridDrop(
                             source: $dragging, preview: $preview, saved: $savedOrder,
-                            original: homeOrder, slots: slots, columns: columns.count,
-                            rtl: direction == .rightToLeft
+                            original: homeOrder, slots: slots, columns: columnCount
                         ))
                     }
                     .frame(width: max(1, min(geometry.size.width - 24, 560)))
