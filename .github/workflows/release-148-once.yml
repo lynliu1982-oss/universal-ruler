@@ -30,7 +30,7 @@ on:
 
 jobs:
   build-ios:
-    if: github.event.head_commit.message == 'Retry Build 148 with Metal toolchain'
+    if: github.event.head_commit.message == 'Release Build 148 after shader fix'
     # Xcode version selection: same verified approach as the shared workflow —
     # Use standard macOS 26 Intel capacity while ARM64 hosted runners are congested.
     # The "Show Xcode version" step below prints the exact version used so
