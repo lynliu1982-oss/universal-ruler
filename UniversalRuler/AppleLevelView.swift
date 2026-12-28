@@ -149,12 +149,12 @@ struct AppleLevelView: View {
         let gain = 3 + 3 * blend * blend * (3 - 2 * blend)
         let travel = level.isLevel ? 0 : min(size.height / 2 - radius - 12,
                                              CGFloat(sin(level.angle * .pi / 180)) * radius * gain)
-        let offset = SIMD2<Float>(Float(x / magnitude * travel), Float(y / magnitude * travel))
+        let offset = CGPoint(x: x / magnitude * travel, y: y / magnitude * travel)
         // Only the scene is refracted. Keep navigation and sensor warnings clear.
         return scene(size: size)
             .drawingGroup(opaque: true)
             .layerEffect(ShaderLibrary.levelGlass(
-                .float2(SIMD2<Float>(Float(size.width), Float(size.height))),
+                .float2(size),
                 .float2(offset), .float(Float(radius))),
                 maxSampleOffset: CGSize(width: radius + 3, height: radius + 3))
     }
