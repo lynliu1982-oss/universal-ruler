@@ -113,32 +113,32 @@ struct ContentView: View {
         switch item {
         case .ar:
             tool("AR Ruler", detail: "Measure with your camera") {
-                ARToolPreview()
+                Image("HomeSofa").resizable().scaledToFit()
             } destination: {
                 ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
             }
         case .phone:
-            tool("Screen Ruler", detail: "Read the on-screen scale", image: "PhoneRuler") {
+            tool("Screen Ruler", detail: "Read the on-screen scale", image: "HomeScreen") {
                 RulerView()
             }
         case .protractor:
-            tool("Protractor", detail: "Measure angles", image: "AngleTool") {
+            tool("Protractor", detail: "Measure angles", image: "HomeAngle") {
                 ARMeasureView(mode: .angle).toolbar(.visible, for: .navigationBar)
             }
         case .laser:
-            tool("Laser Distance", detail: "Measure distance to a target", image: "LaserTool") {
+            tool("Laser Distance", detail: "Measure distance to a target", image: "HomeLaser") {
                 ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar)
             }
         case .height:
-            tool("Measure Height", detail: "Measure with LiDAR", image: "HeightStadiometer") {
+            tool("Measure Height", detail: "Measure with LiDAR", image: "HomeHeight") {
                 HeightMeasureView().toolbar(.visible, for: .navigationBar)
             }
         case .object:
-            tool("测物体", detail: "地面四点拉长宽高", image: "ObjectChair") {
+            tool("测物体", detail: "地面四点拉长宽高", image: "HomeChair") {
                 ObjectMeasureView().toolbar(.visible, for: .navigationBar)
             }
         case .level:
-            tool("水平仪", detail: "测量平面的水平仪", image: "LevelTool") {
+            tool("水平仪", detail: "测量平面的水平仪", image: "HomeLevel") {
                 AppleLevelView().toolbar(.visible, for: .navigationBar)
             }
         }
@@ -275,7 +275,8 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Image("TapeMeasureLogo")
                 .resizable().scaledToFit()
-                .frame(width: 58, height: 58)
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityHidden(true)
             // 表头字号稍微收小，英文名保证单行放得下（构建 139）。
             Text("Universal Ruler")
@@ -330,8 +331,9 @@ struct ContentView: View {
             VStack(spacing: 7) {
                 artwork()
                     .frame(maxWidth: .infinity)
-                    .frame(height: 114)
-                    .padding(.horizontal, 8)
+                    .frame(height: 122)
+                    .shadow(color: .black.opacity(0.12), radius: 4, y: 4)
+                    .padding(.horizontal, 2)
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.title3.bold())
@@ -339,15 +341,15 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                 Text(detail)
                     .font(.footnote)
-                    .foregroundStyle(ink.opacity(0.86))
+                    .foregroundStyle(ink.opacity(0.74))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
             .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 191)
-            .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 22, style: .continuous)))
-            .contentShape(RoundedRectangle(cornerRadius: 22))
+            .frame(maxWidth: .infinity, minHeight: 204)
+            .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 32, style: .continuous)))
+            .contentShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
@@ -367,7 +369,7 @@ private struct HomeToolGlass<S: InsettableShape>: ViewModifier {
         if #available(iOS 26.0, *) {
             content
                 .glassEffect(
-                    .regular.tint(Color(white: 0.72).opacity(colorScheme == .dark ? 0.18 : 0.24)).interactive(),
+                    .regular.tint(Color(white: 0.90).opacity(colorScheme == .dark ? 0.13 : 0.29)).interactive(),
                     in: shape
                 )
         } else {
@@ -400,60 +402,6 @@ private struct HomeToolGlass<S: InsettableShape>: ViewModifier {
                         .shadow(color: .black.opacity(colorScheme == .dark ? 0.14 : 0.07), radius: 7, x: 0, y: 3)
                 }
         }
-    }
-}
-
-private struct ARToolPreview: View {
-    var body: some View {
-        Color.clear
-            .aspectRatio(3.0 / 2.0, contentMode: .fit)
-            .overlay {
-                GeometryReader { proxy in
-                    // The phone and cube sit below and slightly right of center in the 2:1 clip.
-                    let height = proxy.size.height * 1.2
-                    ARHomeAnimation()
-                        .frame(width: height * 2, height: height)
-                        .position(x: proxy.size.width * 0.44, y: proxy.size.height * 0.40)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .allowsHitTesting(false)
-    }
-}
-
-private struct ARHomeAnimation: UIViewRepresentable {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-
-    final class PlayerSurface: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-        var looper: AVPlayerLooper?
-        let queue = AVQueuePlayer()
-    }
-
-    func makeUIView(context: Context) -> PlayerSurface {
-        let view = PlayerSurface()
-        view.isUserInteractionEnabled = false
-        view.backgroundColor = UIColor(red: 0.94, green: 0.95, blue: 0.9, alpha: 1)
-        view.playerLayer.player = view.queue
-        view.playerLayer.videoGravity = .resizeAspectFill
-        if let url = Bundle.main.url(forResource: "ARPreview", withExtension: "mp4") {
-            view.queue.isMuted = true
-            view.looper = AVPlayerLooper(player: view.queue, templateItem: AVPlayerItem(url: url))
-        }
-        return view
-    }
-
-    func updateUIView(_ view: PlayerSurface, context: Context) {
-        if scenePhase == .active && !reduceMotion { view.queue.play() }
-        else { view.queue.pause() }
-    }
-
-    static func dismantleUIView(_ view: PlayerSurface, coordinator: ()) {
-        view.queue.pause()
-        view.looper?.disableLooping()
-        view.queue.removeAllItems()
     }
 }
 
