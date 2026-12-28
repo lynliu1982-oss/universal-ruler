@@ -585,11 +585,18 @@ private struct HeightMeasureView: View {
                         if result != nil {
                             Button(action: saveSnapshot) {
                                 ZStack {
-                                    Circle().fill(.ultraThinMaterial)
-                                    if isSavingPhoto { ProgressView() }
-                                    else { Image(systemName: "square.and.arrow.down").font(.title2).foregroundStyle(.white) }
+                                    if #available(iOS 26.0, *) {
+                                        Circle()
+                                            .fill(.white.opacity(0.32))
+                                            .glassEffect(.regular.tint(.white.opacity(0.56)).interactive(), in: Circle())
+                                    } else {
+                                        Circle().fill(.white)
+                                    }
+                                    if isSavingPhoto { ProgressView().tint(.black) }
                                 }
-                                .frame(width: 52, height: 52)
+                                .frame(width: 56, height: 56)
+                                .overlay(Circle().stroke(Color(.systemGray3), lineWidth: 3))
+                                .contentShape(Circle())
                             }
                             .buttonStyle(.plain).disabled(isSavingPhoto).accessibilityLabel(Text("Save"))
                         }
