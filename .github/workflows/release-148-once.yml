@@ -30,7 +30,7 @@ on:
 
 jobs:
   build-ios:
-    if: github.event.head_commit.message == 'Publish Build 148 once'
+    if: github.event.head_commit.message == 'Retry Build 148 with Metal toolchain'
     # Xcode version selection: same verified approach as the shared workflow —
     # Use standard macOS 26 Intel capacity while ARM64 hosted runners are congested.
     # The "Show Xcode version" step below prints the exact version used so
@@ -47,6 +47,14 @@ jobs:
           xcode-select -p
           xcodebuild -version
           swift --version
+
+      - name: Prepare Metal compiler
+        run: |
+          set -euo pipefail
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
 
       - name: Install signing certificate
         env:
