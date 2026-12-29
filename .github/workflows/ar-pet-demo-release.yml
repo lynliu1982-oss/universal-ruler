@@ -12,6 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release-ar-pet:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-26-intel
     timeout-minutes: 35
     steps:
@@ -213,3 +214,94 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/arpet.keychain-db" || true
           rm -f "$RUNNER_TEMP/arpet.p12" "$RUNNER_TEMP/arpet.mobileprovision" "$RUNNER_TEMP/arpet-profile.plist"
+
+  verify-ar-pet-testflight:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Prepare verification environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/arpet-check"
+          "$RUNNER_TEMP/arpet-check/bin/pip" install --quiet PyJWT cryptography
+      - name: Confirm AR Pet Demo build, group and invitation
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/arpet-check/bin/python" <<'PY'
+          import json, os, time, urllib.request, urllib.parse, urllib.error, jwt
+          app="6853530084"
+          group="0bae461e-218e-4f56-adb3-c62875a11941"
+          def api(method,path,body=None):
+              now=int(time.time())
+              token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"],"typ":"JWT"})
+              req=urllib.request.Request("https://api.appstoreconnect.apple.com/v1/"+path,data=json.dumps(body).encode() if body is not None else None,method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      raw=r.read()
+                      return r.status,json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as e:
+                  try: code=json.loads(e.read())["errors"][0]["code"]
+                  except Exception: code="UNKNOWN"
+                  print(method,path.split("?")[0],"HTTP",e.code,code,flush=True)
+                  return e.code,{}
+          _,data=api("GET","apps/"+app+"/builds?limit=50")
+          items=[b for b in data.get("data",[]) if b["attributes"]["version"]=="1"]
+          assert len(items)==1,"Build 1 not found or ambiguous"
+          b=items[0]
+          bid=b["id"]
+          assert b["attributes"]["processingState"]=="VALID","Build not VALID"
+          assert not b["attributes"]["expired"],"Build expired"
+          print("Confirmed AR Pet Demo build 1 is VALID and not expired",flush=True)
+          status,detail=api("GET","builds/"+bid+"/buildBetaDetail")
+          if status==200:
+              state=detail.get("data",{}).get("attributes",{}).get("internalBuildState")
+              print("Internal build state:",state,flush=True)
+          _,groups=api("GET","apps/"+app+"/betaGroups?limit=100")
+          match=[g for g in groups.get("data",[]) if g["id"]==group]
+          if not match:
+              _,data=api("GET","betaGroups/"+group)
+              if data.get("data",{}).get("id")==group: match=[data["data"]]
+          if match:
+              assert match[0]["attributes"]["isInternalGroup"],"Expected internal group"
+              print("Verified designated internal group; auto all builds:",match[0]["attributes"].get("hasAccessToAllBuilds"),flush=True)
+          status,assigned=api("GET","betaGroups/"+group+"/builds?limit=100")
+          if status!=200:
+              status,assigned=api("GET","betaGroups/"+group+"/relationships/builds?limit=100")
+          linked=bid in {x["id"] for x in assigned.get("data",[])}
+          if not linked:
+              status,_=api("POST","betaGroups/"+group+"/relationships/builds",{"data":[{"type":"builds","id":bid}]})
+              if status in (200,204):
+                  print("App Store Connect accepted internal group assignment",flush=True)
+                  linked=True
+              elif status==409:
+                  status,assigned=api("GET","betaGroups/"+group+"/relationships/builds?limit=100")
+                  linked=bid in {x["id"] for x in assigned.get("data",[])}
+              if not linked and match and match[0]["attributes"].get("hasAccessToAllBuilds"):
+                  print("Group has access to all builds; explicit build relationship unavailable",flush=True)
+                  linked=True
+          assert linked,"Could not verify internal group assignment"
+          print("Confirmed internal group can access build 1",flush=True)
+          status,testers=api("GET","betaGroups/"+group+"/betaTesters?limit=100")
+          if status!=200:
+              raise SystemExit("Tester verification endpoint unavailable")
+          members=testers.get("data",[])
+          if len(members)!=1:
+              raise SystemExit("Expected exactly the one user approved for this internal group; no invitation sent")
+          tester=members[0]
+          attrs=tester.get("attributes",{})
+          state=attrs.get("state")
+          print("Verified unique internal tester; state:",state,flush=True)
+          if state in ("INVITED","ACCEPTED","INSTALLED"):
+              print("Tester already invited or active; no duplicate invitation",flush=True)
+          elif state in ("NOT_INVITED","NOTIFIED","NO_BUILDS_AVAILABLE",""):
+              rc,_=api("POST","betaTesterInvitations",{"data":{"type":"betaTesterInvitations","relationships":{"app":{"data":{"type":"apps","id":app}},"betaTester":{"data":{"type":"betaTesters","id":tester["id"]}}}}})
+              if rc not in (200,201,204): raise SystemExit("Apple did not confirm invitation request")
+              print("Apple accepted email invitation request for the designated tester",flush=True)
+          else:
+              print("Invitation state unavailable or unexpected; do not send duplicate without checking",flush=True)
+              raise SystemExit("Unable to confirm invitation state")
+          PY
