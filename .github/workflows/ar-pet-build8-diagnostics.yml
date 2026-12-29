@@ -1,0 +1,63 @@
+name: AR Pet Build 8 diagnostics (read-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ar-pet-build8-diagnostics.yml
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read only AR Pet Build 8 status
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/arpet-status"
+          "$RUNNER_TEMP/arpet-status/bin/pip" install --quiet PyJWT cryptography
+          "$RUNNER_TEMP/arpet-status/bin/python" <<'PY'
+          import json,os,time,urllib.request,urllib.parse,urllib.error,jwt
+          app="6853530084"
+          group="0bae461e-218e-4f56-adb3-c62875a11941"
+          def get(path,params=None):
+              now=int(time.time())
+              token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"],"typ":"JWT"})
+              req=urllib.request.Request("https://api.appstoreconnect.apple.com/v1/"+path+("?" + urllib.parse.urlencode(params) if params else ""),headers={"Authorization":"Bearer "+token})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      print("GET",path,"HTTP",r.status,flush=True)
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  try: code=json.loads(e.read())["errors"][0]["code"]
+                  except Exception: code="UNKNOWN"
+                  print("GET",path,"HTTP",e.code,code,flush=True)
+                  return {}
+          app_data=get("apps/"+app,{"fields[apps]":"name,bundleId"})
+          attrs=app_data.get("data",{}).get("attributes",{})
+          print("App:",attrs.get("name"),attrs.get("bundleId"),flush=True)
+          uploads=get("apps/"+app+"/buildUploads",{"limit":100,"fields[buildUploads]":"cfBundleShortVersionString,cfBundleVersion,createdDate,uploadedDate,state,platform"})
+          for b in uploads.get("data",[]):
+              x=b.get("attributes",{})
+              if x.get("cfBundleVersion")=="8":
+                  print("BUILD 8 UPLOAD:",json.dumps(x,ensure_ascii=False),flush=True)
+              else:
+                  print("Other upload:",x.get("cfBundleVersion"),x.get("createdDate"),flush=True)
+          if not any(b.get("attributes",{}).get("cfBundleVersion")=="8" for b in uploads.get("data",[])):
+              print("Build 8 not returned by buildUploads",flush=True)
+          results=get("builds",{"filter[app]":app,"filter[version]":"8","limit":100})
+          print("Exact build 8 count:",len(results.get("data",[])),flush=True)
+          for b in results.get("data",[]):
+              bid=b["id"];x=b.get("attributes",{})
+              print("Build 8:",x.get("processingState"),"expired:",x.get("expired"),"uploaded:",x.get("uploadedDate"),flush=True)
+              detail=get("builds/"+bid+"/buildBetaDetail")
+              print("Internal state:",detail.get("data",{}).get("attributes",{}).get("internalBuildState"),flush=True)
+              membership=get("betaGroups/"+group+"/builds",{"limit":100})
+              if not membership: membership=get("betaGroups/"+group+"/relationships/builds",{"limit":100})
+              print("Assigned:",bid in {v["id"] for v in membership.get("data",[])},flush=True)
+          PY
