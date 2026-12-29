@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.head_commit.message == 'Check Ruler 151 processing only'
+    if: github.event.head_commit.message == 'Read the delivery status for Ruler 151'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -53,7 +53,18 @@ jobs:
                       time.sleep(5)
               return None
           
-          for version in ["150", "151"]:
+          uploads = safe_get(f"/v1/apps/{APP_ID}/buildUploads?limit=50") or {}
+          for b in uploads.get("data",[]):
+              a = b["attributes"]
+              if str(a.get("cfBundleVersion")) not in ["149","150","151","152"]: continue
+              state = a.get("state") or {}
+              print("Ruler",a.get("cfBundleVersion"),"upload",a.get("uploadedDate"),"created",a.get("createdDate"), "status",state.get("state") if isinstance(state,dict) else str(state))
+              if isinstance(state,dict):
+                  for err in (state.get("errors") or []):
+                      print("Ruler 151 upload error",err.get("code"),str(err.get("description",""))[:250])
+          recent = safe_get(f"/v1/apps/{APP_ID}/builds?limit=50") or {}
+          print("Ruler 151 newest builds",[(x["attributes"]["version"],x["attributes"]["processingState"]) for x in recent.get("data",[])[:4]])
+          for version in ["151"]:
               result = safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]={version}&limit=5")
               if not result or not result.get("data"):
                   print("Ruler",version,"no matching build")
