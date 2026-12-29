@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release-ar-pet:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 35
     steps:
       - name: Checkout only the reviewed AR Pet Demo revision
