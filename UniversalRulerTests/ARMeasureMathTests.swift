@@ -1057,32 +1057,99 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertFalse(model.isChainActive)
     }
 
-    func testAnchorSlotsAndApplyCorrection() {
-        // 构建 36：已放的点都有锚点槽位；ARKit 修正锚点位置后
-        // 回填，线段长度与待定点跟着修正。
-        let model = makeBuild31Model(mode: .length)
+    func testLengthRetainsRootAndIgnoresIndependentEndpointWrites() throws {
+        let model = makeBuild31Model()
+        model.viewSize = CGSize(width: 400, height: 800)
+        placePoints(model, [ArPoint(0, 0, -1)])
+        let id = try XCTUnwrap(model.lengthPins.pending)
+        var frame = matrix_identity_float4x4
+        frame.columns.3 = SIMD4<Float>(0.01, 0, -1, 1)
+        XCTAssertTrue(model.syncLengthPoses([id: frame], time: 1))
+        XCTAssertEqual(model.pendingPoint?.x ?? 0, 0.01, accuracy: 0.0001)
+        placePoints(model, [ArPoint(0.31, 0, -1)])
+        let line = try XCTUnwrap(model.segments.first)
+        XCTAssertEqual(model.lengthPins.ends[line.id]?.from, id)
+        XCTAssertEqual(model.lengthPins.roots.count, 1)
+        XCTAssertTrue(model.anchorSlots.isEmpty)
+        XCTAssertEqual(line.meters, 0.30, accuracy: 0.0001)
+        model.applyAnchorPosition(key: "seg-\(line.id)-to", position: ArPoint(0.41, 0, -1))
+        XCTAssertEqual(model.segments[0].to, line.to)
+        frame.columns.3.x += 0.006
+        XCTAssertTrue(model.syncLengthPoses([id: frame], time: 1.05))
+        XCTAssertEqual(model.segments[0].from.x, 0.016, accuracy: 0.00001)
+        XCTAssertEqual(model.segments[0].to.x, 0.316, accuracy: 0.00001)
+        XCTAssertEqual(model.totalMeters, line.meters)
+    }
+
+    func testLengthSnapSharesRigidFrameThroughRotationAndUndo() throws {
+        let (model, b) = makeEndpointSnapModel()
+        let original = try XCTUnwrap(model.segments.first)
+        let id = try XCTUnwrap(model.lengthPins.ends[original.id]?.from)
+        resolveNearEndpoint(model, b, CGPoint(x: 207, y: 400))
+        model.placePoint()
+        XCTAssertEqual(model.lengthPins.pending, model.lengthPins.ends[original.id]?.to)
+        placePoints(model, [ArPoint(0.3, 0.4, -1)])
+        XCTAssertEqual(model.lengthPins.roots.count, 1)
+        let frozen = model.totalMeters
+        var rotation = simd_float4x4(simd_quatf(angle: .pi / 2, axis: ArPoint(0, 0, 1)))
+        rotation.columns.3 = SIMD4<Float>(0.2, 0, -1, 1)
+        for i in 0..<5 {
+            XCTAssertFalse(model.syncLengthPoses([id: rotation], time: 2 + Double(i) * 0.02))
+        }
+        XCTAssertTrue(model.syncLengthPoses([id: rotation], time: 2.12))
+        XCTAssertEqual(model.segments[0].to, model.segments[1].from)
+        XCTAssertEqual(model.segments[1].to.x, -0.2, accuracy: 0.0001)
+        XCTAssertEqual(model.segments[1].to.y, 0.3, accuracy: 0.0001)
+        XCTAssertEqual(model.totalMeters, frozen)
+        model.undo()
+        XCTAssertEqual(model.lengthPins.pins.count, 2)
+        model.clearAll()
+        XCTAssertTrue(model.lengthPins.roots.isEmpty)
+    }
+
+    func testLossJumpAndUndoCannotMoveOrResurrectPin() throws {
+        let model = makeBuild31Model()
+        model.viewSize = CGSize(width: 400, height: 800)
+        let point = ArPoint(0, 0, -1)
+        placePoints(model, [point])
+        let id = try XCTUnwrap(model.lengthPins.pending)
+        var pose = try XCTUnwrap(model.lengthPins.roots[id]?.accepted)
+        pose.columns.3.x = 0.2
+        XCTAssertFalse(model.syncLengthPoses([id: pose], time: 1))
+        XCTAssertEqual(model.pendingPoint, point)
+        XCTAssertFalse(model.syncLengthPoses([:], time: 1.02))
+        XCTAssertNil(model.reticle)
+        model.placePoint()
+        XCTAssertTrue(model.segments.isEmpty)
+        pose.columns.3.x = 0
+        for i in 0...6 { _ = model.syncLengthPoses([id: pose], time: 1.1 + Double(i) * 0.02) }
+        model.undo()
+        placePoints(model, [ArPoint(0.5, 0, -1)])
+        XCTAssertNotEqual(model.lengthPins.pending, id)
+        XCTAssertFalse(model.syncLengthPoses([id: pose], time: 1.3))
+        XCTAssertEqual(model.pendingPoint, ArPoint(0.5, 0, -1))
+    }
+
+    func testMalformedPoseAndDuplicateFramesCannotAuthorizeJump() {
+        var lock = RulerPose(at: .zero)
+        var transform = matrix_identity_float4x4
+        transform.columns.0.x = 2
+        XCTAssertFalse(lock.observe(transform, time: 0))
+        transform.columns.0.x = 1
+        transform.columns.3.x = .nan
+        XCTAssertFalse(lock.observe(transform, time: 0.01))
+        transform.columns.3.x = 0.15
+        for _ in 0..<8 { XCTAssertFalse(lock.observe(transform, time: 0.05)) }
+        XCTAssertEqual(lock.accepted.columns.3.x, 0)
+    }
+
+    func testAngleSlotsStillUseAngleCorrectionOnly() {
+        let model = makeBuild31Model(mode: .angle)
         model.viewSize = CGSize(width: 400, height: 800)
         placePoints(model, [ArPoint(0, 0, -1)])
         XCTAssertEqual(model.anchorSlots.map(\.key), ["pending"])
         model.applyAnchorPosition(key: "pending", position: ArPoint(0.01, 0, -1))
         XCTAssertEqual(model.pendingPoint?.x ?? 0, 0.01, accuracy: 0.0001)
-
-        placePoints(model, [ArPoint(0.31, 0, -1)])
-        XCTAssertEqual(model.segments.count, 1)
-        XCTAssertEqual(model.segments[0].meters, 0.30, accuracy: 0.0001)
-        XCTAssertEqual(
-            Set(model.anchorSlots.map(\.key)),
-            ["seg-\(model.segments[0].id)-from", "seg-\(model.segments[0].id)-to"]
-        )
-        model.applyAnchorPosition(
-            key: "seg-\(model.segments[0].id)-to", position: ArPoint(0.41, 0, -1)
-        )
-        XCTAssertEqual(model.segments[0].meters, 0.40, accuracy: 0.0001)
-        // 不存在的 key 不崩、不改状态。
-        model.applyAnchorPosition(key: "seg-999-to", position: ArPoint(9, 9, 9))
-        model.applyAnchorPosition(key: "pending", position: ArPoint(9, 9, 9))
-        XCTAssertEqual(model.segments[0].meters, 0.40, accuracy: 0.0001)
-        XCTAssertNil(model.pendingPoint)
     }
 
     func testAmbiguousEdgeRejectsBackground() {
@@ -1094,7 +1161,7 @@ final class ARMeasureMathTests: XCTestCase {
                                            sameContrast: nil, otherContrast: nil))
     }
 
-    func testMissingCenterDepthUsesNativePlaneOnLiDAR() {
+    func testMissingCenterRequiresConsistentNeighborhoodBeforeUsingPlane() {
         let model = makeBuild31Model(mode: .length)
         model.viewSize = CGSize(width: 400, height: 800)
         let floorPoint = ArPoint(0, 0, -1.4)
@@ -1105,17 +1172,46 @@ final class ARMeasureMathTests: XCTestCase {
             planeTransform: matrix_identity_float4x4
         )
         model.setDepthSupported(true)
-        for _ in 0..<5 {
+        func sample(_ evidence: RulerEvidence) {
             model.resolveReticle(
                 depthPoint: nil, depthZ: 1.4, depthNormal: nil,
                 geometryHits: [floorHit], estimatedHits: [],
                 cameraPosition: ArPoint(0, 1, 0), cameraTransform: matrix_identity_float4x4,
-                project: { _ in CGPoint(x: 200, y: 400) }
+                evidence: evidence, project: { _ in CGPoint(x: 200, y: 400) }
             )
         }
+        sample(.ambiguous)
+        XCTAssertNil(model.reticle)
+        sample(.missingCenter(near: 0.75, far: 1.4))
+        XCTAssertNil(model.reticle)
+        sample(.missingCenter(near: 0.74, far: 0.76))
+        XCTAssertNil(model.reticle)
+        sample(.missingCenter(near: 1.39, far: 1.41))
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+        for _ in 0..<3 { sample(.missingCenter(near: 1.39, far: 1.41)) }
         XCTAssertEqual(model.reticle?.source, .plane)
         model.placePoint()
         XCTAssertEqual(model.pendingPoint, floorPoint)
+    }
+
+    func testStaleFrameAndOffRayProjectionCannotConfirmLength() {
+        let model = makeBuild31Model()
+        model.viewSize = CGSize(width: 400, height: 800)
+        func aim(_ age: Double, _ offset: CGFloat) {
+            model.resolveReticle(depthPoint: ArPoint(0, 0, -1), depthZ: 1, depthNormal: nil,
+                                  geometryHits: [], estimatedHits: [], cameraPosition: .zero,
+                                  cameraTransform: matrix_identity_float4x4,
+                                  frameTime: ProcessInfo.processInfo.systemUptime - age,
+                                  project: { _ in CGPoint(x: 200 + offset, y: 400) })
+            model.placePoint()
+        }
+        aim(0.5, 0)
+        XCTAssertNil(model.pendingPoint)
+        aim(0, 8)
+        XCTAssertNil(model.pendingPoint)
+        aim(0, 0)
+        XCTAssertEqual(model.pendingPoint, ArPoint(0,0,-1))
     }
 
     func testDepthPointProjectingOffReticleFallsBackToPlane() {

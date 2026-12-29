@@ -1,5 +1,6 @@
 import ARKit
 import CoreMotion
+import OSLog
 import CoreVideo
 import Photos
 import RealityKit
@@ -282,6 +283,9 @@ private struct ARViewContainer: UIViewRepresentable {
     func makeCoordinator() -> ARCoordinator {
         let coordinator = ARCoordinator(model: model)
         model.capturePhotoHandler = { [weak coordinator] in coordinator?.capturePhoto() }
+        if model.mode == .length {
+            model.pinsChanged = { [weak coordinator] in coordinator?.syncPinMembership() }
+        }
         return coordinator
     }
 
@@ -289,7 +293,8 @@ private struct ARViewContainer: UIViewRepresentable {
         let arView = ARView(frame: .zero)
         arView.automaticallyConfigureSession = false
 
-        let (configuration, depthSupported) = makeARLengthConfiguration(includeSmoothedDepth: model.mode == .length)
+        // Manual length uses the captured frame's depth, not a temporal blend across an edge.
+        let (configuration, depthSupported) = makeARLengthConfiguration(includeSmoothedDepth: false)
         model.setDepthSupported(depthSupported)
 
         context.coordinator.arView = arView
@@ -303,6 +308,8 @@ private struct ARViewContainer: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: ARView, coordinator: ARCoordinator) {
         coordinator.model.capturePhotoHandler = nil
+        coordinator.model.pinsChanged = nil
+        coordinator.model.suspendLengthTracking()
         uiView.session.delegate = nil
         uiView.session.pause()
     }
@@ -311,7 +318,7 @@ private struct ARViewContainer: UIViewRepresentable {
 private func checkedReticleSurface(
     data: ARDepthData, image: CVPixelBuffer, pixel: CGPoint, center: Float,
     intrinsics: simd_float3x3, transform: simd_float4x4
-) -> (depth: Float, normal: ArPoint?)? {
+) -> (depth: Float, normal: ArPoint?, edge: Bool)? {
     let map = data.depthMap
     let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
     guard let confidence = data.confidenceMap,
@@ -384,19 +391,81 @@ private func checkedReticleSurface(
     }
     guard count >= 10, simd_determinant(matrix) > 0.01 else {
         if split { return nil }
-        return (center, nil)
+        return (center, nil, false)
     }
     let fit = matrix.inverse * rhs
     let z = 1 / fit.z
     guard z.isFinite, abs(z-center) <= 0.025 else {
         if split { return nil }
-        return (center, nil)
+        return (center, nil, false)
     }
     let c = fit.z - fit.x * Float(pixel.x) - fit.y * Float(pixel.y)
     let n = intrinsics.transpose * SIMD3<Float>(fit.x, fit.y, c)
     let world = transform * SIMD4<Float>(-n.x, n.y, n.z, 0)
     let normal = simd_normalize(SIMD3<Float>(world.x, world.y, world.z))
-    return (split ? z : center, normal)
+    return (split ? z : center, normal, split)
+}
+
+// One immutable camera snapshot for rays, reticle, line clipping, dots and labels.
+// This value lives only for the duration of the delegate callback.
+struct RulerProjection {
+    let camera: ARCamera
+    let orientation: UIInterfaceOrientation
+    let size: CGSize
+
+    func project(_ world: ArPoint) -> CGPoint? {
+        guard forwardDepth(world, cameraTransform: camera.transform) > 0 else { return nil }
+        let p = camera.projectPoint(world, orientation: orientation, viewportSize: size)
+        return p.x.isFinite && p.y.isFinite ? p : nil
+    }
+
+    func ray(_ target: CGPoint, display: CGAffineTransform) -> (ArPoint, ArPoint)? {
+        let image = camera.imageResolution
+        guard let pixel = reticleDepthPixel(screenPoint: target, viewportSize: size,
+                                            displayTransform: display, depthSize: image) else { return nil }
+        let c = camera.transform.columns.3
+        let origin = ArPoint(c.x, c.y, c.z)
+        let aim = unprojectDepthPoint(pixelX: Float(pixel.x), pixelY: Float(pixel.y),
+                                      depth: 1, intrinsics: camera.intrinsics, cameraTransform: camera.transform)
+        return (origin, (aim - origin).normalized)
+    }
+}
+
+private func manualLengthDepth(frame: ARFrame, target: CGPoint, size: CGSize,
+                               display: CGAffineTransform, lidar: Bool)
+    -> (point: ArPoint?, depth: Float?, normal: ArPoint?, evidence: RulerEvidence) {
+    guard lidar else { return (nil, nil, nil, .plain) }
+    guard let data = frame.sceneDepth else { return (nil, nil, nil, .ambiguous) }
+    let map = data.depthMap
+    let dimensions = CGSize(width: CVPixelBufferGetWidth(map), height: CVPixelBufferGetHeight(map))
+    guard let pixel = reticleDepthPixel(screenPoint: target, viewportSize: size,
+                                        displayTransform: display, depthSize: dimensions) else {
+        return (nil, nil, nil, .ambiguous)
+    }
+    let x = Int(pixel.x.rounded()), y = Int(pixel.y.rounded())
+    guard let center = depthSample(x: x, y: y, depthData: data) else {
+        // Never promote a lone floor ray behind a missing foreground sample.
+        var nearby: [Float] = []
+        for dy in -2...2 {
+            for dx in -2...2 where dx != 0 || dy != 0 {
+                if let z = depthValue(atPixelX: x + dx, y: y + dy, depthMap: map) {
+                    nearby.append(z)
+                }
+            }
+        }
+        guard nearby.count >= 6 else { return (nil, nil, nil, .ambiguous) }
+        return (nil, nil, nil, .missingCenter(near: nearby.min(), far: nearby.max()))
+    }
+    let camera = frame.camera
+    let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
+                                  imageSize: camera.imageResolution, depthSize: dimensions)
+    guard let fit = checkedReticleSurface(data: data, image: frame.capturedImage, pixel: pixel,
+                                          center: center, intrinsics: k, transform: camera.transform) else {
+        return (nil, center, nil, .ambiguous)
+    }
+    let point = unprojectDepthPoint(pixelX: Float(pixel.x), pixelY: Float(pixel.y),
+                                   depth: fit.depth, intrinsics: k, cameraTransform: camera.transform)
+    return (point, fit.depth, fit.normal, fit.edge ? .edge : .plain)
 }
 
 // MARK: - AR 会话协调器：每帧管线 + RealityKit 实体同步
@@ -410,9 +479,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// 拍照存相册进行中（含权限弹窗等待），防止连点重复提交（构建 120）。
     private var isSavingPhoto = false
 
-    /// 已放点位的 ARAnchor（构建 36）：key 与 model.anchorSlots 对应，
-    /// 把点钉在真实表面上，ARKit 修正世界坐标时点跟着修正、不滑。
-    private var pointAnchors: [String: ARAnchor] = [:]
+    // The stored instance is for removal only. Live poses come exclusively from frame.anchors.
+    private var rulerAnchors: [UUID: ARAnchor] = [:]
+    private var pointAnchors: [String: ARAnchor] = [:]  // protractor
+    private var missingSince: TimeInterval?
+    private var lastDiagnostic: TimeInterval = 0
+    private let diagnostics = Logger(subsystem: "com.lennywang1331.universalruler", category: "ARLength")
 
     // 自动识别（矩形）：Vision 在后台队列跑，结果带时间戳存下来，
     // 每帧只取新鲜的（0.5 秒内）做准星包含判定 + 停留计时。
@@ -437,6 +509,11 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         let camera = frame.camera
         guard case .normal = camera.trackingState else {
+            if model.mode == .length {
+                model.suspendLengthTracking()
+                rootAnchor?.isEnabled = false
+                return
+            }
             model.clearReticle()
             updateLabelOverlays(arView: arView)
             updateProtractorDiscs(arView: arView)
@@ -449,20 +526,27 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         // Use the same viewport point for the LiDAR sample and the raycast.
         let orientation = arView.window?.windowScene?.interfaceOrientation ?? .portrait
         let displayTransform = frame.displayTransform(for: orientation, viewportSize: viewSize)
+        let projection = model.mode == .length
+            ? RulerProjection(camera: camera, orientation: orientation, size: viewSize) : nil
+        if let projection {
+            guard syncPointAnchors(frame: frame, projection: projection) else {
+                rootAnchor?.isEnabled = false
+                return
+            }
+            rootAnchor?.isEnabled = true
+        }
+        var evidence: RulerEvidence = .plain
         var depthPoint: ArPoint?
         var depthZ: Float?
 
         var depthNormal: ArPoint?
         if model.mode == .length {
-            // ARKit raycasts are primary. Sample the exact aim only, without
-            // the neighbor/brightness rejection used by the other tools.
-            let sampled = sampleARLengthDepth(
-                frame: frame, screenPoint: screenPoint, viewSize: viewSize,
-                displayTransform: displayTransform, cameraPosition: cameraPosition
-            )
-            depthPoint = sampled.depthPoint
-            depthZ = sampled.depthZ
-            depthNormal = sampled.depthNormal
+            let sampled = manualLengthDepth(frame: frame, target: screenPoint, size: viewSize,
+                                            display: displayTransform, lidar: model.depthSupported)
+            depthPoint = sampled.point
+            depthZ = sampled.depth
+            depthNormal = sampled.normal
+            evidence = sampled.evidence
         } else if let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
             let depthMap = depthData.depthMap
             let depthSize = CGSize(
@@ -498,9 +582,18 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
 
         // --- 平面命中：只取已检测平面的实际几何；估算平面另取做后备 ---
-        let geometryHits = arView.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .any)
+        let aimRay = projection?.ray(screenPoint, display: displayTransform)
+        func hits(_ target: ARRaycastQuery.Target) -> [ARRaycastResult] {
+            if let (origin, direction) = aimRay {
+                return session.raycast(ARRaycastQuery(origin: origin, direction: direction,
+                                                     allowing: target, alignment: .any))
+            }
+            if projection != nil { return [] }
+            return arView.raycast(from: screenPoint, allowing: target, alignment: .any)
+        }
+        let geometryHits = hits(.existingPlaneGeometry)
             .map(hitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPosition))
-        let estimatedHits = arView.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .any)
+        let estimatedHits = hits(.estimatedPlane)
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
 
         // Resolve the measured point and project it in the shared camera viewport.
@@ -516,8 +609,21 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             estimatedHits: estimatedHits,
             cameraPosition: cameraPosition,
             cameraTransform: cameraTransform,
-            project: { arView.project($0) }
+            frameTime: projection == nil ? nil : frame.timestamp,
+            evidence: evidence,
+            project: { point in
+                if let projection { return projection.project(point) }
+                return arView.project(point)
+            }
         )
+        if projection != nil, frame.timestamp - lastDiagnostic > 0.5 {
+            lastDiagnostic = frame.timestamp
+            let lag = Int((ProcessInfo.processInfo.systemUptime - frame.timestamp) * 1000)
+            let source = model.reticle?.source.label ?? "unresolved"
+            let rayZ = (geometryHits + estimatedHits).map { forwardDepth($0.position, cameraTransform: cameraTransform) }.min() ?? 0
+            let snapped = model.reticle?.snapKind == .endpoint
+            diagnostics.debug("frame=\(frame.timestamp) ageMs=\(lag) z=\(depthZ ?? 0) rayZ=\(rayZ) source=\(source, privacy: .public) snap=\(snapped)")
+        }
 
         // --- 图形门控：准星停留在某条线段上时，才展示含该线段的图形 ---
         // nearSegment 在下面自动识别的门控里复用：准星附近有已量线段时，
@@ -533,12 +639,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         )
         evaluateAutoDetection(arView: arView, now: frame.timestamp, shapesActive: nearSegment != nil)
 
-        // --- 点位锚点同步（构建 36）：先把 ARKit 修正后的点位回填，
-        // 标签/虚线/小球这一帧就用修正后的位置 ---
-        syncPointAnchors(session: session)
-
-        // --- 标签投影：每段中点距离、待定段实时距离、图形中心面积 ---
-        updateLabelOverlays(arView: arView)
+        if model.mode == .angle { syncAngleAnchors(session: session) }
+        updateLabelOverlays(arView: arView, projection: projection)
 
         // --- 量角器圆盘投影（构建 28）：顶点处半圆盘 + 刻度 + 弧 + 度数 ---
         updateProtractorDiscs(arView: arView)
@@ -550,11 +652,53 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
-    /// 点位锚点同步（构建 36）：model 里每个已放的点对应一个
-    /// ARAnchor。新点加锚、撤销/清空后撤锚；ARKit 修正锚点
-    /// 位置超过 1 毫米时回填 model，虚线/标签/小球一起跟上，
-    /// 点钉在真实表面上不随跟踪修正滑动。
-    private func syncPointAnchors(session: ARSession) {
+    // Only user actions create/remove anchors. A missing observation never creates a new point.
+    func syncPinMembership() {
+        guard model.mode == .length, let session = arView?.session else { return }
+        let roots = model.lengthPins.roots
+        for (id, anchor) in rulerAnchors where roots[id] == nil {
+            session.remove(anchor: anchor)
+            rulerAnchors[id] = nil
+        }
+        for (id, root) in roots where rulerAnchors[id] == nil {
+            let anchor = ARAnchor(transform: root.accepted)
+            rulerAnchors[id] = anchor
+            session.add(anchor: anchor)
+        }
+        if roots.isEmpty { missingSince = nil }
+    }
+
+    private func syncPointAnchors(frame: ARFrame, projection: RulerProjection) -> Bool {
+        var poses: [UUID: simd_float4x4] = [:]
+        if !rulerAnchors.isEmpty {
+            let ids = Dictionary(uniqueKeysWithValues: rulerAnchors.map { ($0.value.identifier, $0.key) })
+            for current in frame.anchors {
+                guard let id = ids[current.identifier] else { continue }
+                poses[id] = current.transform
+                if frame.timestamp - lastDiagnostic > 0.5, let original = rulerAnchors[id] {
+                    let a = original.transform.columns.3, b = current.transform.columns.3
+                    if let before = projection.project(ArPoint(a.x, a.y, a.z)),
+                       let after = projection.project(ArPoint(b.x, b.y, b.z)) {
+                        let shift = Double(before.distance(to: after))
+                        diagnostics.debug("anchor frame=\(frame.timestamp) shiftPt=\(shift) deltaM=\(simd_distance(a, b))")
+                    }
+                }
+            }
+        }
+        let valid = model.syncLengthPoses(poses, time: frame.timestamp)
+        if valid {
+            if missingSince != nil && model.message == "Wait for the point to settle" { model.clearMessage() }
+            missingSince = nil
+        } else {
+            if missingSince == nil { missingSince = frame.timestamp }
+            if frame.timestamp - (missingSince ?? frame.timestamp) > 0.20, model.message == nil {
+                model.setMessage("Wait for the point to settle")
+            }
+        }
+        return valid
+    }
+
+    private func syncAngleAnchors(session: ARSession) {
         let slots = model.anchorSlots
         let desiredKeys = Set(slots.map(\.key))
         for (key, anchor) in pointAnchors where !desiredKeys.contains(key) {
@@ -579,11 +723,13 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        model.suspendLengthTracking()
         model.clearReticle()
         model.setMessage("Reopen AR to try again")
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        model.suspendLengthTracking()
         model.clearReticle()
         model.setMessage("AR interrupted")
     }
@@ -719,7 +865,16 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
     // MARK: 标签投影
 
-    private func updateLabelOverlays(arView: ARView) {
+    private func updateLabelOverlays(arView: ARView, projection: RulerProjection? = nil) {
+        let cameraForOverlay = projection?.camera ?? arView.session.currentFrame?.camera
+        func project(_ point: ArPoint) -> CGPoint? {
+            if let projection { return projection.project(point) }
+            return arView.project(point)
+        }
+        func visible(_ point: ArPoint) -> CGPoint? {
+            guard let p = project(point), arView.bounds.contains(p) else { return nil }
+            return p
+        }
         // 屏幕上线段的虚线（黄色细虚线，View 按它画）+ 药丸标签。
         // 构建 32：端点出屏幕/到镜头后面时贴边裁剪，线和标签照常显示
         // （此前 projectIfVisible 出界就返回 nil，整条线直接消失；
@@ -730,17 +885,17 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         // 免得两路渲染差一帧、点和线端分开。
         var dots: [EndpointDotOverlay] = []
         func dotScale(_ world: ArPoint) -> CGFloat {
-            guard model.mode == .length, let camera = arView.session.currentFrame?.camera else { return 1 }
+            guard model.mode == .length, let camera = cameraForOverlay else { return 1 }
             return SegmentLineOverlay.scale(1 / CGFloat(max(0.05, forwardDepth(world, cameraTransform: camera.transform))))
         }
         for segment in model.segments {
-            if let (from, to, start, end) = clippedScreenSegment(arView: arView, from: segment.from, to: segment.to) {
+            if let (from, to, start, end) = clippedScreenSegment(arView: arView, from: segment.from, to: segment.to, projection: projection) {
                 // Only actual endpoints of a visible stroke can have white dots.
-                if let pose = arView.session.currentFrame?.camera.transform {
+                if let pose = cameraForOverlay?.transform {
                     func appendDot(_ world: ArPoint, _ tip: CGPoint, _ suffix: String, _ scale: CGFloat) {
                         guard visibleSegmentTip(world, cameraTransform: pose, tip: tip,
                                                 otherTip: suffix == "from" ? to : from,
-                                                bounds: arView.bounds, project: { arView.project($0) }) else { return }
+                                                bounds: arView.bounds, project: project) else { return }
                         dots.append(EndpointDotOverlay(id: "seg-\(segment.id)-\(suffix)", point: tip,
                                                        isPending: false, scale: scale))
                     }
@@ -762,7 +917,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if let pending = model.pendingPoint, let reticle = model.reticle,
            let (from, to, start, end) = clippedScreenSegment(
                arView: arView, from: pending, to: reticle.position,
-               toScreenPoint: reticle.screenPoint
+               toScreenPoint: reticle.screenPoint, projection: projection
            ) {
             lines.append(SegmentLineOverlay(id: "pending", from: from, to: to, startScale: start, endScale: end))
             overlays.append(LabelOverlay(
@@ -777,21 +932,19 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
         var direction: Double?
         if model.mode == .length, let pending = model.pendingPoint,
-           let camera = arView.session.currentFrame?.camera, case .normal = camera.trackingState {
-            let local = camera.viewMatrix(for: .portrait) * SIMD4<Float>(pending, 1)
-            if local.z >= 0 || projectIfVisible(arView: arView, world: pending) == nil {
+           let camera = cameraForOverlay, case .normal = camera.trackingState {
+            let local = camera.viewMatrix(for: projection?.orientation ?? .portrait) * SIMD4<Float>(pending, 1)
+            if local.z >= 0 || visible(pending) == nil {
                 direction = startBearing(x: local.x, y: local.y)
             }
         }
         if model.startDirection != direction { model.startDirection = direction }
         if let pending = model.pendingPoint, direction == nil,
-           let point = projectIfVisible(arView: arView, world: pending) {
+           let point = visible(pending) {
             dots.append(EndpointDotOverlay(id: "pending", point: point, isPending: true, scale: dotScale(pending)))
         }
-        model.setSegmentLines(lines)
-        model.setEndpointDots(dots)
         for shape in model.activeShapes {
-            if let point = projectIfVisible(arView: arView, world: shape.center) {
+            if let point = visible(shape.center) {
                 overlays.append(LabelOverlay(
                     id: "shape-\(shape.id)",
                         text: formatArArea(shape.areaSquareMeters, unit: model.unit),
@@ -803,7 +956,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if model.mode != .laser, let rect = model.detectedRectangle {
             for i in rect.corners.indices {
                 let from = rect.corners[i], to = rect.corners[(i + 1) % rect.corners.count]
-                if let point = projectIfVisible(arView: arView, world: from.midpoint(to)) {
+                if let point = visible(from.midpoint(to)) {
                     overlays.append(LabelOverlay(
                         id: "rect-side-\(i)",
                         text: formatArDistance(Double(from.distance(to: to)), unit: model.unit),
@@ -812,7 +965,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     ))
                 }
             }
-            if let point = projectIfVisible(arView: arView, world: rect.center) {
+            if let point = visible(rect.center) {
                 overlays.append(LabelOverlay(
                     id: "rect-area",
                         text: formatArArea(rect.areaSquareMeters, unit: model.unit),
@@ -821,7 +974,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 ))
             }
         }
-        model.setLabelOverlays(overlays)
+        model.publishOverlay(RulerOverlay(lines: lines, dots: dots, labels: overlays))
     }
 
     /// 世界点投影到屏幕；点在相机后方或屏幕外时返回 nil。
@@ -834,11 +987,13 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     /// toScreenPoint 非 nil 时（待定段连到准星），末端固定用它，
     /// 不投影 to，沿用原画法（线连到准星点）。
     private func clippedScreenSegment(
-        arView: ARView, from: ArPoint, to: ArPoint, toScreenPoint: CGPoint? = nil
+        arView: ARView, from: ArPoint, to: ArPoint, toScreenPoint: CGPoint? = nil,
+        projection: RulerProjection? = nil
     ) -> (CGPoint, CGPoint, CGFloat, CGFloat)? {
         arClippedScreenSegment(
             arView: arView, from: from, to: to,
-            toScreenPoint: toScreenPoint, usePerspectiveScale: model.mode == .length
+            toScreenPoint: toScreenPoint, usePerspectiveScale: model.mode == .length,
+            projection: projection
         )
     }
 
@@ -1017,6 +1172,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             return
         }
         isSavingPhoto = true
+        let capturedOverlay = model.mode == .length ? model.overlay : nil
+        let capturedSize = model.viewSize
         arView.snapshot(saveToHDR: false) { [weak self] image in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1025,7 +1182,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     self.model.setMessage("Capture failed. Try again.")
                     return
                 }
-                let finalImage = self.drawMeasurementOverlay(on: image)
+                let finalImage = self.drawMeasurementOverlay(on: image, overlay: capturedOverlay ?? self.model.overlay,
+                                                              viewSize: capturedOverlay == nil ? self.model.viewSize : capturedSize)
                 self.saveToPhotos(finalImage)
             }
         }
@@ -1095,9 +1253,9 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
-    private func drawMeasurementOverlay(on image: UIImage) -> UIImage {
+    private func drawMeasurementOverlay(on image: UIImage, overlay: RulerOverlay, viewSize: CGSize) -> UIImage {
         let size = image.size
-        let scale = model.viewSize.width > 0 ? size.width / model.viewSize.width : 1
+        let scale = viewSize.width > 0 ? size.width / viewSize.width : 1
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: size))
@@ -1106,7 +1264,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             // 黄色细虚线：与屏幕覆盖层同一份端点坐标。
             cg.setStrokeColor(UIColor.yellow.cgColor)
         cg.setLineCap(.round)
-        for line in model.segmentLines {
+        for line in overlay.lines {
             line.forEachDash { a, b, width in
                 cg.setLineWidth(width * scale)
                 cg.move(to: CGPoint(x: a.x * scale, y: a.y * scale))
@@ -1115,7 +1273,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             }
         }
             // 端点圆点：与屏幕覆盖层同一份坐标（构建 37）。
-            for dot in model.endpointDots {
+            for dot in overlay.dots {
             let radius = dot.diameter * scale / 2
                 cg.setFillColor(dot.isPending
                     ? UIColor(red: 0.95, green: 0.65, blue: 0.1, alpha: 1).cgColor
@@ -1127,7 +1285,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 ))
             }
             // 药丸标签：白底黑字（用户线段）/ 深底彩字（补边与自动识别）。
-            for overlay in model.labelOverlays {
+            for overlay in overlay.labels {
                 drawPillLabel(
                     context: cg, text: overlay.text, at: overlay.point, scale: scale,
                     light: overlay.tint == .white, textColor: labelUIColor(for: overlay.tint)
@@ -1360,22 +1518,29 @@ func arClippedScreenSegment(
     from: ArPoint,
     to: ArPoint,
     toScreenPoint: CGPoint? = nil,
-    usePerspectiveScale: Bool = true
+    usePerspectiveScale: Bool = true,
+    projection: RulerProjection? = nil
 ) -> (CGPoint, CGPoint, CGFloat, CGFloat)? {
-    guard let edge = arProjectedEdge(arView: arView, from: from, to: to, toScreenPoint: toScreenPoint) else { return nil }
+    guard let edge = arProjectedEdge(arView: arView, from: from, to: to, toScreenPoint: toScreenPoint,
+                                     projection: projection) else { return nil }
     guard usePerspectiveScale, let z = edge.inverseDepth else { return (edge.from, edge.to, 1, 1) }
     return (edge.from, edge.to, SegmentLineOverlay.scale(z.start), SegmentLineOverlay.scale(z.end))
 }
 
 // 裁剪后保留真实逆深度；线宽比例有上下限，不能用来倒推遮挡深度。
 func arProjectedEdge(
-    arView: ARView, from: ArPoint, to: ArPoint, toScreenPoint: CGPoint? = nil
+    arView: ARView, from: ArPoint, to: ArPoint, toScreenPoint: CGPoint? = nil,
+    projection: RulerProjection? = nil
 ) -> (from: CGPoint, to: CGPoint, inverseDepth: (start: CGFloat, end: CGFloat)?)? {
     let bounds = arView.bounds
     guard bounds.width > 0, bounds.height > 0 else { return nil }
     var a = from
     var b = to
-    let cameraTransform = arView.session.currentFrame?.camera.transform
+    let cameraTransform = projection?.camera.transform ?? arView.session.currentFrame?.camera.transform
+    func project(_ point: ArPoint) -> CGPoint? {
+        if let projection { return projection.project(point) }
+        return arView.project(point)
+    }
     if let cameraTransform {
         let nearDepth = segmentNearDepth
         let da = forwardDepth(a, cameraTransform: cameraTransform)
@@ -1387,12 +1552,12 @@ func arProjectedEdge(
             b = b + (a - b) * ((nearDepth - db) / (da - db))
         }
     }
-    guard let pa = arView.project(a) else { return nil }
+    guard let pa = project(a) else { return nil }
     let pb: CGPoint
     if let toScreenPoint {
         pb = toScreenPoint
     } else {
-        guard let projected = arView.project(b) else { return nil }
+        guard let projected = project(b) else { return nil }
         pb = projected
     }
     guard let (p, q) = clipSegmentToRect(pa, pb, rect: bounds) else { return nil }

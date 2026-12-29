@@ -75,12 +75,12 @@ func formatArArea(_ sqMeters: Double, unit: RulerUnit) -> String {
 struct ArSegment: Identifiable {
     /// 已完成线段的编号。
     let id: Int
-    /// 端点可被 ARAnchor 修正（构建 36）：ARKit 跟踪修正世界坐标时，
-    /// 锚点位置跟着修正，端点同步过来，点才钉在真实表面上不滑。
+    // 已确认长度与显示姿态分开。其他模式仍按原始端点计算。
     var from: ArPoint
     var to: ArPoint
 
-    var meters: Double { Double(from.distance(to: to)) }
+    var confirmedMeters: Double? = nil
+    var meters: Double { confirmedMeters ?? Double(from.distance(to: to)) }
     var midpoint: ArPoint { from.midpoint(to) }
 }
 
@@ -180,18 +180,19 @@ final class ArMeasurement {
     /// 放一个点：没有待定点时记为新线段的起点；已有待定点时与它成段。
     /// 成段时返回那条线段，否则返回 nil。
     @discardableResult
-    func addPoint(_ point: ArPoint) -> ArSegment? {
+    func addPoint(_ point: ArPoint, lockDistance: Bool = false) -> ArSegment? {
         guard let first = current.first else {
             current.append(point)
             return nil
         }
         current.removeAll()
-        return addSegment(from: first, to: point)
+        return addSegment(from: first, to: point, lockDistance: lockDistance)
     }
 
     @discardableResult
-    func addSegment(from: ArPoint, to: ArPoint) -> ArSegment {
-        let segment = ArSegment(id: nextSegmentId, from: from, to: to)
+    func addSegment(from: ArPoint, to: ArPoint, lockDistance: Bool = false) -> ArSegment {
+        let segment = ArSegment(id: nextSegmentId, from: from, to: to,
+                                confirmedMeters: lockDistance ? Double(from.distance(to: to)) : nil)
         nextSegmentId += 1
         completed.append(segment)
         return segment
@@ -210,6 +211,25 @@ final class ArMeasurement {
     func clear() {
         completed.removeAll()
         current.removeAll()
+    }
+
+    // 将刚性局部坐标一次性投影到当前世界坐标，不改已确认长度。
+    func syncLength(_ pins: RulerPins) -> Bool {
+        var changed = false
+        if let id = pins.pending, let point = pins.world(id), current.first != point {
+            applyPendingPosition(point)
+            changed = true
+        }
+        for index in completed.indices {
+            guard let pair = pins.ends[completed[index].id],
+                  let a = pins.world(pair.from), let b = pins.world(pair.to) else { continue }
+            if completed[index].from != a || completed[index].to != b {
+                completed[index].from = a
+                completed[index].to = b
+                changed = true
+            }
+        }
+        return changed
     }
 
     /// ARAnchor 修正待定点位置（构建 36）。
@@ -1303,6 +1323,23 @@ struct ProtractorDiscOverlay: Identifiable, Equatable {
     let degreesPoint: CGPoint
 }
 
+// LiDAR 仅做准星射线的深度核验。邻近样本不能替代用户瞄准的位置。
+enum RulerEvidence: Equatable {
+    case plain, edge, ambiguous
+    case missingCenter(near: Float?, far: Float?)
+
+    func permits(_ depth: Float) -> Bool {
+        switch self {
+        case .plain, .edge: return true
+        case .ambiguous: return false
+        case let .missingCenter(near, far):
+            guard let near, let far, depth.isFinite, depth > 0 else { return false }
+            let tolerance = max(0.035, depth * 0.025)
+            return far - near <= 2 * tolerance && abs(depth - (near + far) * 0.5) <= tolerance
+        }
+    }
+}
+
 /// AR 视图的模式（构建 31，首页入口传入）：长度模式只量长度，
 /// 不出角度、不出圆盘；量角模式自动出角度和圆盘、选点连续。
 enum ARMeasureMode {
@@ -1320,6 +1357,165 @@ func startBearing(x: Float, y: Float) -> Double {
     return (atan2(-Double(y), Double(x)) / step).rounded() * step
 }
 
+// 手动长度测量：相连的点共用一套刚性局部坐标。只让根锚点修正整组姿态。
+// 不根据新的射线或平面找回旧点，独立的线段也不互相牵动。
+struct RulerPose {
+    private(set) var accepted: simd_float4x4
+    private var candidate: simd_float4x4?
+    private var since: TimeInterval = 0
+    private var lastTime: TimeInterval?
+    private var count = 0
+    private var recovering = false
+
+    init(at point: ArPoint) {
+        accepted = matrix_identity_float4x4
+        accepted.columns.3 = SIMD4<Float>(point, 1)
+    }
+
+    mutating func suspend() {
+        candidate = nil
+        recovering = true
+        count = 0
+    }
+
+    private func close(_ a: simd_float4x4, _ b: simd_float4x4,
+                       meters: Float, basis: Float) -> Bool {
+        simd_distance(a.columns.3, b.columns.3) <= meters &&
+        simd_distance(a.columns.0, b.columns.0) <= basis &&
+        simd_distance(a.columns.1, b.columns.1) <= basis &&
+        simd_distance(a.columns.2, b.columns.2) <= basis
+    }
+
+    // 拒绝缩放、反射、非有限值。跳变或中断后需要多个不同时间戳的稳定观测。
+    mutating func observe(_ pose: simd_float4x4, time: TimeInterval) -> Bool {
+        guard time.isFinite, time > (lastTime ?? -1) else { return false }
+        let gap = time - (lastTime ?? time)
+        lastTime = time
+        let x = pose.columns.0, y = pose.columns.1, z = pose.columns.2, p = pose.columns.3
+        guard simd_length_squared(p).isFinite, abs(p.w - 1) < 0.0001,
+              abs(x.w) + abs(y.w) + abs(z.w) < 0.0001,
+              abs(simd_length_squared(x) - 1) < 0.0001,
+              abs(simd_length_squared(y) - 1) < 0.0001,
+              abs(simd_length_squared(z) - 1) < 0.0001,
+              abs(simd_dot(x, y)) + abs(simd_dot(x, z)) + abs(simd_dot(y, z)) < 0.0001,
+              simd_determinant(pose) > 0.999 else { suspend(); return false }
+        if gap > 0.25 { suspend() }
+        if recovering || !close(accepted, pose, meters: 0.015, basis: 0.025) {
+            if let previous = candidate, close(previous, pose, meters: 0.003, basis: 0.006) {
+                count += 1
+            } else {
+                candidate = pose
+                since = time
+                count = 1
+            }
+            guard count >= 5, time - since >= 0.10 else { return false }
+        }
+        recovering = false
+        candidate = nil
+        count = 0
+        if !close(accepted, pose, meters: 0.00025, basis: 0.0002) {
+            // Normalize the rotation so accumulated floating point error never scales a ruler.
+            var rigid = simd_float4x4(simd_normalize(simd_quatf(pose)))
+            rigid.columns.3 = SIMD4<Float>(p.x, p.y, p.z, 1)
+            accepted = rigid
+        }
+        return true
+    }
+}
+
+struct RulerPins {
+    struct Pin {
+        let root: UUID
+        let local: ArPoint
+    }
+    private(set) var roots: [UUID: RulerPose] = [:]
+    private(set) var pins: [UUID: Pin] = [:]
+    private(set) var ends: [Int: (from: UUID, to: UUID)] = [:]
+    private(set) var pending: UUID?
+
+    private func xyz(_ point: SIMD4<Float>) -> ArPoint { ArPoint(point.x, point.y, point.z) }
+
+    func world(_ id: UUID) -> ArPoint? {
+        guard let pin = pins[id], let pose = roots[pin.root] else { return nil }
+        return xyz(pose.accepted * SIMD4<Float>(pin.local, 1))
+    }
+
+    func endpoint(at point: ArPoint) -> UUID? {
+        for pair in ends.values {
+            if world(pair.from) == point { return pair.from }
+            if world(pair.to) == point { return pair.to }
+        }
+        return nil
+    }
+
+    mutating func begin(_ point: ArPoint, snapping: Bool) {
+        if snapping, let id = endpoint(at: point) {
+            pending = id
+        } else {
+            let id = UUID()
+            roots[id] = RulerPose(at: point)
+            pins[id] = Pin(root: id, local: .zero)
+            pending = id
+        }
+    }
+
+    mutating func finish(_ segment: ArSegment, snapping: Bool) {
+        guard let start = pending, let root = pins[start]?.root,
+              let frame = roots[root]?.accepted else { return }
+        let end: UUID
+        if snapping, let target = endpoint(at: segment.to), let other = pins[target]?.root {
+            end = target
+            if other != root {
+                // A deliberate join preserves the current world positions of both groups.
+                let inverse = frame.inverse
+                for (id, pin) in pins where pin.root == other {
+                    if let point = world(id) {
+                        pins[id] = Pin(root: root, local: xyz(inverse * SIMD4<Float>(point, 1)))
+                    }
+                }
+                roots.removeValue(forKey: other)
+            }
+        } else {
+            end = UUID()
+            pins[end] = Pin(root: root, local: xyz(frame.inverse * SIMD4<Float>(segment.to, 1)))
+        }
+        ends[segment.id] = (start, end)
+        pending = nil
+    }
+
+    mutating func discard(segment: Int? = nil) {
+        pending = nil
+        if let segment { ends.removeValue(forKey: segment) }
+        let used = Set(ends.values.flatMap { [$0.from, $0.to] })
+        pins = pins.filter { used.contains($0.key) }
+        let remaining = Set(pins.values.map { $0.root })
+        roots = roots.filter { remaining.contains($0.key) }
+    }
+
+    mutating func suspend() {
+        for id in Array(roots.keys) { roots[id]?.suspend() }
+    }
+
+    mutating func update(_ transforms: [UUID: simd_float4x4], time: TimeInterval) -> Bool {
+        var valid = true
+        for id in Array(roots.keys) {
+            guard let transform = transforms[id] else {
+                roots[id]?.suspend()
+                valid = false
+                continue
+            }
+            if roots[id]?.observe(transform, time: time) != true { valid = false }
+        }
+        return valid
+    }
+}
+
+struct RulerOverlay: Equatable {
+    var lines: [SegmentLineOverlay] = []
+    var dots: [EndpointDotOverlay] = []
+    var labels: [LabelOverlay] = []
+}
+
 final class ARMeasureModel: ObservableObject {
     @Published var startDirection: Double?
     var aimScreenPoint: CGPoint { reticle?.screenPoint ?? currentReticleScreenPoint() }
@@ -1331,10 +1527,9 @@ final class ARMeasureModel: ObservableObject {
     let unit: RulerUnit
     var rangeWarning: String { unit == .inch ? "Stay within 16.4 ft" : "Stay within 5 m" }
     @Published private(set) var reticle: ReticleState?
-    /// 屏幕上线段的虚线（每段两个投影端点 + 待定段），coordinator 每帧填入。
-    @Published private(set) var segmentLines: [SegmentLineOverlay] = []
-    /// 端点圆点（与虚线同层同坐标，构建 37），coordinator 每帧填入。
-    @Published private(set) var endpointDots: [EndpointDotOverlay] = []
+    @Published private(set) var overlay = RulerOverlay()
+    var segmentLines: [SegmentLineOverlay] { overlay.lines }
+    var endpointDots: [EndpointDotOverlay] { overlay.dots }
     @Published private(set) var segments: [ArSegment] = []
     @Published private(set) var pendingPoint: ArPoint?
     /// 量角模式当前这个角已完成的段数（构建 33）：满 2 段（一个角）
@@ -1343,7 +1538,7 @@ final class ARMeasureModel: ObservableObject {
     /// 正在量的本段实时长度（有待定点时 = 待定点到准星的距离；否则为最后一段）。
     @Published private(set) var liveCurrentMeters: Double?
     @Published private(set) var activeShapes: [ArShape] = []
-    @Published private(set) var labelOverlays: [LabelOverlay] = []
+    var labelOverlays: [LabelOverlay] { overlay.labels }
     /// 共用端点夹角（构建 28）：两段共用一个端点时自动出现，
     /// 撤销 / 清空时相关的角一起消失。
     @Published private(set) var angles: [ArAngle] = []
@@ -1397,6 +1592,44 @@ final class ARMeasureModel: ObservableObject {
     // MARK: 内部状态
 
     private let measurement = ArMeasurement()
+    private(set) var lengthPins = RulerPins()
+    private var lengthNeedsStability = false
+    private var lastCapture: TimeInterval?
+    private var lastProjectionError: CGFloat = 0
+    private var trackingValid = true
+    var pinsChanged: (() -> Void)?
+
+    func suspendLengthTracking() {
+        guard mode == .length else { return }
+        trackingValid = false
+        lengthPins.suspend()
+        clearReticle()
+        publishOverlay(RulerOverlay())
+        if startDirection != nil { startDirection = nil }
+    }
+
+    // Called before the new reticle is resolved, once for each ARFrame.
+    @discardableResult
+    func syncLengthPoses(_ poses: [UUID: simd_float4x4], time: TimeInterval) -> Bool {
+        guard mode == .length else { return true }
+        let lockedID = lockedEndpoint.flatMap { lengthPins.endpoint(at: $0) }
+        trackingValid = lengthPins.update(poses, time: time)
+        guard trackingValid else {
+            clearReticle()
+            publishOverlay(RulerOverlay())
+            if startDirection != nil { startDirection = nil }
+            return false
+        }
+        if measurement.syncLength(lengthPins) {
+            if let id = lockedID { lockedEndpoint = lengthPins.world(id) }
+            segments = measurement.completed
+            pendingPoint = measurement.current.first
+            segmentsVersion += 1
+            if !activeShapes.isEmpty { recomputeActiveShapes(force: true) }
+        }
+        return true
+    }
+
     private let smoother = ReticleSmoother()
     /// 圆盘法线平滑状态（构建 41）。
     private var smoothedNormal: ArPoint?
@@ -1450,6 +1683,8 @@ final class ARMeasureModel: ObservableObject {
         estimatedHits: [HitCandidate],
         cameraPosition: ArPoint,
         cameraTransform: simd_float4x4,
+        frameTime: TimeInterval? = nil,
+        evidence: RulerEvidence = .plain,
         project: (ArPoint) -> CGPoint?
     ) {
         let target = currentReticleScreenPoint()
@@ -1459,6 +1694,7 @@ final class ARMeasureModel: ObservableObject {
         var planeID: UUID?
         var source: ReticleSource
         if mode == .length {
+            guard trackingValid, evidence != .ambiguous else { clearReticle(); return }
             guard let resolved = resolveLengthSurfaceHit(
                 target: target,
                 depthPoint: depthPoint,
@@ -1472,6 +1708,16 @@ final class ARMeasureModel: ObservableObject {
                 isOutOfRange = (depthZ ?? 0) > 5
                 return
             }
+            let ray = (estimatedHits + geometryHits).filter { $0.distance.isFinite && $0.distance > 0 }
+                .min { $0.distance < $1.distance }
+            let disagreement = depthPoint.flatMap { depth in ray.map { $0.position.distance(to: depth) } } ?? 0
+            let candidateDepth = forwardDepth(resolved.position, cameraTransform: cameraTransform)
+            guard evidence.permits(candidateDepth),
+                  !(evidence == .edge && disagreement > 0.05 && resolved.source != .depth) else {
+                clearReticle()
+                return
+            }
+            lengthNeedsStability = evidence != .plain || disagreement > 0.05
             position = resolved.position
             surfaceNormal = resolved.normal
             planeID = resolved.planeId
@@ -1590,6 +1836,10 @@ final class ARMeasureModel: ObservableObject {
             lockedEndpoint = nil
             lockedEndpointScreenPoint = nil
         }
+        if let frameTime, let lastCapture, mode == .length,
+           frameTime <= lastCapture || frameTime - lastCapture > 0.12 {
+            stability.reset()
+        }
         if let previous = reticle, let lastTarget,
            previous.source != source || previous.planeId != planeID ||
            previous.position.distance(to: point) > 0.05 ||
@@ -1601,7 +1851,16 @@ final class ARMeasureModel: ObservableObject {
         stability.add(point)
         // 锁定后落点就是锁定坐标，不再经过平滑（锁定点在世界坐标里不动）。
         let displayed = endpoint ?? ((mode == .length || depthSupported) ? point : smoother.smooth(point))
-        let projected = (mode == .length && endpoint == nil) ? target : (project(displayed) ?? target)
+        let actualProjection = project(displayed)
+        if mode == .length {
+            lastCapture = frameTime
+            lastProjectionError = actualProjection?.distance(to: target) ?? .infinity
+            if frameTime != nil && (actualProjection == nil || (endpoint == nil && lastProjectionError > 3)) {
+                clearReticle()
+                return
+            }
+        }
+        let projected = actualProjection ?? target
         lastTarget = target
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
 
@@ -1652,6 +1911,8 @@ final class ARMeasureModel: ObservableObject {
         stability.reset()
         clearEndpointLock()
         lastTarget = nil
+        lastCapture = nil
+        lengthNeedsStability = false
         liveAngle = nil
         isOutOfRange = false
         laserDistanceMeters = nil
@@ -1709,11 +1970,9 @@ final class ARMeasureModel: ObservableObject {
     }
 
 
-    /// 需要 ARAnchor 钉住的全部点位（构建 36）：待定点 + 每段两端。
-    /// 协调员按 key 同步锚点：新 key 加锚、消失的 key 撤锚、锚点
-    /// 被 ARKit 修正后把新位置回填 applyAnchorPosition。点只存裸
-    /// 世界坐标时，跟踪修正会让点在表面上滑（反光桌面最明显）。
+    // Legacy angle slots. Length mode is exclusively synchronized by stable root UUID.
     var anchorSlots: [(key: String, position: ArPoint)] {
+        guard mode != .length else { return [] }
         var slots: [(key: String, position: ArPoint)] = []
         if let pendingPoint {
             slots.append((key: "pending", position: pendingPoint))
@@ -1727,6 +1986,7 @@ final class ARMeasureModel: ObservableObject {
 
     /// ARAnchor 修正后的位置回填（构建 36）。
     func applyAnchorPosition(key: String, position: ArPoint) {
+        guard mode != .length else { return }
         if key == "pending" {
             guard pendingPoint != nil else { return }
             measurement.applyPendingPosition(position)
@@ -1752,9 +2012,24 @@ final class ARMeasureModel: ObservableObject {
             setMessage("Aim at a surface")
             return
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        if mode == .length {
+            guard trackingValid, !lengthNeedsStability || stability.isStable else {
+                setMessage("Wait for the point to settle")
+                return
+            }
+            if let captured = lastCapture {
+                let age = now - captured
+                guard age >= -0.01, age < 0.10,
+                      current.snapKind == .endpoint || lastProjectionError <= 3 else {
+                    setMessage("Hold steady before releasing")
+                    return
+                }
+            }
+        }
         guard let resolvedTarget = lastTarget,
               screenDistance(resolvedTarget, currentReticleScreenPoint()) <= 2,
-              (mode == .length || stability.isStable), ProcessInfo.processInfo.systemUptime - lastResolvedTime < 0.2 else {
+              (mode == .length || stability.isStable), now - lastResolvedTime < 0.2 else {
             setMessage("Wait for the point to settle")
             return
         }
@@ -1780,12 +2055,21 @@ final class ARMeasureModel: ObservableObject {
                     return
                 }
             }
-            if let segment = measurement.addPoint(position) {
+            if let segment = measurement.addPoint(position, lockDistance: mode == .length) {
+                if mode == .length {
+                    lengthPins.finish(segment, snapping: current.snapKind == .endpoint)
+                    _ = measurement.syncLength(lengthPins)
+                }
                 didComplete(segment)
+                if mode == .length { pinsChanged?() }
             }
         } else {
             measurement.addPoint(position)
             pendingPoint = position
+            if mode == .length {
+                lengthPins.begin(position, snapping: current.snapKind == .endpoint)
+                pinsChanged?()
+            }
             clearEndpointLock()
             sceneVersion += 1
         }
@@ -1811,6 +2095,10 @@ final class ARMeasureModel: ObservableObject {
             // 普通待定点（用户刚放的第一点）：只撤它。
             measurement.undo()
             pendingPoint = nil
+            if mode == .length {
+                lengthPins.discard()
+                pinsChanged?()
+            }
             clearEndpointLock()
             sceneVersion += 1
             return
@@ -1818,6 +2106,10 @@ final class ARMeasureModel: ObservableObject {
         // 没有待定点：删掉最后一段；量角模式下锚点退到上一段终点。
         guard let last = measurement.completed.last else { return }
         measurement.removeSegment(id: last.id)
+        if mode == .length {
+            lengthPins.discard(segment: last.id)
+            pinsChanged?()
+        }
         segments = measurement.completed
         segmentsVersion += 1
         if mode == .angle, let newLast = measurement.completed.last,
@@ -1857,6 +2149,13 @@ final class ARMeasureModel: ObservableObject {
     func clearAll() {
         angleChainSegmentCount = 0
         measurement.clear()
+        if mode == .length {
+            lengthPins = RulerPins()
+            trackingValid = true
+            publishOverlay(RulerOverlay())
+            clearReticle()
+            pinsChanged?()
+        }
         clearEndpointLock()
         pendingPoint = nil
         segments = []
@@ -1966,24 +2265,8 @@ final class ARMeasureModel: ObservableObject {
 
     // MARK: 标签覆盖层（coordinator 每帧投影后填入）
 
-    func setLabelOverlays(_ overlays: [LabelOverlay]) {
-        if overlays != labelOverlays {
-            labelOverlays = overlays
-        }
-    }
-
-    /// 屏幕上线段的虚线（coordinator 每帧投影后填入）。
-    func setSegmentLines(_ lines: [SegmentLineOverlay]) {
-        if lines != segmentLines {
-            segmentLines = lines
-        }
-    }
-
-    /// 端点圆点（coordinator 每帧投影后填入，构建 37）。
-    func setEndpointDots(_ dots: [EndpointDotOverlay]) {
-        if dots != endpointDots {
-            endpointDots = dots
-        }
+    func publishOverlay(_ next: RulerOverlay) {
+        if overlay != next { overlay = next }
     }
 
     /// 量角器圆盘（coordinator 每帧投影后填入）。
