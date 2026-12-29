@@ -6,15 +6,15 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.head_commit.message == 'Read the delivery status for Ruler 151'
+    if: github.event.head_commit.message == 'Confirm Ruler 151 internal distribution'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 42
     steps:
       - name: Prepare API client
         run: |
           python3 -m venv "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/bin/pip" install --quiet "PyJWT[crypto]==2.10.1"
-      - name: Read processing and group membership
+      - name: Confirm processed Build 151 and internal group
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -53,36 +53,51 @@ jobs:
                       time.sleep(5)
               return None
           
-          uploads = safe_get(f"/v1/apps/{APP_ID}/buildUploads?limit=50") or {}
-          for b in uploads.get("data",[]):
-              a = b["attributes"]
-              if str(a.get("cfBundleVersion")) not in ["149","150","151","152"]: continue
-              state = a.get("state") or {}
-              print("Ruler",a.get("cfBundleVersion"),"upload",a.get("uploadedDate"),"created",a.get("createdDate"), "status",state.get("state") if isinstance(state,dict) else str(state))
-              if isinstance(state,dict):
-                  for err in (state.get("errors") or []):
-                      print("Ruler 151 upload error",err.get("code"),str(err.get("description",""))[:250])
-          recent = safe_get(f"/v1/apps/{APP_ID}/builds?limit=50") or {}
-          print("Ruler 151 newest builds",[(x["attributes"]["version"],x["attributes"]["processingState"]) for x in recent.get("data",[])[:4]])
-          for version in ["151"]:
-              result = safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]={version}&limit=5")
-              if not result or not result.get("data"):
-                  print("Ruler",version,"no matching build")
-                  continue
-              build = result["data"][0]
-              bid = build["id"]
-              attr = build["attributes"]
+          def read_build():
+              data = safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]=151&limit=5") or {}
+              return next((item for item in data.get('data',[]) if item['attributes']['version']=='151'),None)
+          
+          def group_status(bid):
+              group = safe_get(f"/v1/betaGroups/{GROUP_ID}/builds?limit=200") or {}
               detail = safe_get(f"/v1/builds/{bid}/buildBetaDetail") or {}
               state = detail.get("data",{}).get("attributes",{}).get("internalBuildState")
-              member = False
-              link = f"/v1/betaGroups/{GROUP_ID}/builds?limit=200"
-              for _ in range(4):
-                  group = safe_get(link) or {}
-                  if any(b["id"] == bid for b in group.get("data",[])):
-                      member = True
-                      break
-                  next_url = group.get("links",{}).get("next")
-                  if not next_url or not next_url.startswith(BASE + "/v1/betaGroups/"): break
-                  link = next_url[len(BASE):]
-              print("Ruler", version, "processing", attr.get("processingState"), "expired", attr.get("expired"), "internal", state, "member", member)
+              member = any(x["id"]==bid for x in group.get("data",[]))
+              print("Ruler 151 internal state",state,"member",member)
+              return state,member
+          
+          for attempt in range(90):
+              item = read_build()
+              if item:
+                  state = item["attributes"].get("processingState")
+                  print("Ruler 151 build",state)
+                  if state == "VALID": break
+                  if state in ["FAILED","INVALID"]: sys.exit("Build failed validation")
+              if attempt%4 == 0:
+                  d = safe_get(f"/v1/apps/{APP_ID}/buildUploads?limit=50") or {}
+                  for upload in d.get('data',[]):
+                      a = upload["attributes"]
+                      if str(a.get("cfBundleVersion"))!="151": continue
+                      status = (a.get("state") or {}).get("state")
+                      print("Ruler 151 upload state",status)
+                      if status == "FAILED":
+                          for e in a["state"].get("errors") or []:
+                              print("Ruler 151 error",e.get("code"),str(e.get("description"))[:250])
+                          sys.exit("Apple delivery failed")
+              time.sleep(20)
+          else:
+              sys.exit("Apple still processing")
+          bid = item['id']
+          for retry in range(30):
+              state,member = group_status(bid)
+              if state == "IN_BETA_TESTING" and member:
+                  print("Verified internal group for build 151")
+                  break
+              if not member and retry in [0,8,16]:
+                  try:
+                      response = api("POST",f"/v1/betaGroups/{GROUP_ID}/relationships/builds",{"data":[{"type":"builds","id":bid}]})
+                      print("Ruler 151 assignment",response[0])
+                  except urllib.error.HTTPError as e: print("Ruler 151 group response",e.code)
+              time.sleep(10)
+          else:
+              sys.exit("Internal status not confirmed")
           PY
