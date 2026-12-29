@@ -8,11 +8,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ar-pet-demo-testflight
+  group: ar-pet-demo-testflight-build-6
   cancel-in-progress: false
 jobs:
   release-ar-pet:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - name: Checkout only the reviewed AR Pet Demo revision
@@ -23,18 +23,33 @@ jobs:
           path: ar-pet
           persist-credentials: false
 
+      - name: Verify source command router tests
+        working-directory: ar-pet
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          swiftc Sources/PetCommandModel.swift Tests/PetCommandModelTests.swift -o "$RUNNER_TEMP/arpet-command-tests"
+          "$RUNNER_TEMP/arpet-command-tests"
+
+      - name: Install pinned universal XcodeGen binary (no Homebrew)
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --retry 2 --max-time 60 https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          echo "a2e905fb68446e9bb4008cdfe2e13e3f176d0cbcca828b71770f8e53fca91b73  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          echo "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin/xcodegen" --version
+
       - name: Generate AR Pet Demo Xcode project
         working-directory: ar-pet
         run: |
           set -euo pipefail
-          swiftc Sources/PetCommandModel.swift Tests/PetCommandModelTests.swift -o "$RUNNER_TEMP/arpet-command-tests"
-          "$RUNNER_TEMP/arpet-command-tests"
-          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
           unzip -q Assets-part1.zip
           unzip -q Assets-part2.zip
           xcodegen generate
-          xcodebuild -version
-          xcodebuild -project ARPetDemo.xcodeproj -scheme ARPetDemo             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator'             CODE_SIGNING_ALLOWED=NO build
+          # The exact source revision already passed unsigned simulator CI.
+          # The device archive below independently compiles the iOS app.
 
       - name: Prepare isolated Python environment
         run: |
