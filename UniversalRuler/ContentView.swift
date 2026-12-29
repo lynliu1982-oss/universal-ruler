@@ -42,13 +42,22 @@ struct ContentView: View {
     @AppStorage("homeModuleOrder") private var savedOrder = ""
     @State private var dragging: HomeModule?
     @State private var preview: [HomeModule]?
-    @State private var slots: [Int: CGRect] = [:]
+    @State private var gridFrame: CGRect = .zero
+    @State private var finger: CGPoint?
+    @State private var grabOffset: CGSize = .zero
+    @GestureState private var reorderGestureActive = false
+    @ScaledMetric(relativeTo: .title3) private var titleHeight: CGFloat = 28
+    @ScaledMetric(relativeTo: .footnote) private var detailHeight: CGFloat = 36
+    private let columnGap: CGFloat = 10
+    private let rowGap: CGFloat = 11
+    private let artworkHeight: CGFloat = 122
+    private var tileHeight: CGFloat { artworkHeight + titleHeight + detailHeight + 38 }
+    private var columnCount: Int { dynamicTypeSize.isAccessibilitySize ? 1 : 2 }
+    private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
 
-    private struct SlotFrames: PreferenceKey {
-        static var defaultValue: [Int: CGRect] { [:] }
-        static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
-            value.merge(nextValue(), uniquingKeysWith: { _, new in new })
-        }
+    private struct GridFrameKey: PreferenceKey {
+        static var defaultValue: CGRect { .zero }
+        static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
     }
 
     private var homeOrder: [HomeModule] {
@@ -57,215 +66,239 @@ struct ContentView: View {
         return (saved + HomeModule.allCases).filter { seen.insert($0).inserted }
     }
 
-    // A cancelled system drag may end without performDrop or dropExited.
-    @State private var dragID: UUID?
-    private final class TileProvider: NSItemProvider, @unchecked Sendable {
-        var cleanup: (@MainActor @Sendable () -> Void)?
-        deinit {
-            if let cleanup { Task { @MainActor in cleanup() } }
-        }
+    private func tileWidth(_ gridWidth: CGFloat) -> CGFloat {
+        max(1, (gridWidth - CGFloat(columnCount - 1) * columnGap) / CGFloat(columnCount))
     }
 
-    private struct GridDrop: DropDelegate {
-        @Binding var source: HomeModule?
-        @Binding var preview: [HomeModule]?
-        @Binding var saved: String
-        let original: [HomeModule]
-        let slots: [Int: CGRect]
-        let columns: Int
+    private func gridHeight(_ count: Int) -> CGFloat {
+        let rows = (count + columnCount - 1) / columnCount
+        return CGFloat(rows) * tileHeight + CGFloat(max(0, rows - 1)) * rowGap
+    }
 
-        func validateDrop(info: DropInfo) -> Bool { source != nil }
+    private func center(of index: Int, width: CGFloat) -> CGPoint {
+        let w = tileWidth(width)
+        return CGPoint(x: w / 2 + CGFloat(index % columnCount) * (w + columnGap),
+                       y: tileHeight / 2 + CGFloat(index / columnCount) * (tileHeight + rowGap))
+    }
 
-        // Hit-test the slot itself, including the gaps between cards. Always
-        // insert into the saved order so repeated updates never shift a neighbour twice.
-        func order(at point: CGPoint) -> [HomeModule]? {
-            guard let source, let from = original.firstIndex(of: source),
-                  slots.count == original.count else { return nil }
-            var row = 0
-            while row + columns < original.count {
-                guard let next = slots[row + columns] else { return nil }
-                if point.y < next.minY - TileGrid.rowGap / 2 { break }
-                row += columns
+    private func floatingCenter(width: CGFloat) -> CGPoint {
+        let w = tileWidth(width)
+        let h = gridHeight(homeOrder.count)
+        guard let finger else { return center(of: 0, width: width) }
+        return CGPoint(x: min(max(w / 2, finger.x - gridFrame.minX - grabOffset.width), width - w / 2),
+                       y: min(max(tileHeight / 2, finger.y - gridFrame.minY - grabOffset.height), h - tileHeight / 2))
+    }
+
+    private func updateOrder(width: CGFloat) {
+        guard let dragging, let from = homeOrder.firstIndex(of: dragging), finger != nil else { return }
+        let point = floatingCenter(width: width)
+        let column = Int(((point.x - tileWidth(width) / 2) / (tileWidth(width) + columnGap)).rounded())
+        let row = Int(((point.y - tileHeight / 2) / (tileHeight + rowGap)).rounded())
+        let target = min(homeOrder.count - 1, max(0, row * columnCount + column))
+        var next = homeOrder
+        next.remove(at: from)
+        next.insert(dragging, at: target)
+        guard next != preview else { return }
+        preview = next
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func finishDrag(commit: Bool) {
+        if commit, let preview, preview != homeOrder {
+            savedOrder = preview.map(\.rawValue).joined(separator: ",")
+        }
+        dragging = nil
+        preview = nil
+        finger = nil
+        grabOffset = .zero
+    }
+
+    // Custom floating card replaces the system's rectangular drag snapshot.
+    // The original card stays mounted for the entire gesture and occupies its
+    // insertion slot invisibly, so every neighbour moves one position in order.
+    private func reorderGesture(for item: HomeModule, width: CGFloat) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.32, maximumDistance: 12)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+            .updating($reorderGestureActive) { value, active, _ in
+                if case .second(true, _) = value { active = true }
             }
-            let indices = row..<min(row + columns, original.count)
-            guard let target = indices.min(by: {
-                abs((slots[$0]?.midX ?? 0) - point.x) < abs((slots[$1]?.midX ?? 0) - point.x)
-            }) else { return nil }
-            var result = original
-            result.remove(at: from)
-            result.insert(source, at: target)
-            return result
-        }
-
-        func dropEntered(info: DropInfo) { update(info) }
-
-        func dropUpdated(info: DropInfo) -> DropProposal? {
-            update(info)
-            return DropProposal(operation: .move)
-        }
-
-        private func update(_ info: DropInfo) {
-            guard let next = order(at: info.location), next != preview else { return }
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) { preview = next }
-        }
-
-        func dropExited(info: DropInfo) {
-            withAnimation(.easeOut(duration: 0.18)) { preview = nil }
-        }
-
-        func performDrop(info: DropInfo) -> Bool {
-            defer { preview = nil; source = nil }
-            guard let next = order(at: info.location) ?? preview else { return false }
-            if next != original {
-                saved = next.map(\.rawValue).joined(separator: ",")
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            .onChanged { value in
+                guard case .second(true, let movement) = value,
+                      gridFrame.width > 0,
+                      let movement, dragging == nil || dragging == item else { return }
+                if dragging == nil {
+                    guard let index = homeOrder.firstIndex(of: item) else { return }
+                    let initial = center(of: index, width: width)
+                    grabOffset = CGSize(width: movement.startLocation.x - gridFrame.minX - initial.x,
+                                        height: movement.startLocation.y - gridFrame.minY - initial.y)
+                    dragging = item
+                    preview = homeOrder
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                finger = movement.location
+                updateOrder(width: width)
             }
-            return true
+            .onEnded { value in
+                guard dragging == item else { return }
+                if case .second(true, let movement) = value, let movement {
+                    finger = movement.location
+                    updateOrder(width: width)
+                    finishDrag(commit: true)
+                } else {
+                    finishDrag(commit: false)
+                }
+            }
+    }
+
+    private func moduleInfo(_ item: HomeModule) -> (title: LocalizedStringKey, detail: LocalizedStringKey, image: String) {
+        switch item {
+        case .ar: return ("AR Ruler", "Measure with your camera", "HomeSofa")
+        case .height: return ("Measure Height", "Measure with LiDAR", "HomeHeight")
+        case .laser: return ("Laser Distance", "Measure distance to a target", "HomeLaser")
+        case .phone: return ("Screen Ruler", "Read the on-screen scale", "HomeScreen")
+        case .object: return ("Object Size", "Measure length, width and height", "HomeChair")
+        case .level: return ("Level", "Check if a surface is level", "HomeLevel")
+        case .protractor: return ("Protractor", "Measure angles", "HomeAngle")
         }
     }
 
     @ViewBuilder
-    private func homeTile(_ item: HomeModule) -> some View {
+    private func destination(for item: HomeModule) -> some View {
         switch item {
-        case .ar:
-            tool("AR Ruler", detail: "Measure with your camera") {
-                Image("HomeSofa").resizable().scaledToFit()
-            } destination: {
-                ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
-            }
-        case .phone:
-            tool("Screen Ruler", detail: "Read the on-screen scale", image: "HomeScreen") {
-                RulerView()
-            }
-        case .protractor:
-            tool("Protractor", detail: "Measure angles", image: "HomeAngle") {
-                ARMeasureView(mode: .angle).toolbar(.visible, for: .navigationBar)
-            }
-        case .laser:
-            tool("Laser Distance", detail: "Measure distance to a target", image: "HomeLaser") {
-                ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar)
-            }
-        case .height:
-            tool("Measure Height", detail: "Measure with LiDAR", image: "HomeHeight") {
-                HeightMeasureView().toolbar(.visible, for: .navigationBar)
-            }
-        case .object:
-            tool("Object Size", detail: "Measure length, width and height", image: "HomeChair") {
-                ObjectMeasureView().toolbar(.visible, for: .navigationBar)
-            }
-        case .level:
-            tool("Level", detail: "Check if a surface is level", image: "HomeLevel") {
-                AppleLevelView().toolbar(.visible, for: .navigationBar)
-            }
+        case .ar: ARMeasureView(mode: .length).toolbar(.visible, for: .navigationBar)
+        case .height: HeightMeasureView().toolbar(.visible, for: .navigationBar).swipeBackToPrevious()
+        case .laser: ARMeasureView(mode: .laser).toolbar(.visible, for: .navigationBar).swipeBackToPrevious()
+        case .phone: RulerView().swipeBackToPrevious()
+        case .object: ObjectMeasureView().toolbar(.visible, for: .navigationBar).swipeBackToPrevious()
+        case .level: AppleLevelView().toolbar(.visible, for: .navigationBar).swipeBackToPrevious()
+        case .protractor: ARMeasureView(mode: .angle).toolbar(.visible, for: .navigationBar).swipeBackToPrevious()
         }
     }
 
-    private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
-    private var columnCount: Int { dynamicTypeSize.isAccessibilitySize ? 1 : 2 }
-
-    private struct TileSlot: LayoutValueKey {
-        static let defaultValue = 0
+    private func homeCard(_ item: HomeModule, floating: Bool = false) -> some View {
+        let info = moduleInfo(item)
+        let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+        let content = VStack(spacing: 7) {
+            Image(info.image).resizable().scaledToFit()
+                .frame(maxWidth: .infinity)
+                .frame(height: artworkHeight)
+                .shadow(color: .black.opacity(0.12), radius: 4, y: 4)
+                .padding(.horizontal, 2)
+                .accessibilityHidden(true)
+            Text(info.title)
+                .font(.title3.bold())
+                .foregroundStyle(ink)
+                .lineLimit(1).minimumScaleFactor(0.62)
+                .frame(height: titleHeight)
+            Text(info.detail)
+                .font(.footnote)
+                .foregroundStyle(ink.opacity(0.74))
+                .multilineTextAlignment(.center)
+                .lineLimit(2).minimumScaleFactor(0.7)
+                .frame(height: detailHeight, alignment: .top)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        return Group {
+            if floating {
+                content
+                    .background(colorScheme == .dark ? Color(red: 0.20, green: 0.28, blue: 0.21) :
+                                Color(red: 0.99, green: 0.99, blue: 0.94), in: shape)
+                    .clipShape(shape)
+                    .shadow(color: .black.opacity(0.23), radius: 12, x: 0, y: 7)
+            } else {
+                content.modifier(HomeToolGlass(shape: shape))
+            }
+        }
+        .scaleEffect(0.94, anchor: .center)
+        .contentShape(shape)
     }
 
-    // Keep all seven views mounted in saved order throughout the system drag.
-    // Only their placement changes. Each row fits its tallest localized label.
-    private struct TileGrid: Layout {
-        static let rowGap: CGFloat = 11
-        let columns: Int
+    private func homeTile(_ item: HomeModule) -> some View {
+        let info = moduleInfo(item)
+        return NavigationLink(destination: destination(for: item)) {
+            homeCard(item)
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(info.title))
+        .accessibilityHint(Text(info.detail))
+    }
 
-        private func arrange(width: CGFloat, subviews: Subviews, origin: CGPoint?) -> CGFloat {
-            let gap: CGFloat = 10
-            let cellWidth = max(1, (width - CGFloat(columns - 1) * gap) / CGFloat(columns))
-            let proposal = ProposedViewSize(width: cellWidth, height: nil)
-            let ordered = subviews.sorted { $0[TileSlot.self] < $1[TileSlot.self] }
-            var y: CGFloat = 0
-            var rowHeight: CGFloat = 0
-            for (index, tile) in ordered.enumerated() {
-                let column = index % columns
-                if column == 0 && index > 0 {
-                    y += rowHeight + Self.rowGap
-                    rowHeight = 0
-                }
-                rowHeight = max(rowHeight, tile.sizeThatFits(proposal).height)
-                if let origin {
-                    let x = CGFloat(column) * (cellWidth + gap)
-                    tile.place(at: CGPoint(x: origin.x + x, y: origin.y + y),
-                               anchor: .topLeading, proposal: proposal)
+    private func homeGrid(width: CGFloat) -> some View {
+        let order = preview ?? homeOrder
+        return ZStack(alignment: .topLeading) {
+            ForEach(homeOrder, id: \.self) { item in
+                let index = order.firstIndex(of: item) ?? 0
+                homeTile(item)
+                    .frame(width: tileWidth(width), height: tileHeight)
+                    .highPriorityGesture(reorderGesture(for: item, width: width))
+                    .opacity(dragging == item ? 0 : 1)
+                    .position(center(of: index, width: width))
+                    .animation(.spring(response: 0.28, dampingFraction: 0.88), value: index)
+                    .id(item)
+            }
+            if let dragging {
+                homeCard(dragging, floating: true)
+                    .frame(width: tileWidth(width), height: tileHeight)
+                    .position(floatingCenter(width: width))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .zIndex(1)
+            }
+        }
+        .frame(width: width, height: gridHeight(order.count))
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: GridFrameKey.self, value: proxy.frame(in: .global))
+            }
+        }
+        .onPreferenceChange(GridFrameKey.self) { frame in
+            gridFrame = frame
+            if dragging != nil { updateOrder(width: width) }
+        }
+        .onChange(of: reorderGestureActive) { _, active in
+            if !active && dragging != nil {
+                // A cancelled gesture must restore the original order.
+                DispatchQueue.main.async {
+                    if !reorderGestureActive && dragging != nil { finishDrag(commit: false) }
                 }
             }
-            return y + rowHeight
-        }
-
-        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            let width = proposal.width ?? 560
-            return CGSize(width: width, height: arrange(width: width, subviews: subviews, origin: nil))
-        }
-
-        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-            _ = arrange(width: bounds.width, subviews: subviews, origin: bounds.origin)
         }
     }
 
     var body: some View {
         NavigationStack {
             GeometryReader { geometry in
+                ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 13) {
                         // 邀请评价卡：紧跟表头下边（构建 125，同步 app-review-kit 标准模板）
                         ReviewCardView()
 
-                        TileGrid(columns: columnCount) {
-                            ForEach(homeOrder, id: \.self) { item in
-                                let index = (preview ?? homeOrder).firstIndex(of: item) ?? 0
-                                homeTile(item)
-                                    .background {
-                                        GeometryReader { tile in
-                                            Color.clear.preference(key: SlotFrames.self, value: [
-                                                index: tile.frame(in: .named("homeGrid"))
-                                            ])
-                                        }
-                                    }
-                                    .opacity(preview != nil && dragging == item ? 0 : 1)
-                                    .onDrag {
-                                        dragging = item
-                                        preview = nil
-                                        let id = UUID()
-                                        dragID = id
-                                        let provider = TileProvider()
-                                        provider.cleanup = {
-                                            guard dragID == id else { return }
-                                            preview = nil
-                                            dragging = nil
-                                            dragID = nil
-                                        }
-                                        provider.registerDataRepresentation(
-                                            forTypeIdentifier: "app.universalruler.home-module",
-                                            visibility: .ownProcess
-                                        ) { completion in
-                                            completion(Data(item.rawValue.utf8), nil)
-                                            return nil
-                                        }
-                                        return provider
-                                    } preview: {
-                                        homeTile(item).frame(width: slots[index]?.width)
-                                            .scaleEffect(0.78)
-                                    }
-                                    .layoutValue(key: TileSlot.self, value: index)
-                            }
-                        }
-                        .coordinateSpace(name: "homeGrid")
-                        .onPreferenceChange(SlotFrames.self) { slots = $0 }
-                        .contentShape(Rectangle())
-                        .onDrop(of: ["app.universalruler.home-module"], delegate: GridDrop(
-                            source: $dragging, preview: $preview, saved: $savedOrder,
-                            original: homeOrder, slots: slots, columns: columnCount
-                        ))
+                        homeGrid(width: max(1, min(geometry.size.width - 24, 560)))
+                            .overlay(alignment: .top) { Color.clear.frame(height: 1).id("home-grid-start").allowsHitTesting(false) }
+                            .overlay(alignment: .bottom) { Color.clear.frame(height: 1).id("home-grid-end").allowsHitTesting(false) }
                     }
                     .frame(width: max(1, min(geometry.size.width - 24, 560)))
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
                     .padding(.bottom, 20)
                     .frame(width: max(1, geometry.size.width))
+                }
+                .task(id: dragging) {
+                    guard dragging != nil else { return }
+                    let viewport = geometry.frame(in: .global)
+                    while !Task.isCancelled && dragging != nil {
+                        if let finger {
+                            if finger.y > viewport.maxY - 66 && gridFrame.maxY > viewport.maxY + 16 {
+                                withAnimation(.easeOut(duration: 0.3)) { scroll.scrollTo("home-grid-end", anchor: .bottom) }
+                            } else if finger.y < viewport.minY + 108 && gridFrame.minY < viewport.minY + 50 {
+                                withAnimation(.easeOut(duration: 0.3)) { scroll.scrollTo("home-grid-start", anchor: .top) }
+                            }
+                        }
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                    }
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
                     homeHeader
@@ -277,6 +310,7 @@ struct ContentView: View {
                         .overlay(alignment: .bottom) { Divider() }
                 }
                 .background { RulerBackdrop() }
+                }
             }
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
@@ -351,48 +385,7 @@ struct ContentView: View {
         .accessibilityLabel(Text(label))
     }
 
-    private func tool<Destination: View>(_ title: LocalizedStringKey, detail: LocalizedStringKey, image: String,
-                                        @ViewBuilder destination: () -> Destination) -> some View {
-        tool(title, detail: detail) {
-            Image(image).resizable().scaledToFit()
-        } destination: {
-            destination().swipeBackToPrevious()
-        }
-    }
 
-    private func tool<Artwork: View, Destination: View>(_ title: LocalizedStringKey, detail: LocalizedStringKey,
-                                                       @ViewBuilder artwork: () -> Artwork,
-                                                       @ViewBuilder destination: () -> Destination) -> some View {
-        NavigationLink(destination: destination()) {
-            VStack(spacing: 7) {
-                artwork()
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 122)
-                    .shadow(color: .black.opacity(0.12), radius: 4, y: 4)
-                    .padding(.horizontal, 2)
-                    .accessibilityHidden(true)
-                Text(title)
-                    .font(.title3.bold())
-                    .foregroundStyle(ink)
-                    .multilineTextAlignment(.center)
-                Text(detail)
-                    .font(.footnote)
-                    .foregroundStyle(ink.opacity(0.74))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 204)
-            .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 32, style: .continuous)))
-            .scaleEffect(0.94, anchor: .center)
-            .contentShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(title))
-        .accessibilityHint(Text(detail))
-    }
 }
 
 private struct RulerBackdrop: View {
