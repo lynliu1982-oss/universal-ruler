@@ -135,7 +135,7 @@ jobs:
               print("Verified IPA: AR Pet Demo", p["CFBundleShortVersionString"], p["CFBundleVersion"])
           PY
 
-      - name: Upload exclusively AR Pet Demo to TestFlight
+      - name: Upload exclusively AR Pet Demo with Xcode
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -143,12 +143,31 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p "$HOME/private_keys" "$HOME/.appstoreconnect/private_keys"
-          printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
-          printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
-          trap 'rm -f "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8" "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"' EXIT
-          IPA="$(find "$RUNNER_TEMP/arpet-export" -maxdepth 1 -name '*.ipa' -print -quit)"
-          xcrun altool --upload-app -f "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" -t ios
+          # Check App Store Connect before retrying an uncertain prior upload.
+          "$RUNNER_TEMP/arpet-python/bin/python" <<'PY'
+          import json, os, pathlib, time, urllib.request, urllib.parse, jwt
+          now=int(time.time())
+          token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"]})
+          q=urllib.parse.urlencode({"filter[app]":"6853530084","filter[version]":"1","limit":10})
+          req=urllib.request.Request("https://api.appstoreconnect.apple.com/v1/builds?"+q,headers={"Authorization":"Bearer "+token})
+          with urllib.request.urlopen(req,timeout=30) as response:
+              builds=json.load(response)["data"]
+          if builds:
+              pathlib.Path(os.environ["RUNNER_TEMP"],"arpet-build-exists").touch()
+              print("Build 1 already appears in App Store Connect; skipping duplicate upload.")
+          PY
+          if test -f "$RUNNER_TEMP/arpet-build-exists"; then exit 0; fi
+          AUTH_PATH="$RUNNER_TEMP/arpet-auth.p8"
+          printf '%s' "$ASC_PRIVATE_KEY" > "$AUTH_PATH"
+          trap 'rm -f "$AUTH_PATH"' EXIT
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          p=plistlib.loads((root/"arpet-export.plist").read_bytes())
+          p.update({"destination":"upload","manageAppVersionAndBuildNumber":False})
+          (root/"arpet-upload.plist").write_bytes(plistlib.dumps(p))
+          PY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive" -exportPath "$RUNNER_TEMP/arpet-upload" -exportOptionsPlist "$RUNNER_TEMP/arpet-upload.plist" -allowProvisioningUpdates -authenticationKeyPath "$AUTH_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
           echo "Upload accepted; App Store Connect processing is separate."
 
       - name: Verify build processing and internal tester assignment
