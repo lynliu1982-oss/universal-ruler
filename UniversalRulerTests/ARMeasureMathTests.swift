@@ -1705,4 +1705,15 @@ extension ARMeasureMathTests {
         XCTAssertEqual(resolved.source, .depth)
         XCTAssertEqual(resolved.position.z, -0.8, accuracy: 1e-5)
     }
+    func testLaserReadoutSmoothingAndReset() {
+        var smoother = LaserReadoutSmoother()
+        XCTAssertEqual(smoother.update(2, at: 1), 2)
+        XCTAssertEqual(smoother.update(2.01, at: 1.05), 2)
+        let next = smoother.update(2.04, at: 1.15)!
+        XCTAssertGreaterThan(next, 2)
+        XCTAssertLessThan(next, 2.04)
+        XCTAssertEqual(smoother.update(3, at: 1.3), 3)
+        XCTAssertNil(smoother.update(.nan, at: 1.5))
+        XCTAssertEqual(smoother.update(1, at: 1.6), 1)
+    }
 }
