@@ -117,8 +117,8 @@ struct ContentView: View {
     // The original card stays mounted for the entire gesture and occupies its
     // insertion slot invisibly, so every neighbour moves one position in order.
     private func reorderGesture(for item: HomeModule, width: CGFloat) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.32, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+        LongPressGesture(minimumDuration: 0.40, maximumDistance: 10)
+            .sequenced(before: DragGesture(minimumDistance: 4, coordinateSpace: .global))
             .updating($reorderGestureActive) { value, active, _ in
                 if case .second(true, _) = value { active = true }
             }
@@ -232,7 +232,9 @@ struct ContentView: View {
                 let index = order.firstIndex(of: item) ?? 0
                 homeTile(item)
                     .frame(width: tileWidth(width), height: tileHeight)
-                    .highPriorityGesture(reorderGesture(for: item, width: width))
+                    // Do not take priority over the navigation tap or vertical scrolling.
+                    // The drag begins only after the deliberate stationary long press.
+                    .simultaneousGesture(reorderGesture(for: item, width: width))
                     .opacity(dragging == item ? 0 : 1)
                     .position(center(of: index, width: width))
                     .animation(.spring(response: 0.28, dampingFraction: 0.88), value: index)
@@ -2737,7 +2739,12 @@ private struct RulerPaywall: View {
                         ForEach(tools.indices, id: \.self) { index in
                             VStack(spacing: 3) {
                                 Image(tools[index].0).resizable().scaledToFit()
-                                    .frame(height: height * 0.083).accessibilityHidden(true)
+                                    .frame(height: height * 0.065)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: height * 0.092)
+                                    .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+                                    .accessibilityHidden(true)
                                 Text(tools[index].1).font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.black.opacity(0.72))
                                     .minimumScaleFactor(0.77).fixedSize(horizontal: false, vertical: true)
@@ -2746,10 +2753,7 @@ private struct RulerPaywall: View {
                     }
                     Spacer(minLength: 2)
                     checkout
-                    HStack(spacing: 0) {
-                        footer.frame(maxWidth: .infinity)
-                        DeveloperBadge(compact: true)
-                    }
+                    footer.frame(maxWidth: .infinity)
                 }
                 .frame(maxWidth: 480, minHeight: max(0, proxy.size.height - 16))
                 .padding(.horizontal, 20).padding(.vertical, 8)
