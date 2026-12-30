@@ -1,0 +1,332 @@
+name: AR Pet Demo Build 22 isolated TestFlight release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ar-pet-build22-release.yml
+permissions:
+  contents: read
+concurrency:
+  group: ar-pet-demo-testflight-build-19
+  cancel-in-progress: false
+jobs:
+  release-ar-pet:
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - name: Checkout only the reviewed AR Pet Demo revision
+        uses: actions/checkout@v4
+        with:
+          repository: lynliu1982-oss/ar-pet-demo
+          ref: eadc87935cefa4a880ae1ddc19864b2642ac6fcf
+          path: ar-pet
+          persist-credentials: false
+
+      - name: Verify source command router tests
+        working-directory: ar-pet
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          swiftc Sources/PetCommandModel.swift Tests/PetCommandModelTests.swift -o "$RUNNER_TEMP/arpet-command-tests"
+          "$RUNNER_TEMP/arpet-command-tests"
+          swiftc -O Sources/VoiceUtterance.swift Sources/PetCommandModel.swift Tests/VoiceUtteranceTests.swift -o "$RUNNER_TEMP/arpet-voice-tests"
+          "$RUNNER_TEMP/arpet-voice-tests"
+          swiftc -O Sources/ClassicMode.swift Tests/ClassicModeTests.swift -o "$RUNNER_TEMP/arpet-classic-tests"
+          "$RUNNER_TEMP/arpet-classic-tests"
+          swiftc -O Sources/PetNavigation.swift Tests/PetNavigationTests.swift -o "$RUNNER_TEMP/arpet-navigation-tests"
+          "$RUNNER_TEMP/arpet-navigation-tests"
+          swiftc Sources/PetCommandModel.swift Sources/PetNavigation.swift Sources/PetCompanionPolicy.swift Tests/PetCompanionPolicyTests.swift -o "$RUNNER_TEMP/arpet-companion-tests"
+          "$RUNNER_TEMP/arpet-companion-tests"
+          swiftc Sources/PetNavigation.swift Sources/PetFetchPolicy.swift Tests/PetFetchPolicyTests.swift -o "$RUNNER_TEMP/arpet-fetch-tests"
+          "$RUNNER_TEMP/arpet-fetch-tests"
+
+      - name: Install pinned universal XcodeGen binary (no Homebrew)
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --retry 2 --max-time 60 https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          echo "a2e905fb68446e9bb4008cdfe2e13e3f176d0cbcca828b71770f8e53fca91b73  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          echo "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin/xcodegen" --version
+
+      - name: Generate AR Pet Demo Xcode project
+        working-directory: ar-pet
+        run: |
+          set -euo pipefail
+          unzip -q Assets-part1.zip
+          unzip -q Assets-part2.zip
+          xcodegen generate
+          # The pinned revision passed command tests above; the device archive below compiles independently.
+
+      - name: Prepare isolated Python environment
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/arpet-python"
+          "$RUNNER_TEMP/arpet-python/bin/pip" install --quiet PyJWT cryptography
+
+      - name: Fetch only AR Pet Demo provisioning profile from Apple
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          "$RUNNER_TEMP/arpet-python/bin/python" <<'PY'
+          import base64, json, os, pathlib, time, urllib.request, urllib.parse
+          import jwt
+          now = int(time.time())
+          token = jwt.encode(
+              {"iss": os.environ["ASC_ISSUER_ID"], "iat": now, "exp": now+600, "aud": "appstoreconnect-v1"},
+              os.environ["ASC_PRIVATE_KEY"], algorithm="ES256", headers={"kid": os.environ["ASC_KEY_ID"]})
+          q = urllib.parse.urlencode({"limit": 200, "filter[name]": "AR Pet Demo Distribution"})
+          url = "https://api.appstoreconnect.apple.com/v1/profiles?" + q
+          request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              data = json.load(response)["data"]
+          matches = [x["attributes"] for x in data if x["attributes"]["name"] == "AR Pet Demo Distribution" and x["attributes"]["profileState"] == "ACTIVE"]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one active AR Pet Demo Distribution profile")
+          pathlib.Path(os.environ["RUNNER_TEMP"], "arpet.mobileprovision").write_bytes(base64.b64decode(matches[0]["profileContent"]))
+          print("AR Pet Demo profile retrieved")
+          PY
+          security cms -D -i "$RUNNER_TEMP/arpet.mobileprovision" > "$RUNNER_TEMP/arpet-profile.plist"
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          profile = plistlib.loads((root / "arpet-profile.plist").read_bytes())
+          assert profile["Entitlements"]["application-identifier"] == "Z7Q6D9UZ85.com.lennywang1331.arpetdemo", "Incorrect application identifier"
+          assert profile["Name"] == "AR Pet Demo Distribution"
+          for base in [pathlib.Path.home() / "Library/MobileDevice/Provisioning Profiles", pathlib.Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"]:
+              base.mkdir(parents=True, exist_ok=True)
+              (base / (profile["UUID"] + ".mobileprovision")).write_bytes((root / "arpet.mobileprovision").read_bytes())
+          print("Verified correct app-specific profile")
+          PY
+
+      - name: Import existing distribution certificate locally on runner
+        env:
+          P12_BASE64: ${{ secrets.SIGNING_CERT_P12 }}
+          P12_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEYCHAIN="$RUNNER_TEMP/arpet.keychain-db"
+          security create-keychain -p "$P12_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$P12_PASSWORD" "$KEYCHAIN"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/arpet.p12"
+          security import "$RUNNER_TEMP/arpet.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/arpet.p12"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$P12_PASSWORD" "$KEYCHAIN" >/dev/null
+          python3 - <<'PY'
+          import hashlib, os, pathlib, plistlib, re, subprocess
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          profile=plistlib.loads((root/"arpet-profile.plist").read_bytes())
+          allowed={hashlib.sha1(cert).hexdigest().upper() for cert in profile["DeveloperCertificates"]}
+          ids=subprocess.check_output(["security","find-identity","-v","-p","codesigning",str(root/"arpet.keychain-db")], text=True)
+          matches=allowed.intersection(re.findall(r"\b[0-9A-F]{40}\b", ids))
+          if len(matches)!=1:
+              raise SystemExit("Existing signing certificate does not match this app provisioning profile")
+          with open(os.environ["GITHUB_ENV"], "a") as f: f.write("ARPET_SIGN_ID="+matches.pop()+"\n")
+          print("Existing signing identity matches the AR Pet Demo profile")
+          PY
+
+      - name: Archive exclusively AR Pet Demo
+        working-directory: ar-pet
+        run: |
+          set -euo pipefail
+          xcodebuild -project ARPetDemo.xcodeproj -scheme ARPetDemo             -configuration Release -destination 'generic/platform=iOS'             -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive"             CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=Z7Q6D9UZ85             CODE_SIGN_IDENTITY="$ARPET_SIGN_ID"             PROVISIONING_PROFILE_SPECIFIER="AR Pet Demo Distribution" CURRENT_PROJECT_VERSION=22 archive
+
+      - name: Export AR Pet Demo IPA
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"arpet-export.plist"
+          plistlib.dump({"method":"app-store-connect","teamID":"Z7Q6D9UZ85","signingStyle":"manual","signingCertificate":os.environ["ARPET_SIGN_ID"],"provisioningProfiles":{"com.lennywang1331.arpetdemo":"AR Pet Demo Distribution"}},p.open("wb"))
+          PY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive"             -exportPath "$RUNNER_TEMP/arpet-export"             -exportOptionsPlist "$RUNNER_TEMP/arpet-export.plist"
+          IPA="$(find "$RUNNER_TEMP/arpet-export" -maxdepth 1 -name '*.ipa' -print -quit)"
+          test -n "$IPA"
+          python3 - "$IPA" <<'PY'
+          import plistlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              files=[x for x in z.namelist() if x.startswith("Payload/") and x.count("/")==2 and x.endswith(".app/Info.plist")]
+              assert len(files)==1
+              p=plistlib.loads(z.read(files[0]))
+              assert p["CFBundleIdentifier"]=="com.lennywang1331.arpetdemo"
+              assert p["CFBundleVersion"]=="22"
+              for texture in ("arpet-fur-roughness.png","arpet-fur-normal-soft.png"):
+                  assert any(x.endswith(".app/"+texture) for x in z.namelist()), "Missing rendering texture: "+texture
+              assert p.get("NSMicrophoneUsageDescription"), "Missing microphone usage description"
+              assert p.get("NSSpeechRecognitionUsageDescription"), "Missing speech recognition usage description"
+              assert any(x.endswith(".app/bark.usdz") for x in z.namelist()), "Missing bark animation"
+              assert any(x.endswith(".app/bark.m4a") for x in z.namelist()), "Missing bark audio"
+              assert any(x.endswith(".app/lookUp.usdz") for x in z.namelist()), "Missing look-up animation"
+              assert any(x.endswith(".app/motion-catalog.json") for x in z.namelist()), "Missing canine motion catalog"
+              clips=[x for x in z.namelist() if "/motion-" in x and x.endswith(".json") and not x.endswith("motion-catalog.json")]
+              assert len(clips)==20, "Incomplete canine action bank"
+              assert p.get("CFBundleIcons"), "Missing compiled app icon"
+              for asset in ("idle", "walk", "run", "jump", "pawLibrary", "rollLibrary", "sitDown", "sitIdle", "standUp", "lieDown", "lieIdle", "riseFromLie", "scratchEar", "shakeOff", "playBow"):
+                  assert any(x.endswith(".app/"+asset+".usdz") for x in z.namelist()), "Missing animation: "+asset
+              print("Verified IPA: AR Pet Demo", p["CFBundleShortVersionString"], p["CFBundleVersion"])
+          PY
+
+      - name: Upload exclusively AR Pet Demo with Xcode
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          # Check App Store Connect before retrying an uncertain prior upload.
+          "$RUNNER_TEMP/arpet-python/bin/python" <<'PY'
+          import json, os, pathlib, time, urllib.request, urllib.parse, jwt
+          now=int(time.time())
+          token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"]})
+          q=urllib.parse.urlencode({"filter[app]":"6853530084","filter[version]":"22","limit":10})
+          req=urllib.request.Request("https://api.appstoreconnect.apple.com/v1/builds?"+q,headers={"Authorization":"Bearer "+token})
+          with urllib.request.urlopen(req,timeout=30) as response:
+              builds=json.load(response)["data"]
+          if builds:
+              pathlib.Path(os.environ["RUNNER_TEMP"],"arpet-build-exists").touch()
+              print("Build 22 already appears in App Store Connect; skipping duplicate upload.")
+          PY
+          if test -f "$RUNNER_TEMP/arpet-build-exists"; then exit 0; fi
+          AUTH_PATH="$RUNNER_TEMP/arpet-auth.p8"
+          printf '%s' "$ASC_PRIVATE_KEY" > "$AUTH_PATH"
+          trap 'rm -f "$AUTH_PATH"' EXIT
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          p=plistlib.loads((root/"arpet-export.plist").read_bytes())
+          p.update({"destination":"upload","manageAppVersionAndBuildNumber":False})
+          (root/"arpet-upload.plist").write_bytes(plistlib.dumps(p))
+          PY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive" -exportPath "$RUNNER_TEMP/arpet-upload" -exportOptionsPlist "$RUNNER_TEMP/arpet-upload.plist" -allowProvisioningUpdates -authenticationKeyPath "$AUTH_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          echo "Upload accepted; App Store Connect processing is separate."
+
+      - name: Clean up signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/arpet.keychain-db" || true
+          rm -f "$RUNNER_TEMP/arpet.p12" "$RUNNER_TEMP/arpet.mobileprovision" "$RUNNER_TEMP/arpet-profile.plist"
+
+  verify-ar-pet-testflight:
+    needs: release-ar-pet
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Prepare verification environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/arpet-check"
+          "$RUNNER_TEMP/arpet-check/bin/pip" install --quiet PyJWT cryptography
+      - name: Confirm AR Pet Demo build, group and invitation
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/arpet-check/bin/python" <<'PY'
+          import json, os, time, urllib.request, urllib.parse, urllib.error, jwt
+          app="6853530084"
+          group="0bae461e-218e-4f56-adb3-c62875a11941"
+          def api(method,path,body=None):
+              now=int(time.time())
+              token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"],"typ":"JWT"})
+              req=urllib.request.Request("https://api.appstoreconnect.apple.com/v1/"+path,data=json.dumps(body).encode() if body is not None else None,method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      raw=r.read()
+                      return r.status,json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as e:
+                  try: code=json.loads(e.read())["errors"][0]["code"]
+                  except Exception: code="UNKNOWN"
+                  print(method,path.split("?")[0],"HTTP",e.code,code,flush=True)
+                  return e.code,{}
+          for _ in range(24):
+              _,data=api("GET","apps/"+app+"/builds?limit=50")
+              items=[b for b in data.get("data",[]) if b["attributes"]["version"]=="22"]
+              if len(items)==1:
+                  b=items[0]
+                  processing=b["attributes"]["processingState"]
+                  print("Build 22 processing:",processing,flush=True)
+                  if processing=="VALID": break
+                  if processing in ("FAILED","INVALID"): raise SystemExit("Apple rejected build 22")
+              time.sleep(15)
+          else: raise SystemExit("Build 22 has not finished Apple processing")
+          bid=b["id"]
+          assert not b["attributes"]["expired"],"Build expired"
+          print("Confirmed AR Pet Demo build 22 is VALID and not expired",flush=True)
+          status,detail=api("GET","builds/"+bid+"/buildBetaDetail")
+          assert status==200,"Cannot verify internal build state"
+          state=detail.get("data",{}).get("attributes",{}).get("internalBuildState")
+          print("Internal build state:",state,flush=True)
+          if state=="MISSING_EXPORT_COMPLIANCE":
+              # Audited revision eadc879: local ARKit/RealityKit, SwiftUI, Apple on-device Speech APIs and bundled USDZ assets only;
+              # no third-party encryption, networking or cryptographic implementation.
+              rc,_=api("PATCH","builds/"+bid,{"data":{"type":"builds","id":bid,"attributes":{"usesNonExemptEncryption":False}}})
+              assert rc in (200,204),"Apple did not accept truthful encryption exemption"
+              print("Apple accepted no-non-exempt-encryption setting for AR Pet Demo",flush=True)
+          for attempt in range(18):
+              status,detail=api("GET","builds/"+bid+"/buildBetaDetail")
+              state=detail.get("data",{}).get("attributes",{}).get("internalBuildState")
+              print("Internal build state:",state,flush=True)
+              if state=="IN_BETA_TESTING": break
+              if state=="READY_FOR_BETA_TESTING" and attempt>=12: break
+              if state in ("PROCESSING_EXCEPTION","EXPIRED","IN_EXPORT_COMPLIANCE_REVIEW"): raise SystemExit("Build is not yet eligible for internal testing: "+state)
+              time.sleep(10)
+          else: raise SystemExit("Apple has not yet made the build available for testing")
+          _,groups=api("GET","apps/"+app+"/betaGroups?limit=100")
+          match=[g for g in groups.get("data",[]) if g["id"]==group]
+          if not match:
+              _,data=api("GET","betaGroups/"+group)
+              if data.get("data",{}).get("id")==group: match=[data["data"]]
+          if match:
+              assert match[0]["attributes"]["isInternalGroup"],"Expected internal group"
+              print("Verified designated internal group; auto all builds:",match[0]["attributes"].get("hasAccessToAllBuilds"),flush=True)
+          status,assigned=api("GET","betaGroups/"+group+"/builds?limit=100")
+          if status!=200:
+              status,assigned=api("GET","betaGroups/"+group+"/relationships/builds?limit=100")
+          linked=bid in {x["id"] for x in assigned.get("data",[])}
+          if not linked and match and match[0]["attributes"].get("hasAccessToAllBuilds"):
+              linked=True
+              print("Verified automatic access to all eligible builds",flush=True)
+          if not linked:
+              status,_=api("POST","betaGroups/"+group+"/relationships/builds",{"data":[{"type":"builds","id":bid}]})
+              if status in (200,204):
+                  print("App Store Connect accepted internal group assignment",flush=True)
+                  linked=True
+              elif status==409:
+                  status,assigned=api("GET","betaGroups/"+group+"/relationships/builds?limit=100")
+                  linked=bid in {x["id"] for x in assigned.get("data",[])}
+              if not linked and match and match[0]["attributes"].get("hasAccessToAllBuilds"):
+                  print("Group has access to all builds; explicit build relationship unavailable",flush=True)
+                  linked=True
+          assert linked,"Could not verify internal group assignment"
+          print("Confirmed internal group can access build 22",flush=True)
+          status,testers=api("GET","betaGroups/"+group+"/betaTesters?limit=100")
+          if status!=200:
+              raise SystemExit("Tester verification endpoint unavailable")
+          members=testers.get("data",[])
+          if len(members)!=1:
+              raise SystemExit("Expected exactly the one user approved for this internal group; no invitation sent")
+          tester=members[0]
+          attrs=tester.get("attributes",{})
+          state=attrs.get("state")
+          print("Verified unique internal tester; state:",state,flush=True)
+          if state in ("INVITED","ACCEPTED","INSTALLED"):
+              print("Tester already invited or active; no duplicate invitation",flush=True)
+          elif state=="NOT_INVITED":
+              rc,_=api("POST","betaTesterInvitations",{"data":{"type":"betaTesterInvitations","relationships":{"app":{"data":{"type":"apps","id":app}},"betaTester":{"data":{"type":"betaTesters","id":tester["id"]}}}}})
+              if rc not in (200,201,204): raise SystemExit("Apple did not confirm invitation request")
+              print("Apple accepted email invitation request for the designated tester",flush=True)
+          else:
+              print("Invitation state unavailable or unexpected; do not send duplicate without checking",flush=True)
+              raise SystemExit("Unable to confirm invitation state")
+          PY
