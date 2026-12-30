@@ -40,6 +40,20 @@ final class ARMeasureMathTests: XCTestCase {
     }
 
 
+    func testLevelQuarterTurnsAreAlignedOnlyWhenUpright() {
+        for angle in [0.0, 90, -90, 180, -180, 89.8, -90.2, 179.8, -179.8] {
+            XCTAssertTrue(rulerLevelAligned(angle: angle, allowsQuarterTurns: true), "\(angle)")
+        }
+        for angle in [0.7, 45, 89, -89, 91, 135, 179, -179] {
+            XCTAssertFalse(rulerLevelAligned(angle: angle, allowsQuarterTurns: true), "\(angle)")
+        }
+        XCTAssertTrue(rulerLevelAligned(angle: 0.2, allowsQuarterTurns: false))
+        XCTAssertFalse(rulerLevelAligned(angle: 90, allowsQuarterTurns: false))
+        XCTAssertFalse(rulerLevelAligned(angle: -90, allowsQuarterTurns: false))
+        XCTAssertFalse(rulerLevelAligned(angle: 180, allowsQuarterTurns: false))
+        XCTAssertFalse(rulerLevelAligned(angle: .nan, allowsQuarterTurns: true))
+    }
+
     // MARK: - 辅助
 
     private func makeK(fx: Float, fy: Float, cx: Float, cy: Float) -> simd_float3x3 {
