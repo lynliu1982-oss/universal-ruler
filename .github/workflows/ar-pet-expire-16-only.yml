@@ -1,0 +1,83 @@
+name: AR Pet Demo · retire TestFlight 1.0 (16) only
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ar-pet-expire-16-only.yml
+permissions:
+  contents: read
+concurrency: ar-pet-expire-only-1-0-16
+jobs:
+  retire-16:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Prepare verification environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/arpet-check"
+          "$RUNNER_TEMP/arpet-check/bin/pip" install --quiet PyJWT cryptography
+      - name: Confirm app, version and build, then expire only 16 and read back
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/arpet-check/bin/python" <<'PY'
+          import json, os, time, urllib.request, urllib.parse, urllib.error, jwt
+          app="6853530084"
+          def api(method,path,body=None):
+              now=int(time.time())
+              token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"],"typ":"JWT"})
+              req=urllib.request.Request("https://api.appstoreconnect.apple.com/v1/"+path,data=json.dumps(body).encode() if body is not None else None,method=method,headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      raw=r.read()
+                      return r.status,json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as e:
+                  try: code=json.loads(e.read())["errors"][0]["code"]
+                  except Exception: code="UNKNOWN"
+                  print(method,path.split("?")[0],"HTTP",e.code,code,flush=True)
+                  return e.code,{}
+          from urllib.parse import urlencode
+          def read(path):
+              status,resp=api("GET",path)
+              if status!=200: raise SystemExit("Apple read failed: "+str(status))
+              return resp
+          info=read("apps/"+app)["data"]
+          if info["id"]!="6853530084" or info["attributes"]["bundleId"]!="com.lennywang1331.arpetdemo":
+              raise SystemExit("Incorrect application")
+          def lookup(number):
+              return read("builds?"+urlencode({"filter[app]":app,"filter[version]":number,"include":"preReleaseVersion","limit":10}))
+          for attempt in range(48):
+              response=lookup("16")
+              builds=response["data"]
+              if len(builds)>1: raise SystemExit("Ambiguous build")
+              if builds:
+                  build=builds[0]
+                  if build["type"]!="builds" or build["attributes"]["version"]!="16":
+                      raise SystemExit("Unexpected build")
+                  state=build["attributes"]["processingState"]
+                  print("Build 16 state:",state,flush=True)
+                  if state=="VALID" or build["attributes"]["expired"]: break
+                  if state in ("FAILED","INVALID"): raise SystemExit("Not eligible for testing: "+state)
+              time.sleep(10)
+          else: raise SystemExit("Build 16 not visible or still processing")
+          version=build["relationships"]["preReleaseVersion"]["data"]["id"]
+          versions=[v["attributes"]["version"] for v in response.get("included",[]) if v["type"]=="preReleaseVersions" and v["id"]==version]
+          if versions!=["1.0"]: raise SystemExit("Version mismatch")
+          bid=build["id"]
+          print("Verified AR Pet Demo 1.0 build 16",flush=True)
+          if not build["attributes"]["expired"]:
+              status,_=api("PATCH","builds/"+bid,{"data":{"type":"builds","id":bid,"attributes":{"expired":True}}})
+              if status not in (200,204): raise SystemExit("Expire refused: "+str(status))
+          for attempt in range(12):
+              item=read("builds/"+bid)["data"]
+              if item["id"]==bid and item["attributes"]["version"]=="16" and item["attributes"]["expired"] is True:
+                  print("Verified AR Pet Demo 1.0 (16) expired=true",flush=True)
+                  break
+              time.sleep(5)
+          else: raise SystemExit("Expiration not confirmed")
+          for other in lookup("15")["data"]:
+              print("Build 15 read only:",other["attributes"]["processingState"],"expired:",other["attributes"]["expired"],flush=True)
+          PY
