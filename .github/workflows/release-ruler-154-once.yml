@@ -1,4 +1,4 @@
-name: Universal Ruler Build 154 signed release
+name: Universal Ruler Build 155 signed release
 on:
   push:
     branches: ['codex/ruler-home-154']
@@ -6,13 +6,13 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: universal-ruler-build-154
+  group: universal-ruler-build-155
   cancel-in-progress: false
 
 jobs:
   build-ios:
     timeout-minutes: 38
-    if: github.event.head_commit.message == 'Archive and distribute Ruler 154 home gesture fix'
+    if: github.event.head_commit.message == 'Deliver Ruler 155 after all simulator interaction checks'
     # Xcode version selection: same verified approach as the shared workflow —
     # Use standard macOS 26 Intel capacity while ARM64 hosted runners are congested.
     # The "Show Xcode version" step below prints the exact version used so
@@ -23,7 +23,7 @@ jobs:
       - name: Checkout app code
         uses: actions/checkout@v4
         with:
-          ref: 5ddb171199143d325eb2a758618afaeb4637ad8e
+          ref: 54f4ea8f96f973016e63500347a398c93c4b4d16
           persist-credentials: false
 
       - name: Show Xcode version
@@ -143,8 +143,8 @@ jobs:
               assert len(names) == 1
               p = plistlib.loads(z.read(names[0]))
               assert p["CFBundleIdentifier"] == "com.lennywang1331.universalruler"
-              assert p["CFBundleVersion"] == "154"
-              print("Verified Universal Ruler 154 IPA")
+              assert p["CFBundleVersion"] == "155"
+              print("Verified Universal Ruler 155 IPA")
           PY
           echo "Uploading $IPA"
           if ! xcrun altool --upload-app -f "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" -t ios 2>&1 | tee "$RUNNER_TEMP/altool.log"; then
@@ -164,7 +164,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/bin/pip" install --quiet "PyJWT[crypto]==2.10.1"
-      - name: Confirm processed Build 154 and internal group
+      - name: Confirm processed Build 155 and internal group
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -179,7 +179,7 @@ jobs:
           PRIV = os.environ["ASC_PRIVATE_KEY"]
           APP_ID = "6842782412"
           GROUP_ID = "6b9c8578-0846-4d78-9791-cddea037e2df"  # 万能尺 内部测试
-          VERSION = "154"
+          VERSION = "155"
           BASE = "https://api.appstoreconnect.apple.com"
           
           def token():
@@ -204,34 +204,34 @@ jobs:
               return None
           
           def read_build():
-              data = safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]=154&limit=5") or {}
-              return next((item for item in data.get('data',[]) if item['attributes']['version']=='154'),None)
+              data = safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]=155&limit=5") or {}
+              return next((item for item in data.get('data',[]) if item['attributes']['version']=='155'),None)
           
           def group_status(bid):
               group = safe_get(f"/v1/betaGroups/{GROUP_ID}/builds?limit=200") or {}
               detail = safe_get(f"/v1/builds/{bid}/buildBetaDetail") or {}
               state = detail.get("data",{}).get("attributes",{}).get("internalBuildState")
               member = any(x["id"]==bid for x in group.get("data",[]))
-              print("Ruler 154 internal state",state,"member",member)
+              print("Ruler 155 internal state",state,"member",member)
               return state,member
           
           for attempt in range(90):
               item = read_build()
               if item:
                   state = item["attributes"].get("processingState")
-                  print("Ruler 154 build",state)
+                  print("Ruler 155 build",state)
                   if state == "VALID": break
                   if state in ["FAILED","INVALID"]: sys.exit("Build failed validation")
               if attempt%4 == 0:
                   d = safe_get(f"/v1/apps/{APP_ID}/buildUploads?limit=50") or {}
                   for upload in d.get('data',[]):
                       a = upload["attributes"]
-                      if str(a.get("cfBundleVersion"))!="154": continue
+                      if str(a.get("cfBundleVersion"))!="155": continue
                       status = (a.get("state") or {}).get("state")
-                      print("Ruler 154 upload state",status)
+                      print("Ruler 155 upload state",status)
                       if status == "FAILED":
                           for e in a["state"].get("errors") or []:
-                              print("Ruler 154 error",e.get("code"),str(e.get("description"))[:250])
+                              print("Ruler 155 error",e.get("code"),str(e.get("description"))[:250])
                           sys.exit("Apple delivery failed")
               time.sleep(20)
           else:
@@ -241,13 +241,13 @@ jobs:
           for retry in range(30):
               state,member = group_status(bid)
               if state == "IN_BETA_TESTING" and member:
-                  print("Verified internal group for build 154")
+                  print("Verified internal group for build 155")
                   break
               if not member and retry in [0,8,16]:
                   try:
                       response = api("POST",f"/v1/betaGroups/{GROUP_ID}/relationships/builds",{"data":[{"type":"builds","id":bid}]})
-                      print("Ruler 154 assignment",response[0])
-                  except urllib.error.HTTPError as e: print("Ruler 154 group response",e.code)
+                      print("Ruler 155 assignment",response[0])
+                  except urllib.error.HTTPError as e: print("Ruler 155 group response",e.code)
               time.sleep(10)
           else:
               sys.exit("Internal status not confirmed")
