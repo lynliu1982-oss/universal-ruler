@@ -27,6 +27,49 @@ enum RulerLanguage {
     }
 }
 
+// A tap or one continuous stationary hold. No pan recognizer on the tile:
+// movement before the hold belongs to the enclosing scroll view.
+private struct HomeCardInput: UIViewRepresentable {
+    let activate: () -> Void
+    let press: (UIGestureRecognizer.State, CGPoint) -> Void
+
+    final class Coordinator: NSObject {
+        var input: HomeCardInput
+        init(_ input: HomeCardInput) { self.input = input }
+
+        @objc func tapped(_ gesture: UITapGestureRecognizer) {
+            if gesture.state == .ended { input.activate() }
+        }
+
+        @objc func held(_ gesture: UILongPressGestureRecognizer) {
+            guard let window = gesture.view?.window else {
+                input.press(.cancelled, .zero)
+                return
+            }
+            input.press(gesture.state, gesture.location(in: window))
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
+        hold.minimumPressDuration = 0.40
+        hold.allowableMovement = 8
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
+        tap.require(toFail: hold)
+        view.addGestureRecognizer(hold)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.input = self
+    }
+}
+
 struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
@@ -45,7 +88,8 @@ struct ContentView: View {
     @State private var gridFrame: CGRect = .zero
     @State private var finger: CGPoint?
     @State private var grabOffset: CGSize = .zero
-    @GestureState private var reorderGestureActive = false
+    @State private var selectedModule: HomeModule?
+    @Environment(\.scenePhase) private var scenePhase
     @ScaledMetric(relativeTo: .title3) private var titleHeight: CGFloat = 28
     @ScaledMetric(relativeTo: .footnote) private var detailHeight: CGFloat = 36
     private let columnGap: CGFloat = 10
@@ -113,41 +157,34 @@ struct ContentView: View {
         grabOffset = .zero
     }
 
-    // Custom floating card replaces the system's rectangular drag snapshot.
-    // The original card stays mounted for the entire gesture and occupies its
-    // insertion slot invisibly, so every neighbour moves one position in order.
-    private func reorderGesture(for item: HomeModule, width: CGFloat) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.32, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .updating($reorderGestureActive) { value, active, _ in
-                if case .second(true, _) = value { active = true }
-            }
-            .onChanged { value in
-                guard case .second(true, let movement) = value,
-                      gridFrame.width > 0,
-                      let movement, dragging == nil || dragging == item else { return }
-                if dragging == nil {
-                    guard let index = homeOrder.firstIndex(of: item) else { return }
-                    let initial = center(of: index, width: width)
-                    grabOffset = CGSize(width: movement.startLocation.x - gridFrame.minX - initial.x,
-                                        height: movement.startLocation.y - gridFrame.minY - initial.y)
-                    dragging = item
-                    preview = homeOrder
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                }
-                finger = movement.location
-                updateOrder(width: width)
-            }
-            .onEnded { value in
-                guard dragging == item else { return }
-                if case .second(true, let movement) = value, let movement {
-                    finger = movement.location
-                    updateOrder(width: width)
-                    finishDrag(commit: true)
-                } else {
-                    finishDrag(commit: false)
-                }
-            }
+    private func openModule(_ item: HomeModule) {
+        guard dragging == nil, selectedModule == nil else { return }
+        selectedModule = item
+    }
+
+    private func handlePress(_ state: UIGestureRecognizer.State, on item: HomeModule,
+                             at point: CGPoint, width: CGFloat) {
+        switch state {
+        case .began:
+            guard dragging == nil, selectedModule == nil, gridFrame.width > 0,
+                  let index = homeOrder.firstIndex(of: item) else { return }
+            let initial = center(of: index, width: width)
+            grabOffset = CGSize(width: point.x - gridFrame.minX - initial.x,
+                                height: point.y - gridFrame.minY - initial.y)
+            dragging = item
+            preview = homeOrder
+            finger = point
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        case .changed, .ended:
+            guard dragging == item else { return }
+            finger = point
+            updateOrder(width: width)
+            if state == .ended { finishDrag(commit: true) }
+        case .cancelled, .failed:
+            if dragging == item { finishDrag(commit: false) }
+        default:
+            break
+        }
     }
 
     private func moduleInfo(_ item: HomeModule) -> (title: LocalizedStringKey, detail: LocalizedStringKey, image: String) {
@@ -214,15 +251,24 @@ struct ContentView: View {
         .contentShape(shape)
     }
 
-    private func homeTile(_ item: HomeModule) -> some View {
+    private func homeTile(_ item: HomeModule, width: CGFloat) -> some View {
         let info = moduleInfo(item)
-        return NavigationLink(destination: destination(for: item)) {
+        return ZStack {
+            // Keep the recognizers mounted when the floating artwork takes over.
             homeCard(item)
+                .allowsHitTesting(false)
+                .opacity(dragging == item ? 0 : 1)
+            HomeCardInput(activate: { openModule(item) }) { state, point in
+                handlePress(state, on: item, at: point, width: width)
+            }
         }
-        .buttonStyle(.plain)
+        .frame(width: tileWidth(width), height: tileHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(info.title))
         .accessibilityHint(Text(info.detail))
+        .accessibilityIdentifier("home.card." + item.rawValue)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { openModule(item) }
     }
 
     private func homeGrid(width: CGFloat) -> some View {
@@ -230,10 +276,7 @@ struct ContentView: View {
         return ZStack(alignment: .topLeading) {
             ForEach(homeOrder, id: \.self) { item in
                 let index = order.firstIndex(of: item) ?? 0
-                homeTile(item)
-                    .frame(width: tileWidth(width), height: tileHeight)
-                    .highPriorityGesture(reorderGesture(for: item, width: width))
-                    .opacity(dragging == item ? 0 : 1)
+                homeTile(item, width: width)
                     .position(center(of: index, width: width))
                     .animation(.spring(response: 0.28, dampingFraction: 0.88), value: index)
                     .id(item)
@@ -257,13 +300,11 @@ struct ContentView: View {
             gridFrame = frame
             if dragging != nil { updateOrder(width: width) }
         }
-        .onChange(of: reorderGestureActive) { _, active in
-            if !active && dragging != nil {
-                // A cancelled gesture must restore the original order.
-                DispatchQueue.main.async {
-                    if !reorderGestureActive && dragging != nil { finishDrag(commit: false) }
-                }
-            }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active && dragging != nil { finishDrag(commit: false) }
+        }
+        .onDisappear {
+            if dragging != nil { finishDrag(commit: false) }
         }
     }
 
@@ -311,6 +352,9 @@ struct ContentView: View {
                 }
                 .background { RulerBackdrop() }
                 }
+            }
+            .navigationDestination(item: $selectedModule) { item in
+                destination(for: item)
             }
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
@@ -2737,7 +2781,12 @@ private struct RulerPaywall: View {
                         ForEach(tools.indices, id: \.self) { index in
                             VStack(spacing: 3) {
                                 Image(tools[index].0).resizable().scaledToFit()
-                                    .frame(height: height * 0.083).accessibilityHidden(true)
+                                    .frame(height: height * 0.065)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: height * 0.092)
+                                    .modifier(HomeToolGlass(shape: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+                                    .accessibilityHidden(true)
                                 Text(tools[index].1).font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.black.opacity(0.72))
                                     .minimumScaleFactor(0.77).fixedSize(horizontal: false, vertical: true)
@@ -2746,10 +2795,7 @@ private struct RulerPaywall: View {
                     }
                     Spacer(minLength: 2)
                     checkout
-                    HStack(spacing: 0) {
-                        footer.frame(maxWidth: .infinity)
-                        DeveloperBadge(compact: true)
-                    }
+                    footer.frame(maxWidth: .infinity)
                 }
                 .frame(maxWidth: 480, minHeight: max(0, proxy.size.height - 16))
                 .padding(.horizontal, 20).padding(.vertical, 8)
