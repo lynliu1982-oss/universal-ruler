@@ -40,6 +40,16 @@
                ReferencedContainer = "container:UniversalRuler.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "C15400000000000000000008"
+               BuildableName = "UniversalRulerUITests.xctest"
+               BlueprintName = "UniversalRulerUITests"
+               ReferencedContainer = "container:UniversalRuler.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction
