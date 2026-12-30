@@ -1,4 +1,4 @@
-name: Ruler 155 simulator acceptance
+name: Ruler 155 iPhone 13 Pro acceptance
 on:
   push:
     branches: ['codex/ruler-home-154']
@@ -7,19 +7,24 @@ permissions:
   contents: read
 jobs:
   ui:
-    if: github.event.head_commit.message == 'Test 155 tap scroll and drag with stable home card geometry'
-    runs-on: macos-26
+    if: github.event.head_commit.message == 'Confirm Ruler 155 interaction tests on iPhone 13 Pro'
+    runs-on: macos-15
     timeout-minutes: 28
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 54f4ea8f96f973016e63500347a398c93c4b4d16
           persist-credentials: false
       - name: Prepare an iOS simulator
         run: |
           set -euo pipefail
+          XCODE=$(python3 -c 'import glob, re; apps=[x for x in glob.glob("/Applications/Xcode_26*.app") if re.search(r"Xcode_26(\.\d+)*\.app$",x)];print(max(apps,key=lambda s:tuple(map(int,re.findall(r"\d+",s)))))')
+          sudo xcode-select -s "$XCODE/Contents/Developer"
           xcodebuild -version
           if ! xcrun metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
-          SIM=$(xcrun simctl list devices available -j | python3 -c 'import sys,json; print(next(d["udid"] for devs in json.load(sys.stdin)["devices"].values() for d in devs if d["name"].startswith("iPhone")))')
+          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; items=[v for v in json.load(sys.stdin)["runtimes"] if v["isAvailable"] and v["name"].startswith("iOS ")]; print(max(items,key=lambda r:tuple(int(x) for x in r["version"].split(".")))["identifier"])')
+          SIM=$(xcrun simctl create "Ruler iPhone 13 Pro" com.apple.CoreSimulator.SimDeviceType.iPhone-13-Pro "$RUNTIME")
+          echo "Using runtime $RUNTIME"
           xcrun simctl list devices | grep "$SIM"
           echo "SIM=$SIM" >> "$GITHUB_ENV"
           xcrun simctl boot "$SIM" || true
