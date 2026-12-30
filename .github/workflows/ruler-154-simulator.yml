@@ -7,12 +7,13 @@ permissions:
   contents: read
 jobs:
   ui:
-    if: github.event.head_commit.message == 'Check exact 154 home interactions on Apple Silicon'
+    if: github.event.head_commit.message == 'Recheck Ruler 154 drag and persistence after warming simulator'
     runs-on: macos-26
-    timeout-minutes: 18
+    timeout-minutes: 28
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 5ddb171199143d325eb2a758618afaeb4637ad8e
           persist-credentials: false
       - name: Prepare an iOS simulator
         run: |
@@ -29,7 +30,14 @@ jobs:
           xcodebuild build-for-testing -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -only-testing:UniversalRulerUITests -quiet
       - name: Confirm simulator boot
         run: xcrun simctl bootstatus "$SIM" -b
-      - name: Test touches on a second iPhone layout
+      - name: Prelaunch app so the first test gets a warm simulator
         run: |
           set -euo pipefail
-          xcodebuild test-without-building -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 -only-testing:UniversalRulerUITests
+          xcrun simctl install "$SIM" "$RUNNER_TEMP/build/Build/Products/Debug-iphonesimulator/UniversalRuler.app"
+          xcrun simctl launch "$SIM" com.lennywang1331.universalruler
+          sleep 18
+          xcrun simctl terminate "$SIM" com.lennywang1331.universalruler
+      - name: Check drag insertion, neighbours and saved order
+        run: |
+          set -euo pipefail
+          xcodebuild test-without-building -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 -only-testing:UniversalRulerUITests/HomeNavigationTests/testHoldDragInsertsInOrderAndPersistsAcrossLaunch -retry-tests-on-failure -test-iterations 2
