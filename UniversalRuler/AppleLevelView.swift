@@ -13,7 +13,7 @@ enum AppleLevelZone {
 }
 
 /// 重力 60Hz 采样 + 一阶低通；分区带滞回，避免边界抖动。
-/// 竖握/过渡显示横滚角 roll，平放显示总倾角 tilt；非过渡区且 |角度| < 0.5° 即水平（绿）。
+/// 竖握时接近 0°、±90°、±180° 变绿；平放时仅总倾角接近 0° 变绿。
 private final class AppleLevelModel: ObservableObject {
     @Published private(set) var g = SIMD3<Double>(0, -1, 0)
     @Published private(set) var zone: AppleLevelZone = .upright
@@ -70,7 +70,7 @@ private final class AppleLevelModel: ObservableObject {
         } else {
             newAngle = atan2(g.x, -g.y) * 180 / .pi
         }
-        let newLevel = newZone != .transition && abs(newAngle) < 0.5
+        let newLevel = newZone != .transition && rulerLevelAligned(angle: newAngle, allowsQuarterTurns: newZone == .upright)
         if newLevel && !isLevel { levelPulse += 1 }
         if newZone != zone { zone = newZone }
         if abs(newAngle - angle) > 0.005 { angle = newAngle }
@@ -176,7 +176,8 @@ struct AppleLevelView: View {
     @ViewBuilder
     private func readout(size: CGSize) -> some View {
         ZStack {
-            Text("\(Int(level.angle.rounded()))°")
+            let degrees = Int(level.angle.rounded())
+            Text("\(degrees == -180 ? 180 : degrees)°")
                 .font(.system(size: 64, weight: .light).monospacedDigit())
                 .foregroundStyle(.white)
                 .position(x: size.width / 2, y: size.height / 2 + (level.zone == .flat ? 0 : 64))
