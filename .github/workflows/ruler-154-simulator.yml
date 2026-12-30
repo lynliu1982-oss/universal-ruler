@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   ui:
-    if: github.event.head_commit.message == 'Recheck Ruler 154 drag and persistence after warming simulator'
+    if: github.event.head_commit.message == 'Trace the failed Ruler 154 drag in the simulator only'
     runs-on: macos-26
     timeout-minutes: 28
     steps:
@@ -24,6 +24,26 @@ jobs:
           xcrun simctl list devices | grep "$SIM"
           echo "SIM=$SIM" >> "$GITHUB_ENV"
           xcrun simctl boot "$SIM" || true
+      - name: Observe recognizer and order changes only in disposable simulator
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          f=Path('UniversalRuler/ContentView.swift')
+          s=f.read_text()
+          s=s.replace('struct ContentView: View {','''private func traceHome(_ message: String) {
+              let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("homeTrace.log")
+              var lines = (try? Data(contentsOf: url)) ?? Data()
+              lines.append(Data((message + "\\n").utf8))
+              try? lines.write(to: url)
+          }
+
+          struct ContentView: View {''')
+          s=s.replace('switch state {','traceHome("state=\\(state.rawValue) tile=\\(item.rawValue) point=\\(point) dragging=\\(dragging?.rawValue ?? \"-\") frame=\\(gridFrame) width=\\(width)")\n        switch state {',1)
+          s=s.replace('if commit, let preview','traceHome("finish=\\(commit) next=\\(String(describing: preview)) order=\\(savedOrder)")\n        if commit, let preview',1)
+          s=s.replace('next.insert(dragging, at: target)','next.insert(dragging, at: target)\n        traceHome("target=\\(target) point=\\(point) idx=\\(from)")',1)
+          s=s.replace('gridFrame = frame','traceHome("layout \\(frame)")\n            gridFrame = frame',1)
+          f.write_text(s)
+          PY
       - name: Compile Ruler and the actual UI test runner
         run: |
           set -euo pipefail
@@ -41,3 +61,9 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild test-without-building -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 -only-testing:UniversalRulerUITests/HomeNavigationTests/testHoldDragInsertsInOrderAndPersistsAcrossLaunch -retry-tests-on-failure -test-iterations 2
+
+      - name: Collect home gesture trace
+        if: always()
+        run: |
+          container=$(xcrun simctl get_app_container "$SIM" com.lennywang1331.universalruler data)
+          tail -n 130 "$container/Documents/homeTrace.log" || true
