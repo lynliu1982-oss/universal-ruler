@@ -31,22 +31,30 @@ enum RulerLanguage {
 // movement before the hold belongs to the enclosing scroll view.
 private struct HomeCardInput: UIViewRepresentable {
     let activate: () -> Void
-    let press: (UIGestureRecognizer.State, CGPoint) -> Void
+    let press: (UIGestureRecognizer.State, CGPoint, CGRect) -> Void
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var input: HomeCardInput
         init(_ input: HomeCardInput) { self.input = input }
+
+        // A moving finger fails the hold at 8 pt and the scroll pan takes over.
+        // Once the hold begins, that same pan must not cancel the reorder.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard let scroll = other.view as? UIScrollView else { return false }
+            return other === scroll.panGestureRecognizer
+        }
 
         @objc func tapped(_ gesture: UITapGestureRecognizer) {
             if gesture.state == .ended { input.activate() }
         }
 
         @objc func held(_ gesture: UILongPressGestureRecognizer) {
-            guard let window = gesture.view?.window else {
-                input.press(.cancelled, .zero)
+            guard let view = gesture.view, let window = view.window else {
+                input.press(.cancelled, .zero, .zero)
                 return
             }
-            input.press(gesture.state, gesture.location(in: window))
+            input.press(gesture.state, gesture.location(in: window), view.convert(view.bounds, to: window))
         }
     }
 
@@ -56,6 +64,7 @@ private struct HomeCardInput: UIViewRepresentable {
         let view = UIView()
         view.backgroundColor = .clear
         let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
+        hold.delegate = context.coordinator
         hold.minimumPressDuration = 0.40
         hold.allowableMovement = 8
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
@@ -98,11 +107,6 @@ struct ContentView: View {
     private var tileHeight: CGFloat { artworkHeight + titleHeight + detailHeight + 38 }
     private var columnCount: Int { dynamicTypeSize.isAccessibilitySize ? 1 : 2 }
     private var ink: Color { colorScheme == .dark ? Color(red: 0.88, green: 0.94, blue: 0.86) : Color(red: 0.08, green: 0.25, blue: 0.15) }
-
-    private struct GridFrameKey: PreferenceKey {
-        static var defaultValue: CGRect { .zero }
-        static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
-    }
 
     private var homeOrder: [HomeModule] {
         var seen = Set<HomeModule>()
@@ -163,14 +167,16 @@ struct ContentView: View {
     }
 
     private func handlePress(_ state: UIGestureRecognizer.State, on item: HomeModule,
-                             at point: CGPoint, width: CGFloat) {
+                             at point: CGPoint, tile: CGRect, width: CGFloat) {
         switch state {
         case .began:
-            guard dragging == nil, selectedModule == nil, gridFrame.width > 0,
+            guard dragging == nil, selectedModule == nil,
                   let index = homeOrder.firstIndex(of: item) else { return }
+            // Start from the touched view itself, even before a layout update arrives.
             let initial = center(of: index, width: width)
-            grabOffset = CGSize(width: point.x - gridFrame.minX - initial.x,
-                                height: point.y - gridFrame.minY - initial.y)
+            gridFrame = CGRect(x: tile.midX - initial.x, y: tile.midY - initial.y,
+                               width: width, height: gridHeight(homeOrder.count))
+            grabOffset = CGSize(width: point.x - tile.midX, height: point.y - tile.midY)
             dragging = item
             preview = homeOrder
             finger = point
@@ -258,8 +264,8 @@ struct ContentView: View {
             homeCard(item)
                 .allowsHitTesting(false)
                 .opacity(dragging == item ? 0 : 1)
-            HomeCardInput(activate: { openModule(item) }) { state, point in
-                handlePress(state, on: item, at: point, width: width)
+            HomeCardInput(activate: { openModule(item) }) { state, point, tile in
+                handlePress(state, on: item, at: point, tile: tile, width: width)
             }
         }
         .frame(width: tileWidth(width), height: tileHeight)
@@ -275,7 +281,10 @@ struct ContentView: View {
         let order = preview ?? homeOrder
         return ZStack(alignment: .topLeading) {
             ForEach(homeOrder, id: \.self) { item in
-                let index = order.firstIndex(of: item) ?? 0
+                // Keep the active touch surface still. Only the floating copy
+                // follows the finger and the surrounding cards move into place.
+                let slots = item == dragging ? homeOrder : order
+                let index = slots.firstIndex(of: item) ?? 0
                 homeTile(item, width: width)
                     .position(center(of: index, width: width))
                     .animation(.spring(response: 0.28, dampingFraction: 0.88), value: index)
@@ -291,12 +300,9 @@ struct ContentView: View {
             }
         }
         .frame(width: width, height: gridHeight(order.count))
-        .background {
-            GeometryReader { proxy in
-                Color.clear.preference(key: GridFrameKey.self, value: proxy.frame(in: .global))
-            }
-        }
-        .onPreferenceChange(GridFrameKey.self) { frame in
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .global)
+        } action: { frame in
             gridFrame = frame
             if dragging != nil { updateOrder(width: width) }
         }
