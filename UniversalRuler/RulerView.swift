@@ -37,13 +37,38 @@ struct RulerView: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 MeasurementLinesOverlay(inches: inches, pxPerMm: scale, size: geometry.size,
                                         topInset: top, bottomInset: bottom)
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.left").font(.headline)
-                        .frame(width: 44, height: 44)
-                        .modifier(RulerButtonGlass(shape: Circle()))
+                HStack(spacing: 10) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left").font(.headline)
+                            .frame(width: 44, height: 44)
+                            .modifier(RulerButtonGlass(shape: Circle()))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
+
+                    // Uses the same persisted preference as Settings, without
+                    // changing calibration or the two physical measurement lines.
+                    Button { inches.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Text(verbatim: "cm")
+                                .font(.subheadline.weight(inches ? .regular : .bold))
+                                .foregroundStyle(inches ? Color.secondary : Color.primary)
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(verbatim: "in")
+                                .font(.subheadline.weight(inches ? .bold : .regular))
+                                .foregroundStyle(inches ? Color.primary : Color.secondary)
+                        }
+                        .padding(.horizontal, 13)
+                        .frame(minHeight: 44)
+                        .modifier(RulerButtonGlass(shape: Capsule()))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Units"))
+                    .accessibilityValue(Text(verbatim: inches ? "in" : "cm"))
+                    .accessibilityIdentifier("screenRuler.units")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Back")
                 .padding(.leading, 12).padding(.top, top)
             }
         }
@@ -125,7 +150,8 @@ private struct MeasurementLinesOverlay: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(.black.opacity(0.15), lineWidth: 1))
                 .frame(maxWidth: max(1, width - 108))
                 .position(x: (width - 90) / 2, y: max(minY + 84, min(maxY - 24, (y1 + y2) / 2)))
-            .allowsHitTesting(false)
+                .accessibilityIdentifier("screenRuler.distance")
+                .allowsHitTesting(false)
 
             measurementLine(y: y1, width: width) { translation in
                 if dragStartY1 == nil { dragStartY1 = y1 }
