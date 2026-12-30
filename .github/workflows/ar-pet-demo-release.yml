@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ar-pet-demo-testflight-build-9
+  group: ar-pet-demo-testflight-build-15
   cancel-in-progress: false
 jobs:
   release-ar-pet:
@@ -19,7 +19,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lynliu1982-oss/ar-pet-demo
-          ref: 40f2e48da8936304a55d60d2ac2732c1fe6ac62d
+          ref: dd0c41c475533eb6fedfc8031dbc04a2df8d69a4
           path: ar-pet
           persist-credentials: false
 
@@ -128,7 +128,7 @@ jobs:
         working-directory: ar-pet
         run: |
           set -euo pipefail
-          xcodebuild -project ARPetDemo.xcodeproj -scheme ARPetDemo             -configuration Release -destination 'generic/platform=iOS'             -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive"             CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=Z7Q6D9UZ85             CODE_SIGN_IDENTITY="$ARPET_SIGN_ID"             PROVISIONING_PROFILE_SPECIFIER="AR Pet Demo Distribution" CURRENT_PROJECT_VERSION=9 archive
+          xcodebuild -project ARPetDemo.xcodeproj -scheme ARPetDemo             -configuration Release -destination 'generic/platform=iOS'             -archivePath "$RUNNER_TEMP/ARPetDemo.xcarchive"             CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=Z7Q6D9UZ85             CODE_SIGN_IDENTITY="$ARPET_SIGN_ID"             PROVISIONING_PROFILE_SPECIFIER="AR Pet Demo Distribution" CURRENT_PROJECT_VERSION=15 archive
 
       - name: Export AR Pet Demo IPA
         run: |
@@ -148,7 +148,7 @@ jobs:
               assert len(files)==1
               p=plistlib.loads(z.read(files[0]))
               assert p["CFBundleIdentifier"]=="com.lennywang1331.arpetdemo"
-              assert p["CFBundleVersion"]=="9"
+              assert p["CFBundleVersion"]=="15"
               for texture in ("arpet-fur-roughness.png","arpet-fur-normal-soft.png"):
                   assert any(x.endswith(".app/"+texture) for x in z.namelist()), "Missing rendering texture: "+texture
               assert p.get("NSMicrophoneUsageDescription"), "Missing microphone usage description"
@@ -178,13 +178,13 @@ jobs:
           import json, os, pathlib, time, urllib.request, urllib.parse, jwt
           now=int(time.time())
           token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"]})
-          q=urllib.parse.urlencode({"filter[app]":"6853530084","filter[version]":"9","limit":10})
+          q=urllib.parse.urlencode({"filter[app]":"6853530084","filter[version]":"15","limit":10})
           req=urllib.request.Request("https://api.appstoreconnect.apple.com/v1/builds?"+q,headers={"Authorization":"Bearer "+token})
           with urllib.request.urlopen(req,timeout=30) as response:
               builds=json.load(response)["data"]
           if builds:
               pathlib.Path(os.environ["RUNNER_TEMP"],"arpet-build-exists").touch()
-              print("Build 9 already appears in App Store Connect; skipping duplicate upload.")
+              print("Build 15 already appears in App Store Connect; skipping duplicate upload.")
           PY
           if test -f "$RUNNER_TEMP/arpet-build-exists"; then exit 0; fi
           AUTH_PATH="$RUNNER_TEMP/arpet-auth.p8"
@@ -241,24 +241,24 @@ jobs:
                   return e.code,{}
           for _ in range(24):
               _,data=api("GET","apps/"+app+"/builds?limit=50")
-              items=[b for b in data.get("data",[]) if b["attributes"]["version"]=="9"]
+              items=[b for b in data.get("data",[]) if b["attributes"]["version"]=="15"]
               if len(items)==1:
                   b=items[0]
                   processing=b["attributes"]["processingState"]
-                  print("Build 9 processing:",processing,flush=True)
+                  print("Build 15 processing:",processing,flush=True)
                   if processing=="VALID": break
-                  if processing in ("FAILED","INVALID"): raise SystemExit("Apple rejected build 9")
+                  if processing in ("FAILED","INVALID"): raise SystemExit("Apple rejected build 15")
               time.sleep(15)
-          else: raise SystemExit("Build 9 has not finished Apple processing")
+          else: raise SystemExit("Build 15 has not finished Apple processing")
           bid=b["id"]
           assert not b["attributes"]["expired"],"Build expired"
-          print("Confirmed AR Pet Demo build 9 is VALID and not expired",flush=True)
+          print("Confirmed AR Pet Demo build 15 is VALID and not expired",flush=True)
           status,detail=api("GET","builds/"+bid+"/buildBetaDetail")
           assert status==200,"Cannot verify internal build state"
           state=detail.get("data",{}).get("attributes",{}).get("internalBuildState")
           print("Internal build state:",state,flush=True)
           if state=="MISSING_EXPORT_COMPLIANCE":
-              # Audited revision 40f2e48: local ARKit/RealityKit, SwiftUI, Apple on-device Speech APIs and bundled USDZ assets only;
+              # Audited revision dd0c41c: local ARKit/RealityKit, SwiftUI, Apple on-device Speech APIs and bundled USDZ assets only;
               # no third-party encryption, networking or cryptographic implementation.
               rc,_=api("PATCH","builds/"+bid,{"data":{"type":"builds","id":bid,"attributes":{"usesNonExemptEncryption":False}}})
               assert rc in (200,204),"Apple did not accept truthful encryption exemption"
@@ -299,7 +299,7 @@ jobs:
                   print("Group has access to all builds; explicit build relationship unavailable",flush=True)
                   linked=True
           assert linked,"Could not verify internal group assignment"
-          print("Confirmed internal group can access build 9",flush=True)
+          print("Confirmed internal group can access build 15",flush=True)
           status,testers=api("GET","betaGroups/"+group+"/betaTesters?limit=100")
           if status!=200:
               raise SystemExit("Tester verification endpoint unavailable")
