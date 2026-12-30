@@ -45,6 +45,35 @@ final class HomeNavigationTests: XCTestCase {
         XCTAssertTrue(card("ar").waitForExistence(timeout: 8))
     }
 
+    func testScreenRulerUnitSwitchUpdatesReadingAndRetainsSelection() {
+        launch()
+        center("phone").tap()
+        let units = app.buttons["screenRuler.units"]
+        let reading = app.staticTexts["screenRuler.distance"]
+        XCTAssertTrue(units.waitForExistence(timeout: 10))
+        XCTAssertTrue(units.isHittable)
+        XCTAssertTrue(reading.waitForExistence(timeout: 5))
+        let original = units.value as? String
+        XCTAssertTrue(original == "cm" || original == "in")
+        let next = original == "cm" ? "in" : "cm"
+        XCTAssertTrue(reading.label.hasSuffix(" " + (original ?? "")))
+        units.tap()
+        let updated = NSPredicate(format: "value == %@", next)
+        expectation(for: updated, evaluatedWith: units)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(reading.label.hasSuffix(" " + next))
+        app.buttons["Back"].firstMatch.tap()
+        XCTAssertTrue(card("ar").waitForExistence(timeout: 8))
+        center("phone").tap()
+        XCTAssertTrue(units.waitForExistence(timeout: 8))
+        XCTAssertEqual(units.value as? String, next)
+        XCTAssertTrue(reading.label.hasSuffix(" " + next))
+        units.tap()
+        expectation(for: NSPredicate(format: "value == %@", original ?? ""), evaluatedWith: units)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(reading.label.hasSuffix(" " + (original ?? "")))
+    }
+
     func testSlideStartingOnCardsScrollsBothWaysWithoutMovingTiles() {
         launch()
         let start = card("phone").frame
