@@ -17,8 +17,9 @@ enum RulerUnit: String, CaseIterable, Identifiable {
 
     // Retain the original key so existing screen-ruler preferences carry over.
     static let inchesKey = "screenRulerUsesInches"
-    static func preferred(_ defaults: UserDefaults = .standard) -> RulerUnit {
-        defaults.bool(forKey: inchesKey) ? .inch : .cm
+    static func preferred(_ defaults: UserDefaults = .standard,
+                          locale: Locale = .autoupdatingCurrent) -> RulerUnit {
+        RulerUnitPreference.saved(defaults).unit(for: locale)
     }
 
     var id: String { rawValue }
@@ -28,6 +29,54 @@ enum RulerUnit: String, CaseIterable, Identifiable {
         case .cm: return "厘米"
         case .inch: return "英寸"
         }
+    }
+}
+
+/// A user override wins over regional conventions; app language is independent.
+enum RulerUnitPreference: String {
+    case system, metric, imperial
+
+    static let key = "rulerUnitPreference"
+
+    static func saved(_ defaults: UserDefaults = .standard) -> Self {
+        if let raw = defaults.string(forKey: key), let preference = Self(rawValue: raw) {
+            return preference
+        }
+        // Preserve existing explicit selections on upgrade. New installs follow region.
+        if let legacy = defaults.object(forKey: RulerUnit.inchesKey) as? Bool {
+            return legacy ? .imperial : .metric
+        }
+        return .system
+    }
+
+    func unit(for locale: Locale) -> RulerUnit {
+        switch self {
+        case .metric: return .cm
+        case .imperial: return .inch
+        case .system:
+            switch locale.region?.identifier {
+            case "US": return .inch
+            case "GB", "CA": return .cm
+            default: return locale.measurementSystem == .us ? .inch : .cm
+            }
+        }
+    }
+
+    func heightUnit(for locale: Locale) -> RulerUnit {
+        if self == .system, let region = locale.region?.identifier,
+           ["GB", "CA"].contains(region) {
+            return .inch
+        }
+        return unit(for: locale)
+    }
+
+    static func formatHeight(_ meters: Double, defaults: UserDefaults = .standard,
+                             locale: Locale = .autoupdatingCurrent) -> String {
+        if saved(defaults).heightUnit(for: locale) == .inch {
+            let totalInches = Int((meters / 0.0254).rounded())
+            return "\(totalInches / 12)′ \(totalInches % 12)″"
+        }
+        return String(format: "%.0f cm", meters * 100)
     }
 }
 

@@ -26,7 +26,7 @@ final class ARMeasureMathTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let initial = ARMeasureModel(defaults: defaults)
-        XCTAssertEqual(initial.unit, .cm)
+        XCTAssertEqual(initial.unit, RulerUnitPreference.system.unit(for: .autoupdatingCurrent))
         XCTAssertTrue(initial.autoSnapEndpoints)
         defaults.set(true, forKey: "screenRulerUsesInches")
         defaults.set(false, forKey: "ar.autoSnapEndpoints")
@@ -39,6 +39,50 @@ final class ARMeasureMathTests: XCTestCase {
         XCTAssertEqual(RulerUnit.preferred(defaults), .inch)
     }
 
+
+    func testRegionalUnitDefaultsAndHeight() {
+        let system = RulerUnitPreference.system
+        for region in ["en_US", "es_US"] {
+            XCTAssertEqual(system.unit(for: Locale(identifier: region)), .inch)
+            XCTAssertEqual(system.heightUnit(for: Locale(identifier: region)), .inch)
+        }
+        for region in ["en_GB", "en_CA", "fr_CA"] {
+            XCTAssertEqual(system.unit(for: Locale(identifier: region)), .cm)
+            XCTAssertEqual(system.heightUnit(for: Locale(identifier: region)), .inch)
+        }
+        for region in ["en_AU", "zh_CN", "ja_JP", "de_DE", "en_FR"] {
+            XCTAssertEqual(system.unit(for: Locale(identifier: region)), .cm)
+            XCTAssertEqual(system.heightUnit(for: Locale(identifier: region)), .cm)
+        }
+    }
+
+    func testManualUnitPreferenceOverridesRegionAndCanReturnToSystem() throws {
+        let suite = "ruler.units." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let us = Locale(identifier: "en_US")
+        let uk = Locale(identifier: "en_GB")
+        XCTAssertEqual(RulerUnitPreference.saved(defaults), .system)
+        XCTAssertEqual(RulerUnit.preferred(defaults, locale: us), .inch)
+        defaults.set(false, forKey: RulerUnit.inchesKey)
+        XCTAssertEqual(RulerUnit.preferred(defaults, locale: us), .cm)
+        defaults.set(true, forKey: RulerUnit.inchesKey)
+        XCTAssertEqual(RulerUnit.preferred(defaults, locale: uk), .inch)
+
+        defaults.set(RulerUnitPreference.metric.rawValue, forKey: RulerUnitPreference.key)
+        XCTAssertEqual(RulerUnit.preferred(defaults, locale: us), .cm)
+        XCTAssertEqual(RulerUnitPreference.formatHeight(1.7272, defaults: defaults, locale: uk), "173 cm")
+        defaults.set(RulerUnitPreference.imperial.rawValue, forKey: RulerUnitPreference.key)
+        XCTAssertEqual(RulerUnit.preferred(defaults, locale: uk), .inch)
+        XCTAssertEqual(RulerUnitPreference.formatHeight(1.7272, defaults: defaults, locale: uk), "5′ 8″")
+        XCTAssertEqual(RulerUnitPreference.formatHeight(71.8 * 0.0254, defaults: defaults, locale: uk), "6′ 0″")
+        defaults.set(RulerUnitPreference.system.rawValue, forKey: RulerUnitPreference.key)
+        XCTAssertEqual(RulerUnit.preferred(defaults, locale: uk), .cm)
+        XCTAssertEqual(RulerUnit.preferred(defaults, locale: us), .inch)
+        XCTAssertEqual(RulerUnitPreference.formatHeight(1.7272, defaults: defaults, locale: uk), "5′ 8″")
+        XCTAssertEqual(RulerUnitPreference.formatHeight(1.7272, defaults: defaults, locale: Locale(identifier: "en_AU")), "173 cm")
+        XCTAssertEqual(formatArArea(0.09290304, unit: .inch), "1.00 ft²")
+    }
 
     // MARK: - 辅助
 

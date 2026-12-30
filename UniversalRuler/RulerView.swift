@@ -15,7 +15,8 @@ private enum RulerWindowInsets {
 struct RulerView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = RulerModel()
-    @AppStorage(RulerUnit.inchesKey) private var inches = false
+    @AppStorage(RulerUnitPreference.key) private var unitPreference = RulerUnitPreference.saved()
+    private var inches: Bool { unitPreference.unit(for: .autoupdatingCurrent) == .inch }
     var body: some View {
         GeometryReader { geometry in
             let scale = model.calibration.pxPerMm

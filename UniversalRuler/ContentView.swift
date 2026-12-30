@@ -498,7 +498,7 @@ private struct RulerSettings: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var language: String
-    @AppStorage(RulerUnit.inchesKey) private var inches = false
+    @AppStorage(RulerUnitPreference.key) private var unitPreference = RulerUnitPreference.saved()
     @AppStorage("ar.autoSnapEndpoints") private var snap = true
     @AppStorage("ar.autoDetectSegments") private var detect = true
     private let languages = [
@@ -535,9 +535,11 @@ private struct RulerSettings: View {
                         }
                     }
                     group("Units", symbol: "ruler") {
-                        HStack(spacing: 6) {
-                            option(Text("Centimeters (cm)"), selected: !inches) { inches = false }
-                            option(Text("Inches (in)"), selected: inches) { inches = true }
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6),
+                                                 count: typeSize.isAccessibilitySize ? 1 : 3), spacing: 6) {
+                            option(Text("System Units"), selected: unitPreference == .system) { unitPreference = .system }
+                            option(Text("Metric (cm / m)"), selected: unitPreference == .metric) { unitPreference = .metric }
+                            option(Text("Imperial (in / ft)"), selected: unitPreference == .imperial) { unitPreference = .imperial }
                         }
                     }
                     group("AR Ruler", symbol: "viewfinder") {
@@ -950,9 +952,7 @@ private struct HeightScene: View {
                     .frame(width: size.width, height: size.height)
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(gold)
-                        Text(verbatim: RulerUnit.preferred() == .inch
-                             ? String(format: "%.1f in", Double(meters) / 0.0254)
-                             : String(format: "%.0f cm", meters * 100)).foregroundStyle(.white)
+                        Text(verbatim: RulerUnitPreference.formatHeight(Double(meters))).foregroundStyle(.white)
                     }
                     .font(.system(size: 17, weight: .semibold)).monospacedDigit().fixedSize()
                     .padding(.horizontal, 10).padding(.vertical, 7)

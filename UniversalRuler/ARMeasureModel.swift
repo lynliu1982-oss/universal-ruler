@@ -59,13 +59,13 @@ func formatArDistance(_ meters: Double, unit: RulerUnit) -> String {
     }
 }
 
-/// 面积格式化（苹果测距仪的写法）：厘米一位小数，英寸两位小数。
+/// 面积格式化：公制平方厘米，英制平方英尺。
 func formatArArea(_ sqMeters: Double, unit: RulerUnit) -> String {
     switch unit {
     case .cm:
         return String(format: "%.1f cm²", sqMeters * 10_000)
     case .inch:
-        return String(format: "%.2f in²", sqMeters * 1550.0031)
+        return String(format: "%.2f ft²", sqMeters / (0.3048 * 0.3048))
     }
 }
 
