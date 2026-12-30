@@ -14,11 +14,11 @@ jobs:
     needs: ui
     timeout-minutes: 38
     # Xcode version selection: same verified approach as the shared workflow —
-    # Use standard macOS 26 Intel capacity while ARM64 hosted runners are congested.
+    # Use standard macOS 26 ARM64 capacity after Intel runner cancelled without steps.
     # The "Show Xcode version" step below prints the exact version used so
     # every run is traceable; if a future Xcode breaks the build, pin with
     # `sudo xcode-select -s /Applications/Xcode_<ver>.app` in that step.
-    runs-on: macos-26-intel
+    runs-on: macos-26
     steps:
       - name: Checkout app code
         uses: actions/checkout@v4
@@ -254,7 +254,7 @@ jobs:
           PY
 
   ui:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 28
     steps:
       - uses: actions/checkout@v4
