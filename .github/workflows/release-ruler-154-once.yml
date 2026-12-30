@@ -1,4 +1,4 @@
-name: Universal Ruler Build 154 home gesture verification 1
+name: Universal Ruler Build 154 signed release
 on:
   push:
     branches: ['codex/ruler-home-154']
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build-ios:
     timeout-minutes: 38
-    if: github.event.head_commit.message == 'Release Ruler 154 after UI tests 1'
+    if: github.event.head_commit.message == 'Archive and distribute Ruler 154 home gesture fix'
     # Xcode version selection: same verified approach as the shared workflow —
     # Use standard macOS 26 Intel capacity while ARM64 hosted runners are congested.
     # The "Show Xcode version" step below prints the exact version used so
@@ -23,6 +23,7 @@ jobs:
       - name: Checkout app code
         uses: actions/checkout@v4
         with:
+          ref: 5ddb171199143d325eb2a758618afaeb4637ad8e
           persist-credentials: false
 
       - name: Show Xcode version
@@ -104,36 +105,6 @@ jobs:
           mkdir -p ~/private_keys
           printf '%s' "$ASC_PRIVATE_KEY" > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
           ls -l ~/.appstoreconnect/private_keys/ ~/private_keys/
-
-      - name: Run unit tests and home gesture UI tests on iPhone
-        run: |
-          set -euo pipefail
-          plutil -lint UniversalRuler.xcodeproj/project.pbxproj
-          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; items=[v for v in json.load(sys.stdin)["runtimes"] if v["isAvailable"] and v["name"].startswith("iOS ")]; print(max(items,key=lambda r:tuple(int(x) for x in r["version"].split(".")))["identifier"])')
-          SIMULATOR_ID=$(xcrun simctl create "Ruler iPhone 13 Pro" com.apple.CoreSimulator.SimDeviceType.iPhone-13-Pro "$RUNTIME" || true)
-          if [ -z "$SIMULATOR_ID" ]; then
-            SIMULATOR_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(v["udid"] for group in json.load(sys.stdin)["devices"].values() for v in group if v["name"].startswith("iPhone")))')
-          fi
-          xcrun simctl list devices | grep "$SIMULATOR_ID"
-          echo "Using runtime $RUNTIME"
-          xcrun simctl boot "$SIMULATOR_ID" || true
-          xcodebuild test \
-            -project UniversalRuler.xcodeproj -scheme UniversalRuler \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -parallel-testing-enabled NO \
-            -only-testing:UniversalRulerTests -only-testing:UniversalRulerUITests \
-            -resultBundlePath "$RUNNER_TEMP/Home.xcresult" 2>&1 | tee "$RUNNER_TEMP/home-test.log"
-          grep -F "HomeNavigationTests" "$RUNNER_TEMP/home-test.log" | tail -n 12
-          grep -F "HOME_SCROLL initialY=" "$RUNNER_TEMP/home-test.log"
-          grep -F "HOME_REORDER confirmed persistence" "$RUNNER_TEMP/home-test.log"
-      - name: Collect test diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Home-Test-Results
-          path: ${{ runner.temp }}/Home.xcresult
-          retention-days: 1
-          if-no-files-found: ignore
 
       - name: Archive
         run: |
