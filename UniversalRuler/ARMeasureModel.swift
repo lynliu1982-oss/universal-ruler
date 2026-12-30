@@ -5,6 +5,39 @@ import CoreVideo
 import Foundation
 import simd
 
+/// 仅用于激光读数显示，不改变 AR 落点或实际测量值。
+struct LaserReadoutSmoother {
+    private(set) var value: Double?
+    private var lastUpdate: TimeInterval = 0
+
+    mutating func update(_ measurement: Double, at time: TimeInterval) -> Double? {
+        guard measurement.isFinite, measurement > 0 else {
+            reset()
+            return nil
+        }
+        guard let previous = value else {
+            value = measurement
+            lastUpdate = time
+            return measurement
+        }
+        let elapsed = time - lastUpdate
+        guard elapsed >= 0.12 else { return previous }
+        lastUpdate = time
+        let difference = measurement - previous
+        if abs(difference) > 0.20 {
+            value = measurement
+        } else if abs(difference) > 0.003 {
+            value = previous + difference * (1 - exp(-elapsed / 0.32))
+        }
+        return value
+    }
+
+    mutating func reset() {
+        value = nil
+        lastUpdate = 0
+    }
+}
+
 // MARK: - AR 尺纯逻辑层
 //
 // 本文件放全部可脱离 ARKit 会话单独推理的逻辑（点/向量运算、吸附、
@@ -1556,6 +1589,7 @@ final class ARMeasureModel: ObservableObject {
     /// 激光测距读数（构建 43）：相机到准星落点的距离（米），
     /// 与 AR 尺同一个落点、同一套平滑/校验；无落点时 nil。
     @Published private(set) var laserDistanceMeters: Double?
+    private var laserReadoutSmoother = LaserReadoutSmoother()
 
     /// 设置开关（构建 19）：默认开，存 UserDefaults，重启 App 后还在。
     /// 自动吸附端点：已标记端点进白圈就吸上；关掉后落点就是准星当前位置。
@@ -1897,7 +1931,11 @@ final class ARMeasureModel: ObservableObject {
         if outOfRange != isOutOfRange {
             isOutOfRange = outOfRange
         }
-        laserDistanceMeters = Double(cameraPosition.distance(to: displayed))
+        if mode == .laser {
+            let measured = Double(cameraPosition.distance(to: displayed))
+            let shown = laserReadoutSmoother.update(measured, at: ProcessInfo.processInfo.systemUptime)
+            if laserDistanceMeters != shown { laserDistanceMeters = shown }
+        }
         let liveTarget = displayed
         liveCurrentMeters = pendingPoint.map { Double($0.distance(to: liveTarget)) }
             ?? measurement.lastSegmentMeters
@@ -1915,6 +1953,7 @@ final class ARMeasureModel: ObservableObject {
         lengthNeedsStability = false
         liveAngle = nil
         isOutOfRange = false
+        laserReadoutSmoother.reset()
         laserDistanceMeters = nil
         if reticle != nil {
             reticle = nil
