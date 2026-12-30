@@ -1,0 +1,35 @@
+name: Ruler 154 independent UI smoke test
+on:
+  push:
+    branches: ['codex/ruler-home-154']
+    paths: ['.github/workflows/ruler-154-simulator.yml']
+permissions:
+  contents: read
+jobs:
+  ui:
+    if: github.event.head_commit.message == 'Check exact 154 home interactions on Apple Silicon'
+    runs-on: macos-26
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare an iOS simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          if ! xcrun metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          SIM=$(xcrun simctl list devices available -j | python3 -c 'import sys,json; print(next(d["udid"] for devs in json.load(sys.stdin)["devices"].values() for d in devs if d["name"].startswith("iPhone")))')
+          xcrun simctl list devices | grep "$SIM"
+          echo "SIM=$SIM" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM" || true
+      - name: Compile Ruler and the actual UI test runner
+        run: |
+          set -euo pipefail
+          xcodebuild build-for-testing -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -only-testing:UniversalRulerUITests -quiet
+      - name: Confirm simulator boot
+        run: xcrun simctl bootstatus "$SIM" -b
+      - name: Test touches on a second iPhone layout
+        run: |
+          set -euo pipefail
+          xcodebuild test-without-building -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 -only-testing:UniversalRulerUITests
