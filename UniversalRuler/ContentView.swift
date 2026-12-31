@@ -86,7 +86,16 @@ struct ContentView: View {
     @AppStorage("rulerLanguage") private var language = ""
     @State private var showSettings = false
     private var appLocale: Locale { Locale(identifier: RulerLanguage.identifier(language)) }
-    @State private var showSubscriptions = false
+    private static var needsGuide: Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--ruler-") }) { return false }
+        #endif
+        let defaults = UserDefaults.standard
+        return !defaults.bool(forKey: "guide.completed") ||
+            (defaults.bool(forKey: "developerMode") && defaults.bool(forKey: "guide.repeat"))
+    }
+    @State private var showingGuide = ContentView.needsGuide
+    @State private var showSubscriptions = ContentView.needsGuide
     @State private var hardPaywall = false
     @State private var checkedLaunchAccess = false
     @StateObject private var rulerSubscription = RulerSubscription()
@@ -371,14 +380,31 @@ struct ContentView: View {
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
             .fullScreenCover(isPresented: $showSubscriptions) {
-                RulerPaywall(store: rulerSubscription, hard: $hardPaywall)
-                    .environment(\.locale, appLocale)
-                    .interactiveDismissDisabled(hardPaywall)
+                Group {
+                if showingGuide {
+                    RulerGuide {
+                        await rulerSubscription.refreshAccess()
+                        UserDefaults.standard.set(true, forKey: "guide.completed")
+                        checkedLaunchAccess = true
+                        if rulerSubscription.active {
+                            showSubscriptions = false
+                        } else {
+                            hardPaywall = RulerAccessPolicy.requiresSubscription(
+                                firstSeen: RulerFirstUseStore.firstSeen(), now: Date(), isMember: false)
+                        }
+                        showingGuide = false
+                    }
+                } else {
+                    RulerPaywall(store: rulerSubscription, hard: $hardPaywall)
+                }
+            }
+            .environment(\.locale, appLocale)
+            .interactiveDismissDisabled(showingGuide || hardPaywall)
             }
             .task { await checkLaunchAccess() }
             .task { await rulerSubscription.observe() }
             .onChange(of: rulerSubscription.active) { _, active in
-                if active && showSubscriptions {
+                if active && showSubscriptions && !showingGuide {
                     hardPaywall = false
                     showSubscriptions = false
                 }
@@ -409,6 +435,7 @@ struct ContentView: View {
     @MainActor
     private func checkLaunchAccess() async {
         guard !checkedLaunchAccess else { return }
+        if showingGuide { _ = RulerFirstUseStore.firstSeen(); return }
         await rulerSubscription.refreshAccess()
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
@@ -549,6 +576,7 @@ private struct DeveloperBadge: View {
 }
 
 private struct RulerSettings: View {
+    @AppStorage("guide.repeat") private var repeatGuide = false
     @AppStorage("developerMode") private var diagnosticsEnabled = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -603,6 +631,7 @@ private struct RulerSettings: View {
                     group("Developer mode", symbol: "hammer") {
                     Toggle("Developer mode", isOn: $diagnosticsEnabled)
                     if diagnosticsEnabled {
+                        Toggle("Guide.12", isOn: $repeatGuide)
                         Divider()
                         Text("AR Ruler").bold()
                         Text(verbatim: ARMeasureModel.lastDiagnosticReport)
@@ -3052,5 +3081,84 @@ private struct HeightReadout: View {
         .padding(7)
         .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
         .allowsHitTesting(false)
+    }
+}
+
+private struct RulerGuide: View {
+    let finish: @MainActor () async -> Void
+    @State private var page = 0
+    @State private var finishing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let art = ["HomeSofa", "HomeHeight", "HomeLaser", "HomeChair", "HomeLevel"]
+    private let titles: [LocalizedStringKey] = ["Guide.0", "Guide.2", "Guide.4", "Guide.6", "Guide.8"]
+    private let details: [LocalizedStringKey] = ["Guide.1", "Guide.3", "Guide.5", "Guide.7", "Guide.9"]
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Text("Universal Ruler").font(.headline)
+                Spacer()
+                Text(verbatim: "\(page + 1) / 5").monospacedDigit().foregroundStyle(.secondary)
+            }.padding(.horizontal, 24)
+            TabView(selection: $page) {
+                ForEach(0..<5, id: \.self) { index in
+                    GeometryReader { box in
+                        ScrollView {
+                            VStack(spacing: 18) {
+                                artwork(index)
+                                    .frame(height: min(330, box.size.height * 0.51))
+                                    .padding(.bottom, 8)
+                                Text(titles[index]).font(.largeTitle.bold())
+                                Text(details[index]).font(.title3).foregroundStyle(.secondary)
+                                    .lineSpacing(4)
+                            }
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                            .frame(maxWidth: .infinity, minHeight: box.size.height)
+                        }.scrollBounceBehavior(.basedOnSize)
+                    }.tag(index)
+                }
+            }.tabViewStyle(.page(indexDisplayMode: .never)).disabled(finishing)
+            HStack(spacing: 7) {
+                ForEach(0..<5, id: \.self) { i in
+                    Capsule().fill(Color.primary.opacity(page == i ? 0.85 : 0.16))
+                        .frame(width: page == i ? 22 : 7, height: 7)
+                }
+            }.accessibilityHidden(true)
+            Button {
+                if page < 4 {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) { page += 1 }
+                } else if !finishing {
+                    finishing = true
+                    Task { await finish() }
+                }
+            } label: {
+                HStack {
+                    if finishing { ProgressView() }
+                    Text(page == 4 ? LocalizedStringKey("Guide.11") : LocalizedStringKey("Guide.10"))
+                    Image(systemName: "arrow.right")
+                }
+                .font(.headline).frame(maxWidth: .infinity, minHeight: 56)
+                .foregroundStyle(.black).background(Color.yellow, in: Capsule())
+            }.buttonStyle(.plain).disabled(finishing).padding(.horizontal, 24)
+        }
+        .padding(.vertical, 16).background { RulerBackdrop() }
+    }
+
+    private func artwork(_ index: Int) -> some View {
+        ZStack {
+            Circle().fill(.ultraThinMaterial)
+            if index == 4 {
+                VStack(spacing: 0) {
+                    Image(art[index]).resizable().scaledToFit()
+                    HStack(spacing: 8) {
+                        Image("HomeScreen").resizable().scaledToFit()
+                        Image("HomeAngle").resizable().scaledToFit()
+                    }
+                }.padding(12)
+            } else {
+                Image(art[index]).resizable().scaledToFit().padding(12)
+            }
+        }.shadow(color: .black.opacity(0.10), radius: 12, y: 8).accessibilityHidden(true)
     }
 }
