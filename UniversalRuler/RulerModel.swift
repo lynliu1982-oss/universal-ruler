@@ -201,3 +201,14 @@ final class RulerModel: ObservableObject {
         reload()
     }
 }
+
+
+/// A local usage window, separate from the verified StoreKit entitlement.
+enum RulerAccessPolicy {
+    static let freeWindow: TimeInterval = 7 * 24 * 60 * 60
+
+    static func requiresSubscription(firstSeen: Date?, now: Date, isMember: Bool) -> Bool {
+        guard !isMember, let firstSeen else { return false }
+        return now.timeIntervalSince(firstSeen) >= freeWindow
+    }
+}

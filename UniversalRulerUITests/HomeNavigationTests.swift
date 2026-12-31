@@ -8,7 +8,7 @@ final class HomeNavigationTests: XCTestCase {
 
     private func launch(fixedOrder: Bool = true) {
         continueAfterFailure = false
-        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en"]
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en", "--ruler-ui-test"]
         if fixedOrder {
             app.launchArguments += ["-homeModuleOrder", "ar,height,laser,phone,object,level,protractor"]
         }
@@ -138,5 +138,19 @@ final class HomeNavigationTests: XCTestCase {
         let restore = center(moved)
         restore.press(forDuration: 0.75, thenDragTo: center(firstFour[2]))
         waitForY(moved, near: slots[3].midY)
+    }
+
+    func testSoftAndHardPaywallCloseVisibility() {
+        app.launchArguments = ["-AppleLanguages", "(en)", "--ruler-test-soft-paywall"]
+        app.launch()
+        let close = app.buttons["paywall.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 15))
+        close.tap()
+        XCTAssertTrue(card("ar").waitForExistence(timeout: 10))
+        app.terminate()
+        app.launchArguments = ["-AppleLanguages", "(en)", "--ruler-test-hard-paywall"]
+        app.launch()
+        XCTAssertTrue(app.buttons["Restore Purchases"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["paywall.close"].exists)
     }
 }

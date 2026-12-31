@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import StoreKit
+import Security
 import UIKit
 import Photos
 import CoreImage
@@ -86,6 +87,8 @@ struct ContentView: View {
     @State private var showSettings = false
     private var appLocale: Locale { Locale(identifier: RulerLanguage.identifier(language)) }
     @State private var showSubscriptions = false
+    @State private var hardPaywall = false
+    @State private var checkedLaunchAccess = false
     @StateObject private var rulerSubscription = RulerSubscription()
 
     private enum HomeModule: String, CaseIterable {
@@ -308,6 +311,9 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active && dragging != nil { finishDrag(commit: false) }
+            if phase == .active && checkedLaunchAccess {
+                Task { await recheckExpiredAccess() }
+            }
         }
         .onDisappear {
             if dragging != nil { finishDrag(commit: false) }
@@ -365,9 +371,18 @@ struct ContentView: View {
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
             .fullScreenCover(isPresented: $showSubscriptions) {
-                RulerPaywall(store: rulerSubscription).environment(\.locale, appLocale)
+                RulerPaywall(store: rulerSubscription, hard: $hardPaywall)
+                    .environment(\.locale, appLocale)
+                    .interactiveDismissDisabled(hardPaywall)
             }
+            .task { await checkLaunchAccess() }
             .task { await rulerSubscription.observe() }
+            .onChange(of: rulerSubscription.active) { _, active in
+                if active && showSubscriptions {
+                    hardPaywall = false
+                    showSubscriptions = false
+                }
+            }
             .sheet(isPresented: $showSettings) {
                 RulerSettings(language: $language).environment(\.locale, appLocale)
             }
@@ -388,6 +403,45 @@ struct ContentView: View {
                 Spacer(minLength: 0)
                 headerActions
             }
+        }
+    }
+
+    @MainActor
+    private func checkLaunchAccess() async {
+        guard !checkedLaunchAccess else { return }
+        await rulerSubscription.refreshAccess()
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--ruler-test-hard-paywall") || args.contains("--ruler-test-soft-paywall") {
+            checkedLaunchAccess = true
+            hardPaywall = args.contains("--ruler-test-hard-paywall")
+            showSubscriptions = true
+            return
+        }
+        if args.contains("--ruler-ui-test") {
+            checkedLaunchAccess = true
+            return
+        }
+        #endif
+        checkedLaunchAccess = true
+        let firstSeen = RulerFirstUseStore.firstSeen()
+        guard !rulerSubscription.active else { return }
+        hardPaywall = RulerAccessPolicy.requiresSubscription(
+            firstSeen: firstSeen, now: Date(), isMember: false)
+        showSubscriptions = true
+    }
+
+    @MainActor
+    private func recheckExpiredAccess() async {
+        await rulerSubscription.refreshAccess()
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ruler-ui-test") { return }
+        #endif
+        guard !rulerSubscription.active else { return }
+        if RulerAccessPolicy.requiresSubscription(firstSeen: RulerFirstUseStore.firstSeen(),
+                                                  now: Date(), isMember: false) {
+            hardPaywall = true
+            showSubscriptions = true
         }
     }
 
@@ -2749,6 +2803,10 @@ private final class RulerSubscription: ObservableObject {
 
 private struct RulerPaywall: View {
     @ObservedObject var store: RulerSubscription
+    @Binding var hard: Bool
+    @State private var logoTaps = 0
+    @State private var lastLogoTap: TimeInterval = 0
+    @State private var showDebugDays = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var privacy = false
@@ -2764,16 +2822,25 @@ private struct RulerPaywall: View {
             ScrollView {
                 VStack(spacing: 8) {
                     HStack(spacing: 8) {
-                        Image("TapeMeasureLogo").resizable().scaledToFit()
-                            .frame(width: 40, height: 40)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .accessibilityHidden(true)
+                        Button {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            logoTaps = now - lastLogoTap < 2 ? logoTaps + 1 : 1
+                            lastLogoTap = now
+                            if logoTaps >= 7 { logoTaps = 0; showDebugDays = true }
+                        } label: {
+                            Image("TapeMeasureLogo").resizable().scaledToFit()
+                                .frame(width: 40, height: 40)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityLabel(Text("Universal Ruler"))
                         Text("Universal Ruler").font(.title2.bold()).minimumScaleFactor(0.7)
                         Spacer()
-                        Button { dismiss() } label: {
-                            Image(systemName: "xmark").font(.headline).foregroundStyle(.secondary)
-                                .frame(width: 44, height: 44).background(.white.opacity(0.64), in: Circle())
-                        }.accessibilityLabel(Text("Close"))
+                        if !hard || store.active {
+                            Button { dismiss() } label: {
+                                Image(systemName: "xmark").font(.headline).foregroundStyle(.secondary)
+                                    .frame(width: 44, height: 44).background(.white.opacity(0.64), in: Circle())
+                            }.accessibilityLabel(Text("Close")).accessibilityIdentifier("paywall.close")
+                        }
                     }
                     Spacer(minLength: 0)
                     Text("One App to\nMeasure It All")
@@ -2825,6 +2892,15 @@ private struct RulerPaywall: View {
             store.notice = nil
             await store.load()
         }
+        .confirmationDialog("开发者页面", isPresented: $showDebugDays, titleVisibility: .visible) {
+            Button("天数归零") { RulerFirstUseStore.setElapsedDays(0); hard = false }
+            Button("天数打满（7天）") { RulerFirstUseStore.setElapsedDays(7); hard = !store.active }
+            Button("减1天") { adjustDays(-1) }
+            Button("加1天") { adjustDays(1) }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text(String(format: "已用 %.2f 天", RulerFirstUseStore.elapsedDays()))
+        }
         .manageSubscriptionsSheet(isPresented: $manage)
         .onChange(of: manage) { _, showing in
             if !showing { Task { await store.load() } }
@@ -2843,6 +2919,12 @@ private struct RulerPaywall: View {
                 .toolbar { Button("Done") { privacy = false } }
             }
         }
+    }
+
+    private func adjustDays(_ change: Double) {
+        let days = max(0, RulerFirstUseStore.elapsedDays() + change)
+        RulerFirstUseStore.setElapsedDays(days)
+        hard = !store.active && days >= 7
     }
 
     private var actionTitle: LocalizedStringKey {
@@ -2897,5 +2979,54 @@ private struct RulerPaywall: View {
             Button("Privacy") { privacy = true }.frame(minHeight: 44)
         }
         .font(.footnote).foregroundStyle(Color(white: 0.32))
+    }
+}
+
+
+/// The local clock controls the paywall only; it never grants StoreKit entitlements.
+private enum RulerFirstUseStore {
+    private static let service = "com.lennywang1331.universalruler"
+    private static let account = "universalRuler.firstSeen.v1"
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: account]
+    }
+
+    static func firstSeen() -> Date? {
+        var q = query
+        q[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        if status == errSecSuccess, let data = item as? Data,
+           let seconds = Double(String(decoding: data, as: UTF8.self)), seconds.isFinite, seconds > 0 {
+            return Date(timeIntervalSince1970: seconds)
+        }
+        // Do not replace an inaccessible or corrupt item with a new date.
+        guard status == errSecItemNotFound else { return nil }
+        let now = Date()
+        var add = query
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        add[kSecValueData as String] = Data(String(now.timeIntervalSince1970).utf8)
+        let saved = SecItemAdd(add as CFDictionary, nil)
+        if saved == errSecDuplicateItem { return firstSeen() }
+        return saved == errSecSuccess ? now : nil
+    }
+
+    static func elapsedDays() -> Double {
+        guard let first = firstSeen() else { return 0 }
+        return max(0, Date().timeIntervalSince(first) / 86400)
+    }
+
+    static func setElapsedDays(_ days: Double) {
+        let stamp = Date().timeIntervalSince1970 - max(0, days) * 86400
+        let attributes: [String: Any] = [kSecValueData as String: Data(String(stamp).utf8)]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = query
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            add[kSecValueData as String] = Data(String(stamp).utf8)
+            SecItemAdd(add as CFDictionary, nil)
+        }
     }
 }

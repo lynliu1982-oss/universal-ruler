@@ -1716,4 +1716,14 @@ extension ARMeasureMathTests {
         XCTAssertNil(smoother.update(.nan, at: 1.5))
         XCTAssertEqual(smoother.update(1, at: 1.6), 1)
     }
+
+    func testLocalAccessWindowAndVerifiedMembership() {
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        let end = first.addingTimeInterval(RulerAccessPolicy.freeWindow)
+        XCTAssertFalse(RulerAccessPolicy.requiresSubscription(firstSeen: first, now: end.addingTimeInterval(-1), isMember: false))
+        XCTAssertTrue(RulerAccessPolicy.requiresSubscription(firstSeen: first, now: end, isMember: false))
+        XCTAssertFalse(RulerAccessPolicy.requiresSubscription(firstSeen: first, now: end.addingTimeInterval(100), isMember: true))
+        XCTAssertFalse(RulerAccessPolicy.requiresSubscription(firstSeen: nil, now: end, isMember: false))
+        XCTAssertFalse(RulerAccessPolicy.requiresSubscription(firstSeen: end, now: first, isMember: false))
+    }
 }
