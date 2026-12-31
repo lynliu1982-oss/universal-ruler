@@ -175,6 +175,9 @@ final class HomeNavigationTests: XCTestCase {
         app.launch()
         let benefits = app.staticTexts["paywall.subscription.benefits"]
         XCTAssertTrue(benefits.waitForExistence(timeout: 15))
-        XCTAssertEqual(benefits.label, "Access all measuring tools.")
+        XCTAssertEqual(benefits.label, "Unlock AR ruler, height, distance and more.")
+        let terms = app.staticTexts["paywall.subscription.terms"]
+        XCTAssertTrue(terms.waitForExistence(timeout: 5))
+        XCTAssertEqual(terms.label, "7-day free trial for eligible users. Renews weekly until canceled.")
     }
 }

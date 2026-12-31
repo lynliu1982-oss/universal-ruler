@@ -1,6 +1,110 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Unlock AR ruler, height, distance and more.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解锁 AR 尺、测身高、测距离等工具。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解鎖 AR 尺、測身高、測距離等工具。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR定規、身長、距離の測定などを解放。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR-Lineal, Größen- und Abstandsmessung und mehr freischalten."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Débloquez la règle AR, la mesure de taille et de distance, et plus."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desbloquea la regla AR, la medición de altura y distancia y más."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desbloqueie a régua AR, medição de altura e distância e muito mais."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR 자, 키 및 거리 측정 등 다양한 도구를 잠금 해제하세요。"
+          }
+        }
+      }
+    },
+    "7-day free trial for eligible users. Renews weekly until canceled.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "符合条件的用户可免费试用 7 天。之后每周自动续订，可随时取消。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "符合條件的用戶可免費試用 7 天。之後每週自動續訂，可隨時取消。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対象ユーザーは7日間無料。解約するまで毎週自動更新されます。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "7 Tage gratis für berechtigte Nutzer. Verlängert sich wöchentlich bis zur Kündigung."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Essai gratuit de 7 jours pour les utilisateurs éligibles. Renouvellement hebdomadaire jusqu’à annulation."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prueba gratis de 7 días para usuarios elegibles. Se renueva semanalmente hasta que canceles."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teste grátis de 7 dias para usuários elegíveis. Renovação semanal até o cancelamento."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대상 사용자는 7일 무료 체험. 취소할 때까지 매주 자동 갱신됩니다."
+          }
+        }
+      }
+    },
     "Access all measuring tools.": {
       "localizations": {
         "zh-Hans": {
