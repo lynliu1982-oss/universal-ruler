@@ -54,7 +54,7 @@ jobs:
               return None
           
           pending = {"160","161"}
-          for _ in range(50):
+          for _ in range(4):
               for v in sorted(pending):
                   rows = (safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]={v}&limit=5") or {}).get("data",[])
                   if not rows:
@@ -65,9 +65,9 @@ jobs:
                   a=b["attributes"]
                   print(v,a["processingState"],"expired",a["expired"])
                   if a["processingState"]!="VALID" or a["expired"]: continue
-                  groups=safe_get(f"/v1/builds/{bid}/betaGroups?limit=200")
+                  groups=safe_get(f"/v1/betaGroups/{GROUP_ID}/builds?limit=200")
                   if groups is None: continue
-                  if any(g["id"]==GROUP_ID for g in groups["data"]):
+                  if any(g["id"]==bid for g in groups["data"]):
                       print("Confirmed internal group",v)
                       pending.remove(v)
                   else:
