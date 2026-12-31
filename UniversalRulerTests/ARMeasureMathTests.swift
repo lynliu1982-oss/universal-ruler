@@ -1905,3 +1905,94 @@ extension ARMeasureMathTests {
         XCTAssertLessThan(blended.diameter, 96)
     }
 }
+
+extension ARMeasureMathTests {
+    private func counterPixel(display: CGAffineTransform = .identity,
+                              read: (Int, Int) -> (Float, Bool)) -> RulerEdgePixel? {
+        foregroundEdgePixel(aim: CGPoint(x: 200, y: 200), viewport: CGSize(width: 400, height: 400),
+                            display: display, width: 100, height: 100, read: read)
+    }
+
+    func testCounterCornerBesideGapSelectsRealNearPixelInPortrait() throws {
+        // A portrait preview rotates the native depth buffer. The aim sees a gap,
+        // the front corner is on one side and the cabinet / floor is behind it.
+        let rotated = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 1, ty: 0)
+        let edge = try XCTUnwrap(counterPixel(display: rotated) { x, y in
+            if x == 50 && y == 50 { return (.nan, false) }
+            if x <= 48 && y <= 49 { return (1.21, true) }
+            return (2.5, true)
+        })
+        XCTAssertEqual(edge.x, 48)
+        XCTAssertEqual(edge.y, 49)
+        XCTAssertEqual(edge.screen.x, 204, accuracy: 0.001)
+        XCTAssertEqual(edge.screen.y, 192, accuracy: 0.001)
+        XCTAssertEqual(edge.depth, 1.21, accuracy: 0.001)
+    }
+
+    func testCounterEdgeRejectsGlintsStreaksFlatHolesAndDistantEdges() {
+        XCTAssertNil(counterPixel { x, y in x == 50 && y == 50 ? (1, true) : (2.5, true) })
+        XCTAssertNil(counterPixel { x, _ in x == 49 ? (1, true) : (2.5, true) })
+        XCTAssertNil(counterPixel { x, y in x == 50 && y == 50 ? (.nan, false) : (2.5, true) })
+        XCTAssertNil(counterPixel { x, _ in x <= 46 ? (1, true) : (2.5, true) })
+        XCTAssertNil(counterPixel { x, _ in x <= 48 ? (1, false) : (2.5, true) })
+        XCTAssertNil(counterPixel { x, y in
+            if x == 50 && y == 50 { return (0.75, false) }
+            return x <= 48 ? (1.5, true) : (2.5, true)
+        })
+    }
+
+    func testEdgeSearchNeverDisplacesUsableCenterOrVerifyingSurface() {
+        for evidence in [RulerEvidence.plain, .edge, .previewSurface,
+                         .missingCenter(near: 1.49, far: 1.51)] {
+            XCTAssertFalse(evidence.needsEdgeSearch(rayDepth: 1.5))
+        }
+        XCTAssertTrue(RulerEvidence.missingCenter(near: 1.25, far: 2.6).needsEdgeSearch(rayDepth: 2.6))
+        XCTAssertTrue(RulerEvidence.ambiguous.needsEdgeSearch(rayDepth: nil))
+    }
+
+    private func aimCounter(_ model: ARMeasureModel, time: TimeInterval, distance: Float = 2.5,
+                            screenX: CGFloat = 192, projectedX: CGFloat = 192) {
+        let hit = HitCandidate(type: .existingPlaneGeometry, position: ArPoint(0, 0, -distance),
+                               normal: ArPoint(0, 1, 0), planeId: UUID(), distance: distance,
+                               planeCenter: nil, planeExtent: nil, planeTransform: nil)
+        model.resolveReticle(depthPoint: ArPoint(-0.02, 0, -1.2), depthZ: 1.2, depthNormal: nil,
+                              geometryHits: [hit], estimatedHits: [], cameraPosition: .zero,
+                              cameraTransform: matrix_identity_float4x4, frameTime: time,
+                              evidence: .foregroundEdge(screen: CGPoint(x: screenX, y: 400)),
+                              project: { _ in CGPoint(x: projectedX, y: 400) })
+    }
+
+    func testCounterPlacesOnlyStableVisibleEdgeNotCenterOrFloor() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in 0..<4 {
+            aimCounter(model, time: t - Double(3-i) / 60)
+            XCTAssertEqual(model.reticle?.source, .foregroundEdge)
+            XCTAssertEqual(model.reticle?.screenPoint, CGPoint(x: 192, y: 400))
+            if i < 3 {
+                XCTAssertTrue(model.previewOnly)
+                model.placePoint()
+                XCTAssertNil(model.pendingPoint)
+            }
+        }
+        XCTAssertFalse(model.previewOnly)
+        model.handleReticleDragEnded(at: .zero)
+        XCTAssertEqual(model.pendingPoint, ArPoint(-0.02, 0, -1.2))
+    }
+
+    func testCounterBlocksNearerHitOffRayAndExpiredMeasurements() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in 0..<4 { aimCounter(model, time: t - 0.4 + Double(i) / 60) }
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+        aimCounter(model, time: t - 0.04, distance: 0.85)
+        XCTAssertNil(model.reticle)
+        aimCounter(model, time: t - 0.02, projectedX: 196)
+        XCTAssertNil(model.reticle)
+        aimCounter(model, time: t, screenX: 187, projectedX: 187)
+        XCTAssertNil(model.reticle)
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+    }
+}

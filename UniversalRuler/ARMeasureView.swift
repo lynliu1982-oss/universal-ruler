@@ -480,6 +480,40 @@ private func manualLengthDepth(frame: ARFrame, target: CGPoint, size: CGSize,
     return (point, fit.depth, fit.normal, fit.edge ? .edge : .plain)
 }
 
+/// Read the raw (not temporally smoothed) depth and confidence from one frame.
+private func measuredForegroundEdge(frame: ARFrame, aim: CGPoint, size: CGSize,
+                                    display: CGAffineTransform) -> (ArPoint, RulerEdgePixel)? {
+    guard let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
+    let map = data.depthMap
+    let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+    guard CVPixelBufferGetWidth(quality) == w, CVPixelBufferGetHeight(quality) == h,
+          CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+    guard CVPixelBufferLockBaseAddress(quality, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(quality, .readOnly) }
+    guard let z = CVPixelBufferGetBaseAddress(map),
+          let q = CVPixelBufferGetBaseAddress(quality) else { return nil }
+    let zs = CVPixelBufferGetBytesPerRow(map), qs = CVPixelBufferGetBytesPerRow(quality)
+    guard let pixel = foregroundEdgePixel(aim: aim, viewport: size, display: display,
+                                         width: w, height: h, read: { x, y in
+        let depth = z.load(fromByteOffset: y*zs + x*4, as: Float.self)
+        let confidence = q.load(fromByteOffset: y*qs + x, as: UInt8.self)
+        return (depth, confidence >= UInt8(ARConfidenceLevel.medium.rawValue))
+    }) else { return nil }
+    let camera = frame.camera
+    let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
+                                  imageSize: camera.imageResolution, depthSize: CGSize(width: w, height: h))
+    // Also bound the lateral offset at long range, where 12 pt can span many centimeters.
+    guard let center = reticleDepthPixel(screenPoint: aim, viewportSize: size, displayTransform: display,
+                                         depthSize: CGSize(width: w, height: h)) else { return nil }
+    let dx = (Float(pixel.x) - Float(center.x)) / k.columns.0.x
+    let dy = (Float(pixel.y) - Float(center.y)) / k.columns.1.y
+    guard simd_length(SIMD2<Float>(dx, dy)) * pixel.depth <= 0.04 else { return nil }
+    let point = unprojectDepthPoint(pixelX: pixel.x, pixelY: pixel.y, depth: pixel.depth,
+                                    intrinsics: k, cameraTransform: camera.transform)
+    return (point, pixel)
+}
+
 // MARK: - AR 会话协调器：每帧管线 + RealityKit 实体同步
 
 private final class ARCoordinator: NSObject, ARSessionDelegate {
@@ -692,6 +726,17 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         } else {
             if conflict { evidence = .conflict }
             surfaceTrack = RulerSurfaceTrack()
+        }
+
+        // Never displace a usable center hit, even while its surface is stabilizing.
+        if projection != nil, model.depthSupported, depthPoint == nil,
+           evidence.needsEdgeSearch(rayDepth: nearest.map { forwardDepth($0.position, cameraTransform: cameraTransform) }),
+           let (point, pixel) = measuredForegroundEdge(frame: frame, aim: screenPoint, size: viewSize,
+                                                      display: displayTransform) {
+            depthPoint = point
+            depthZ = pixel.depth
+            evidence = .foregroundEdge(screen: pixel.screen)
+            checkReason = String(format: "Near edge %.1f pt · ", Double(pixel.screen.distance(to: screenPoint))) + checkReason
         }
 
         // Resolve the measured point and project it in the shared camera viewport.
@@ -1471,6 +1516,12 @@ struct ARReticleOverlayView: View {
                 Circle().stroke(.white, lineWidth: 1.5)
                     .frame(width: 7, height: 7)
                     .shadow(color: .black, radius: 1)
+                    .position(center)
+            } else if let reticle, reticle.source == .foregroundEdge, reticle.snapKind == .none {
+                Circle()
+                    .fill(.yellow)
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(.black.opacity(0.7), lineWidth: 1))
                     .position(center)
             } else if let reticle, reticle.snapKind != .none {
                 Circle()

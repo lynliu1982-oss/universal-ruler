@@ -403,6 +403,77 @@ func acceptsReticleEdge(nearbyCloser: Int, closestRadius: Int,
 }
 
 
+/// A foreground measurement has its own visible target. Never transplant its
+/// depth to the center ray, which may pass through a gap behind a counter.
+struct RulerEdgePixel {
+    let x: Int
+    let y: Int
+    let depth: Float
+    let screen: CGPoint
+}
+
+let kRulerEdgeRadius: CGFloat = 12
+
+/// Search only after the normal center and surface checks have failed.
+/// Require a solid patch on the near side of an actual depth step. A flat
+/// floor with a hole, isolated glints and single-pixel streaks do not qualify.
+func foregroundEdgePixel(aim: CGPoint, viewport: CGSize, display: CGAffineTransform,
+                         width: Int, height: Int,
+                         read: (Int, Int) -> (depth: Float, trusted: Bool)) -> RulerEdgePixel? {
+    guard let pixel = reticleDepthPixel(screenPoint: aim, viewportSize: viewport,
+                                       displayTransform: display, depthSize: CGSize(width: width, height: height))
+    else { return nil }
+    let cx = Int(pixel.x.rounded()), cy = Int(pixel.y.rounded())
+    var nearest = Float.infinity
+    var trusted = [Float](repeating: 0, count: 13 * 13)
+    for dy in -6...6 where (0..<height).contains(cy + dy) {
+        for dx in -6...6 where (0..<width).contains(cx + dx) {
+            let sample = read(cx + dx, cy + dy)
+            guard sample.depth.isFinite, sample.depth > 0 else { continue }
+            // Even low confidence foreground vetoes a more distant candidate.
+            nearest = min(nearest, sample.depth)
+            if sample.trusted { trusted[(dy + 6) * 13 + dx + 6] = sample.depth }
+        }
+    }
+
+    func z(_ dx: Int, _ dy: Int) -> Float { trusted[(dy + 6) * 13 + dx + 6] }
+    func supported(_ x: Int, _ y: Int, _ depth: Float) -> Bool {
+        let jump = max(Float(0.055), depth * 0.045)
+        var behind = 0
+        for j in -2...2 {
+            for i in -2...2 where z(x+i, y+j) > depth + jump { behind += 1 }
+        }
+        guard behind >= 3 else { return false }
+        // A corner may have support in just one quadrant. Require a contiguous
+        // 2 by 3 or 3 by 2 patch including the actual candidate pixel.
+        for i in [-1, 1] {
+            for j in [-1, 1] {
+                func same(_ a: Int, _ b: Int) -> Bool { abs(z(x + a*i, y + b*j) - depth) <= 0.025 }
+                if same(1,0) && same(0,1) && same(1,1) &&
+                    ((same(2,0) && same(2,1)) || (same(0,2) && same(1,2))) { return true }
+            }
+        }
+        return false
+    }
+
+    var best: RulerEdgePixel?
+    var radius = kRulerEdgeRadius
+    for dy in -4...4 {
+        for dx in -4...4 {
+            let depth = z(dx, dy)
+            guard (0.05...5).contains(depth), depth - nearest <= 0.035 else { continue }
+            let x = cx + dx, y = cy + dy
+            let uv = CGPoint(x: CGFloat(x) / CGFloat(width), y: CGFloat(y) / CGFloat(height)).applying(display)
+            let screen = CGPoint(x: uv.x * viewport.width, y: uv.y * viewport.height)
+            let distance = aim.distance(to: screen)
+            guard distance <= radius, supported(dx, dy, depth) else { continue }
+            radius = distance
+            best = RulerEdgePixel(x: x, y: y, depth: depth, screen: screen)
+        }
+    }
+    return best
+}
+
 /// View coordinates account for the rotation and crop of the camera preview.
 func reticleDepthPixel(
     screenPoint: CGPoint,
@@ -1167,6 +1238,7 @@ struct AutoDetectDwell {
 //
 /// 准星落点的数据来源（顶部小字如实显示，供核验）。
 enum ReticleSource: Equatable {
+    case foregroundEdge
     /// 激光雷达深度点（平面法线对得上 / 仅深度法线两种子情况不区分显示）。
     case depth
     /// 已检测平面实际几何内的命中。
@@ -1176,6 +1248,7 @@ enum ReticleSource: Equatable {
 
     var label: String {
         switch self {
+        case .foregroundEdge: return "Foreground edge"
         case .depth: return "LiDAR depth"
         case .plane: return "Plane"
         case .estimatedPlane: return "Estimated plane"
@@ -1390,15 +1463,24 @@ struct ProtractorDiscOverlay: Identifiable, Equatable {
     let degreesPoint: CGPoint
 }
 
-// LiDAR 仅做准星射线的深度核验。邻近样本不能替代用户瞄准的位置。
+// 中心射线与可见前沿标记分别核验。两条射线不能互相借用深度。
 enum RulerEvidence: Equatable {
     case plain, edge, ambiguous, previewSurface, conflict
+    case foregroundEdge(screen: CGPoint)
     case missingCenter(near: Float?, far: Float?)
+
+    func needsEdgeSearch(rayDepth: Float?) -> Bool {
+        switch self {
+        case .conflict, .ambiguous: return true
+        case .missingCenter: return !permits(rayDepth ?? 0)
+        case .plain, .previewSurface, .edge, .foregroundEdge: return false
+        }
+    }
 
     func permits(_ depth: Float) -> Bool {
         switch self {
         case .plain, .edge: return true
-        case .ambiguous, .previewSurface, .conflict: return false
+        case .ambiguous, .previewSurface, .conflict, .foregroundEdge: return false
         case let .missingCenter(near, far):
             guard let near, let far, depth.isFinite, depth > 0 else { return false }
             let tolerance = max(0.035, depth * 0.025)
@@ -1792,12 +1874,31 @@ final class ARMeasureModel: ObservableObject {
         project: (ArPoint) -> CGPoint?
     ) {
         let target = currentReticleScreenPoint()
+        var measurementTarget = target
         let plane = selectPlaceableHit(geometryHits)
         var position: ArPoint
         var surfaceNormal: ArPoint?
         var planeID: UUID?
         var source: ReticleSource
-        if mode == .length {
+        if mode == .length, case let .foregroundEdge(screen) = evidence {
+            // Only a current measured foreground pixel can enter this path.
+            // The center ray can veto it but never replace it with a floor hit.
+            guard trackingValid, frameTime != nil, let point = depthPoint,
+                  screen.distance(to: target) <= kRulerEdgeRadius,
+                  let projected = project(point), projected.distance(to: screen) <= 3,
+                  projected.distance(to: target) <= kRulerEdgeRadius,
+                  (0.05...5).contains(point.distance(to: cameraPosition)),
+                  forwardDepth(point, cameraTransform: cameraTransform) > 0,
+                  !(geometryHits + estimatedHits).contains(where: {
+                      $0.distance > 0 && $0.distance + 0.035 < point.distance(to: cameraPosition)
+                  }) else { clearReticle(); return }
+            position = point
+            surfaceNormal = depthNormal
+            planeID = nil
+            source = .foregroundEdge
+            measurementTarget = screen
+            lengthNeedsStability = true
+        } else if mode == .length {
             lastProjectionError = 0
             guard trackingValid, evidence != .conflict else { clearReticle(); return }
             if evidence == .ambiguous {
@@ -1963,7 +2064,8 @@ final class ARMeasureModel: ObservableObject {
         if let previous = reticle, let lastTarget,
            previous.source != source || previous.planeId != planeID ||
            previous.position.distance(to: point) > 0.05 ||
-           previous.snapKind != snapKind || screenDistance(lastTarget, target) > 2 {
+           previous.snapKind != snapKind || screenDistance(lastTarget, target) > 2 ||
+           (source == .foregroundEdge && endpoint == nil && previous.screenPoint.distance(to: measurementTarget) > 4) {
             stability.reset()
             smoother.reset()
             smoothedNormal = nil
@@ -1974,7 +2076,7 @@ final class ARMeasureModel: ObservableObject {
         let actualProjection = project(displayed)
         if mode == .length {
             lastCapture = frameTime
-            lastProjectionError = actualProjection?.distance(to: target) ?? .infinity
+            lastProjectionError = actualProjection?.distance(to: measurementTarget) ?? .infinity
             if frameTime != nil && (actualProjection == nil || (endpoint == nil && lastProjectionError > 3)) {
                 transientMiss(at: frameTime)
                 return
