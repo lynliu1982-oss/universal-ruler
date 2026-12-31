@@ -20,6 +20,7 @@ import simd
 // 绝不用手机陀螺仪：圆盘只反映被测表面的状态，不是手机水平仪。
 
 struct ARMeasureView: View {
+    @AppStorage("developerMode") private var showDiagnostics = false
     @StateObject private var model: ARMeasureModel
 
     init(mode: ARMeasureMode = .length) {
@@ -91,6 +92,13 @@ struct ARMeasureView: View {
             VStack {
                 if model.mode != .laser {
                     MeasurementTopBar(clear: { model.clearAll() })
+                if showDiagnostics && model.mode == .length {
+                    Text(verbatim: model.diagnosticReport)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.green).padding(6)
+                        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                        .allowsHitTesting(false)
+                }
                 }
 
                 // 提示 / 落点来源（测量时才显示）。
@@ -483,17 +491,21 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var rulerAnchors: [UUID: ARAnchor] = [:]
     private var pointAnchors: [String: ARAnchor] = [:]  // protractor
     private var missingSince: TimeInterval?
-    private var floorTrack: (id: UUID, point: ArPoint, time: TimeInterval, count: Int)?
+    private var checkReason = ""
+    private let localSurfaceID = UUID()
+    private var surfaceTrack: (id: UUID, point: ArPoint, time: TimeInterval, count: Int)?
 
-    private func supportedFloor(_ frame: ARFrame, target: CGPoint, size: CGSize,
+    private func supportedSurface(_ frame: ARFrame, target: CGPoint, size: CGSize,
                                 display: CGAffineTransform, geometry: [HitCandidate],
                                 estimated: [HitCandidate]) -> HitCandidate? {
-        guard let floor = geometry.min(by: { $0.distance < $1.distance }),
-              let id = floor.planeId, floor.distance <= 5,
-              let anchor = frame.anchors.first(where: { $0.identifier == id }) as? ARPlaneAnchor,
-              anchor.alignment == .horizontal, anchor.classification == .floor,
-              !estimated.contains(where: { $0.distance < floor.distance - 0.035 }),
-              let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
+        checkReason = "No surface"
+        let real = geometry.min(by: { $0.distance < $1.distance })
+        guard let floor = real ?? estimated.min(by: { $0.distance < $1.distance }),
+              let normal = floor.normal, floor.distance <= 5 else { return nil }
+        checkReason = "Closer foreground"
+        guard !estimated.contains(where: { $0.distance < floor.distance - 0.035 }) else { return nil }
+        checkReason = "No depth / confidence"
+        guard let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
         let map = data.depthMap
         let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
         let dims = CGSize(width: w, height: h)
@@ -510,23 +522,32 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
             imageSize: camera.imageResolution, depthSize: dims).inverse
         let t = camera.transform
-        let height = t.columns.3.y - floor.position.y
-        guard height > 0.15 else { return nil }
+        let origin = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let offset = simd_dot(normal, floor.position - origin)
+        checkReason = "Grazing angle"
+        guard abs(offset) > 0.08 else { return nil }
         let x = Int(pixel.x.rounded()), y = Int(pixel.y.rounded())
         let zs = CVPixelBufferGetBytesPerRow(map), qs = CVPixelBufferGetBytesPerRow(quality)
         var support = FloorSupport()
         for j in max(0, y-6)...min(h-1, y+6) {
             for i in max(0, x-6)...min(w-1, x+6) {
                 let ray = k * SIMD3<Float>(Float(i), Float(j), 1)
-                let down = -t.columns.0.y * ray.x + t.columns.1.y * ray.y + t.columns.2.y
-                guard down > 0 else { return nil }
+                let world = t * SIMD4<Float>(ray.x, -ray.y, -1, 0)
+                let direction = SIMD3<Float>(world.x, world.y, world.z)
+                guard let expected = surfaceDepth(normal: normal, offset: offset, ray: direction) else { return nil }
                 let depth = z.load(fromByteOffset: j*zs + i*4, as: Float.self)
                 let confidence = q.load(fromByteOffset: j*qs + i, as: UInt8.self)
-                support.add(dx: i-x, dy: j-y, depth: depth, expected: height / down,
+                support.add(dx: i-x, dy: j-y, depth: depth, expected: expected,
                             trusted: confidence >= UInt8(ARConfidenceLevel.medium.rawValue))
             }
         }
-        return support.verified ? floor : nil
+        checkReason = support.report
+        if real == nil {
+            // No known geometry: require both a measured center and full support.
+            return support.verified && support.compactVerified ? floor : nil
+        }
+        let vertical = abs(normal.y) < 0.15
+        return support.verified || (vertical && support.compactVerified) ? floor : nil
     }
 
     private var lastDiagnostic: TimeInterval = 0
@@ -555,7 +576,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         let camera = frame.camera
         guard case .normal = camera.trackingState else {
-            floorTrack = nil
+            surfaceTrack = nil
+            if model.mode == .length && UserDefaults.standard.bool(forKey: "developerMode") {
+                let message = String(describing: camera.trackingState)
+                if model.diagnosticReport != message { model.diagnosticReport = message }
+                ARMeasureModel.lastDiagnosticReport = message
+            }
             if model.mode == .length {
                 model.suspendLengthTracking()
                 rootAnchor?.isEnabled = false
@@ -577,7 +603,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             ? RulerProjection(camera: camera, orientation: orientation, size: viewSize) : nil
         if let projection {
             guard syncPointAnchors(frame: frame, projection: projection) else {
-                floorTrack = nil
+                surfaceTrack = nil
                 rootAnchor?.isEnabled = false
                 return
             }
@@ -644,25 +670,26 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         var estimatedHits = hits(.estimatedPlane)
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
 
-        // Retry only a rejected depth observation. Never substitute an estimated plane.
+        checkReason = String(describing: evidence)
         let nearest = (geometryHits + estimatedHits).min { $0.distance < $1.distance }
         if projection != nil, depthPoint == nil, let nearest,
            !evidence.permits(forwardDepth(nearest.position, cameraTransform: cameraTransform)),
-           let floor = supportedFloor(frame, target: screenPoint, size: viewSize,
+           let floor = supportedSurface(frame, target: screenPoint, size: viewSize,
                                       display: displayTransform, geometry: geometryHits,
-                                      estimated: estimatedHits), let id = floor.planeId {
+                                      estimated: estimatedHits) {
+            let id = floor.planeId ?? localSurfaceID
             var count = 1
-            if let old = floorTrack, old.id == id, frame.timestamp > old.time,
+            if let old = surfaceTrack, old.id == id, frame.timestamp > old.time,
                frame.timestamp - old.time < 0.10, simd_distance(old.point, floor.position) < 0.04 {
                 count = min(3, old.count + 1)
             }
-            floorTrack = (id, floor.position, frame.timestamp, count)
+            surfaceTrack = (id, floor.position, frame.timestamp, count)
             if count == 3 {
-                estimatedHits = []
+                estimatedHits = geometryHits.isEmpty ? [floor] : []
                 evidence = .edge // Keep the existing placement stability requirement.
             }
         } else {
-            floorTrack = nil
+            surfaceTrack = nil
         }
 
         // Resolve the measured point and project it in the shared camera viewport.
@@ -685,12 +712,18 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 return arView.project(point)
             }
         )
-        if projection != nil, frame.timestamp - lastDiagnostic > 0.5 {
+        if projection != nil, frame.timestamp - lastDiagnostic > 0.20 {
             lastDiagnostic = frame.timestamp
             let lag = Int((ProcessInfo.processInfo.systemUptime - frame.timestamp) * 1000)
             let source = model.reticle?.source.label ?? "unresolved"
             let rayZ = (geometryHits + estimatedHits).map { forwardDepth($0.position, cameraTransform: cameraTransform) }.min() ?? 0
             let snapped = model.reticle?.snapKind == .endpoint
+            if UserDefaults.standard.bool(forKey: "developerMode") {
+                let values = String(format: "Z %.3f m · ray %.3f m · %d ms", depthZ ?? 0, rayZ, lag)
+                let report = "\(model.placementStatus) · \(source) · \(surfaceTrack?.count ?? 0)/3\n\(values)\n\(checkReason)"
+                model.diagnosticReport = report
+                ARMeasureModel.lastDiagnosticReport = report
+            }
             diagnostics.debug("frame=\(frame.timestamp) ageMs=\(lag) z=\(depthZ ?? 0) rayZ=\(rayZ) source=\(source, privacy: .public) snap=\(snapped)")
         }
 

@@ -1550,6 +1550,14 @@ struct RulerOverlay: Equatable {
 }
 
 final class ARMeasureModel: ObservableObject {
+    static var lastDiagnosticReport = "—"
+    @Published var diagnosticReport = ""
+    var placementStatus: String {
+        if !trackingValid { return "Tracking" }
+        if lastProjectionError > 3 && reticle == nil { return "Projection > 3 pt" }
+        if reticle == nil { return "No hit" }
+        return lengthNeedsStability && !stability.isStable ? "Stabilizing" : "Ready"
+    }
     @Published var startDirection: Double?
     var aimScreenPoint: CGPoint { reticle?.screenPoint ?? currentReticleScreenPoint() }
     /// 本次打开的模式（入口定死，运行中不变）。
@@ -2770,6 +2778,10 @@ struct FloorSupport {
     private var inner = 0
     private var reliable = 0
     private var conflict = false
+    private var nearCenterConflict = false
+    private var centerMatches = false
+    private var core = [0, 0, 0, 0]
+    var report: String { "n=\(reliable) inner=\(inner) conflict=\(conflict) core=\(nearCenterConflict)" }
 
     mutating func add(dx: Int, dy: Int, depth: Float, expected: Float, trusted: Bool) {
         guard depth.isFinite, depth > 0, expected.isFinite, expected > 0 else { return }
@@ -2777,6 +2789,15 @@ struct FloorSupport {
         // Even a low-confidence closer sample may be a foreground corner.
         let tolerance = max(Float(0.035), expected * 0.025)
         if error < -tolerance || (trusted && error > tolerance) { conflict = true }
+        let radius = max(abs(dx), abs(dy))
+        if radius <= 3 {
+            let limit = min(tolerance, Float(0.035))
+            if error < -limit || (trusted && error > limit) { nearCenterConflict = true }
+            if trusted && abs(error) <= limit {
+                if radius == 0 { centerMatches = true }
+                if dx != 0 && dy != 0 { core[(dx > 0 ? 1 : 0) + (dy > 0 ? 2 : 0)] += 1 }
+            }
+        }
         guard trusted, abs(error) <= tolerance else { return }
         reliable += 1
         if max(abs(dx), abs(dy)) <= 2 { inner += 1 }
@@ -2785,7 +2806,20 @@ struct FloorSupport {
         }
     }
 
-    var verified: Bool {
-        !conflict && inner >= 6 && reliable >= 48 && quadrants.allSatisfy { $0 >= 6 }
+    // A reliable center can use the small footprint beside a picture frame.
+    // A missing center must retain the full foreground veto.
+    var compactVerified: Bool {
+        centerMatches && !nearCenterConflict && core.allSatisfy { $0 >= 5 }
     }
+
+    var verified: Bool {
+        !nearCenterConflict && !conflict && inner >= 6 && reliable >= 48 && quadrants.allSatisfy { $0 >= 6 }
+    }
+}
+
+func surfaceDepth(normal: SIMD3<Float>, offset: Float, ray: SIMD3<Float>) -> Float? {
+    let denominator = simd_dot(normal, ray)
+    guard abs(denominator) > 0.04 else { return nil }
+    let z = offset / denominator
+    return z.isFinite && z > 0 ? z : nil
 }

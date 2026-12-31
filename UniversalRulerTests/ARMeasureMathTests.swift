@@ -1752,3 +1752,27 @@ extension ARMeasureMathTests {
         XCTAssertFalse(floor.verified)
     }
 }
+
+extension ARMeasureMathTests {
+    func testWallSupportNearFrameAndCorner() {
+        var wall = FloorSupport()
+        for j in -3...3 {
+            for i in -3...3 {
+                wall.add(dx: i, dy: j, depth: 2.49, expected: 2.5, trusted: true)
+            }
+        }
+        wall.add(dx: 5, dy: 0, depth: 2.3, expected: 2.5, trusted: true)
+        XCTAssertTrue(wall.compactVerified)
+        XCTAssertFalse(wall.verified)
+        wall.add(dx: 1, dy: 0, depth: 1.3, expected: 2.5, trusted: false)
+        XCTAssertFalse(wall.compactVerified)
+    }
+
+    func testPlaneIntersectionForwardDepth() {
+        let ray = SIMD3<Float>(0.5, 0.25, -1)
+        XCTAssertEqual(surfaceDepth(normal: SIMD3(1,0,0), offset: 1.5, ray: ray), Float(3))
+        XCTAssertEqual(surfaceDepth(normal: SIMD3(0,1,0), offset: 0.5, ray: ray), Float(2))
+        XCTAssertEqual(surfaceDepth(normal: SIMD3(1,0,1), offset: -1.25, ray: ray), Float(2.5))
+        XCTAssertNil(surfaceDepth(normal: SIMD3(0,1,0), offset: -1, ray: ray))
+    }
+}

@@ -549,6 +549,7 @@ private struct DeveloperBadge: View {
 }
 
 private struct RulerSettings: View {
+    @AppStorage("developerMode") private var diagnosticsEnabled = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var language: String
@@ -599,7 +600,18 @@ private struct RulerSettings: View {
                         Divider()
                         Toggle("Detect rectangles", isOn: $detect).frame(minHeight: 40)
                     }
-                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                    group("Developer mode", symbol: "hammer") {
+                    Toggle("Developer mode", isOn: $diagnosticsEnabled)
+                    if diagnosticsEnabled {
+                        Divider()
+                        Text("AR Ruler").bold()
+                        Text(verbatim: ARMeasureModel.lastDiagnosticReport)
+                            .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                        Text("Measure Height").bold()
+                        HeightReadout(debug: DeveloperSnapshot.height)
+                    }
+                }
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
                        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
                         Text(verbatim: "v\(version) (\(build))")
                             .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
@@ -767,7 +779,7 @@ private struct HeightMeasureView: View {
         }
         .ignoresSafeArea()
         .overlay(alignment: .topLeading) {
-            if developerMode { debugPanel.padding(.leading, 8) }
+            if developerMode { HeightReadout(debug: debug).padding(.leading, 8) }
         }
         .overlay(alignment: .bottom) {
             VStack(spacing: 10) {
@@ -824,6 +836,9 @@ private struct HeightMeasureView: View {
         }
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
+        .onChange(of: debug) { value in
+            if developerMode { DeveloperSnapshot.height = value }
+        }
         .navigationTitle("Measure Height").navigationBarTitleDisplayMode(.inline)
         .onChange(of: phase) { _, new in if new != .active && result == nil { reset(start: false) } }
     }
@@ -897,35 +912,7 @@ private struct HeightMeasureView: View {
         }
     }
 
-    private var debugPanel: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: RulerLanguage.text("Status") + ": " + RulerLanguage.text(debug.state))
-            Text(verbatim: RulerLanguage.text("Person detection") + ": " + RulerLanguage.text(debug.pose))
-            Text(verbatim: RulerLanguage.text("Head and feet") + ": " + debug.points)
-            Text(verbatim: RulerLanguage.text("Depth") + ": " + debug.estimate + "  " + RulerLanguage.text("Highest value") + ": " + RulerLanguage.text(debug.height))
-            Text(verbatim: RulerLanguage.text("Samples (cm, oldest first)") + " \(debug.sampleValues.count)/\(debug.sampleLimit)")
-            HStack(spacing: 6) {
-                ForEach(0..<debug.sampleLimit, id: \.self) { index in
-                    VStack(spacing: 1) {
-                        Text("#\(index + 1)").font(.caption2)
-                        if debug.sampleValues.indices.contains(index) {
-                            Text(String(format: "%.1f", Double(debug.sampleValues[index] * 100)))
-                        } else {
-                            Text("—")
-                        }
-                    }
-                    .frame(width: 46)
-                }
-            }
-            Text(verbatim: RulerLanguage.text("Spread (cm)") + ": " + debug.spread)
-            Text(verbatim: debug.humanBox == nil ? RulerLanguage.text("No person in frame") : RulerLanguage.text("Person confidence") + " " + String(format: "%.2f", debug.humanConf))
-        }
-        .font(.system(size: 13, weight: .medium, design: .monospaced))
-        .foregroundStyle(.green)
-        .padding(7)
-        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-        .allowsHitTesting(false)
-    }
+
 }
 
 // A rounded guide, independent of the raw mask used by measureStanding.
@@ -3028,5 +3015,42 @@ private enum RulerFirstUseStore {
             add[kSecValueData as String] = Data(String(stamp).utf8)
             SecItemAdd(add as CFDictionary, nil)
         }
+    }
+}
+
+private enum DeveloperSnapshot {
+    static var height = HeightDebug()
+}
+
+private struct HeightReadout: View {
+    let debug: HeightDebug
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: RulerLanguage.text("Status") + ": " + RulerLanguage.text(debug.state))
+            Text(verbatim: RulerLanguage.text("Person detection") + ": " + RulerLanguage.text(debug.pose))
+            Text(verbatim: RulerLanguage.text("Head and feet") + ": " + debug.points)
+            Text(verbatim: RulerLanguage.text("Depth") + ": " + debug.estimate + "  " + RulerLanguage.text("Highest value") + ": " + RulerLanguage.text(debug.height))
+            Text(verbatim: RulerLanguage.text("Samples (cm, oldest first)") + " \(debug.sampleValues.count)/\(debug.sampleLimit)")
+            HStack(spacing: 6) {
+                ForEach(0..<debug.sampleLimit, id: \.self) { index in
+                    VStack(spacing: 1) {
+                        Text("#\(index + 1)").font(.caption2)
+                        if debug.sampleValues.indices.contains(index) {
+                            Text(String(format: "%.1f", Double(debug.sampleValues[index] * 100)))
+                        } else {
+                            Text("—")
+                        }
+                    }
+                    .frame(width: 46)
+                }
+            }
+            Text(verbatim: RulerLanguage.text("Spread (cm)") + ": " + debug.spread)
+            Text(verbatim: debug.humanBox == nil ? RulerLanguage.text("No person in frame") : RulerLanguage.text("Person confidence") + " " + String(format: "%.2f", debug.humanConf))
+        }
+        .font(.system(size: 13, weight: .medium, design: .monospaced))
+        .foregroundStyle(.green)
+        .padding(7)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+        .allowsHitTesting(false)
     }
 }
