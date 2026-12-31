@@ -1,5 +1,4 @@
 import ARKit
-import AVFAudio
 import CoreMotion
 import OSLog
 import CoreVideo
@@ -182,7 +181,6 @@ struct ARMeasureView: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 14)
                             .modifier(LaserReadoutGlass(available: hasDistance))
-                            MeasurementShutter(saving: false) { model.capturePhotoHandler?() }
                         }
                         if model.mode != .laser, let shape = model.activeShapes.first {
                             Text(formatArArea(shape.areaSquareMeters, unit: model.unit))
@@ -313,14 +311,12 @@ private struct ARViewContainer: UIViewRepresentable {
         arView.session.delegateQueue = .main
         arView.session.delegate = context.coordinator
         arView.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
-        if model.mode == .laser { context.coordinator.startLaserVolumeObservation() }
         return arView
     }
 
     func updateUIView(_ uiView: ARView, context: Context) {}
 
     static func dismantleUIView(_ uiView: ARView, coordinator: ARCoordinator) {
-        coordinator.stopLaserVolumeObservation()
         coordinator.model.capturePhotoHandler = nil
         coordinator.model.pinsChanged = nil
         coordinator.model.suspendLengthTracking()
@@ -494,45 +490,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var lastBuiltSceneVersion = -1
     /// 拍照存相册进行中（含权限弹窗等待），防止连点重复提交（构建 120）。
     private var isSavingPhoto = false
-
-    // ARKit owns the camera session, so capture-event interactions are not
-    // guaranteed to be delivered. Observe public system volume changes only
-    // while the laser view is open. At minimum volume there is no change
-    // to observe; the on-screen shutter remains available.
-    private var laserVolumeObservation: NSKeyValueObservation?
-    private var laserAudioSettings: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
-
-    func startLaserVolumeObservation() {
-        guard model.mode == .laser, laserVolumeObservation == nil else { return }
-        let audio = AVAudioSession.sharedInstance()
-        let previous = (audio.category, audio.mode, audio.categoryOptions)
-        do {
-            try audio.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-            try audio.setActive(true)
-            laserAudioSettings = previous
-        } catch {
-            try? audio.setCategory(previous.0, mode: previous.1, options: previous.2)
-            return
-        }
-        laserVolumeObservation = audio.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
-            guard let old = change.oldValue, let new = change.newValue, new < old else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.laserVolumeObservation != nil, self.model.mode == .laser,
-                      UIApplication.shared.applicationState == .active else { return }
-                self.capturePhoto()
-            }
-        }
-    }
-
-    func stopLaserVolumeObservation() {
-        laserVolumeObservation?.invalidate()
-        laserVolumeObservation = nil
-        guard let previous = laserAudioSettings else { return }
-        laserAudioSettings = nil
-        let audio = AVAudioSession.sharedInstance()
-        try? audio.setActive(false, options: [.notifyOthersOnDeactivation])
-        try? audio.setCategory(previous.0, mode: previous.1, options: previous.2)
-    }
 
     // The stored instance is for removal only. Live poses come exclusively from frame.anchors.
     private var rulerAnchors: [UUID: ARAnchor] = [:]
@@ -1323,8 +1280,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         isSavingPhoto = true
         let capturedOverlay = model.mode == .length ? model.overlay : nil
         let capturedSize = model.viewSize
-        let laserText = model.mode == .laser
-            ? model.laserDistanceMeters.map { formatArDistance($0, unit: model.unit) } : nil
         arView.snapshot(saveToHDR: false) { [weak self] image in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1334,7 +1289,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     return
                 }
                 let finalImage = self.drawMeasurementOverlay(on: image, overlay: capturedOverlay ?? self.model.overlay,
-                                                              viewSize: capturedSize, laserText: laserText)
+                                                              viewSize: capturedOverlay == nil ? self.model.viewSize : capturedSize)
                 self.saveToPhotos(finalImage)
             }
         }
@@ -1404,8 +1359,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
     }
 
-    private func drawMeasurementOverlay(on image: UIImage, overlay: RulerOverlay, viewSize: CGSize,
-                                        laserText: String? = nil) -> UIImage {
+    private func drawMeasurementOverlay(on image: UIImage, overlay: RulerOverlay, viewSize: CGSize) -> UIImage {
         let size = image.size
         let scale = viewSize.width > 0 ? size.width / viewSize.width : 1
         let renderer = UIGraphicsImageRenderer(size: size)
@@ -1442,11 +1396,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                     context: cg, text: overlay.text, at: overlay.point, scale: scale,
                     light: overlay.tint == .white, textColor: labelUIColor(for: overlay.tint)
                 )
-            }
-            if let laserText {
-                drawPillLabel(context: cg, text: laserText,
-                              at: CGPoint(x: viewSize.width / 2, y: viewSize.height - 80),
-                              scale: scale, light: false, textColor: .white)
             }
             // 量角器度数：黄字深底药丸。
             for disc in model.protractorDiscs {
