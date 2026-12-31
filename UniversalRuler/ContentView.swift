@@ -636,8 +636,6 @@ private struct RulerSettings: View {
                         Text("AR Ruler").bold()
                         Text(verbatim: ARMeasureModel.lastDiagnosticReport)
                             .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-                        Text("Measure Height").bold()
-                        HeightReadout(debug: DeveloperSnapshot.height)
                     }
                 }
                 if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
@@ -865,9 +863,6 @@ private struct HeightMeasureView: View {
         }
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbarColorScheme(.dark, for: .navigationBar)
-        .onChange(of: debug) { value in
-            if developerMode { DeveloperSnapshot.height = value }
-        }
         .navigationTitle("Measure Height").navigationBarTitleDisplayMode(.inline)
         .onChange(of: phase) { _, new in if new != .active && result == nil { reset(start: false) } }
     }
@@ -3047,15 +3042,12 @@ private enum RulerFirstUseStore {
     }
 }
 
-private enum DeveloperSnapshot {
-    static var height = HeightDebug()
-}
-
 private struct HeightReadout: View {
     let debug: HeightDebug
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: RulerLanguage.text("Status") + ": " + RulerLanguage.text(debug.state))
+                .accessibilityIdentifier("height.debug.status")
             Text(verbatim: RulerLanguage.text("Person detection") + ": " + RulerLanguage.text(debug.pose))
             Text(verbatim: RulerLanguage.text("Head and feet") + ": " + debug.points)
             Text(verbatim: RulerLanguage.text("Depth") + ": " + debug.estimate + "  " + RulerLanguage.text("Highest value") + ": " + RulerLanguage.text(debug.height))

@@ -153,4 +153,18 @@ final class HomeNavigationTests: XCTestCase {
         XCTAssertTrue(app.buttons["Restore Purchases"].firstMatch.waitForExistence(timeout: 15))
         XCTAssertFalse(app.buttons["paywall.close"].exists)
     }
+
+    func testHeightDiagnosticsOnlyInHeightCameraWhenDeveloperModeIsOn() {
+        continueAfterFailure = false
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en", "--ruler-ui-test", "-developerMode", "YES"]
+        app.launch()
+        center("height").tap()
+        XCTAssertTrue(app.staticTexts["height.debug.status"].waitForExistence(timeout: 15))
+        app.terminate()
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en", "--ruler-ui-test", "-developerMode", "NO"]
+        app.launch()
+        center("height").tap()
+        XCTAssertTrue(app.navigationBars["Measure Height"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.staticTexts["height.debug.status"].exists)
+    }
 }
