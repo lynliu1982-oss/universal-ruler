@@ -1183,6 +1183,40 @@ enum ReticleSource: Equatable {
     }
 }
 
+/// Drawing only. No world coordinate, anchor, snap or depth can be recovered from this value.
+struct RulerDisc: Equatable {
+    let diameter: CGFloat
+    let ratio: Double
+    let rotation: Double
+
+    func blended(from old: Self, elapsed: TimeInterval) -> Self {
+        // Only smooth the outline. Never lag the aim or move a measured point.
+        let weight = 1 - exp(-elapsed / 0.045)
+        // The axes of an ellipse repeat every half-turn.
+        let turn = (rotation - old.rotation).remainder(dividingBy: .pi)
+        return Self(diameter: old.diameter + CGFloat(weight) * (diameter - old.diameter),
+                    ratio: old.ratio + weight * (ratio - old.ratio),
+                    rotation: old.rotation + weight * turn)
+    }
+}
+
+/// Only called for a hit that passed this frame's complete neighborhood checks.
+struct RulerSurfaceTrack {
+    private var previous: (id: UUID?, point: ArPoint, time: TimeInterval)?
+    private(set) var count = 0
+
+    mutating func observe(_ hit: HitCandidate, time: TimeInterval) -> RulerEvidence {
+        if let old = previous, old.id == hit.planeId, time > old.time,
+           time - old.time < 0.10, simd_distance(old.point, hit.position) < 0.04 {
+            count = min(3, count + 1)
+        } else {
+            count = 1
+        }
+        previous = (hit.planeId, hit.position, time)
+        return count == 3 ? .edge : .previewSurface
+    }
+}
+
 /// 准星当前状态（每帧由 coordinator 的 resolveReticle 更新）。
 struct ReticleState: Equatable {
     let position: ArPoint
@@ -1358,17 +1392,18 @@ struct ProtractorDiscOverlay: Identifiable, Equatable {
 
 // LiDAR 仅做准星射线的深度核验。邻近样本不能替代用户瞄准的位置。
 enum RulerEvidence: Equatable {
-    case plain, edge, ambiguous
+    case plain, edge, ambiguous, previewSurface, conflict
     case missingCenter(near: Float?, far: Float?)
 
     func permits(_ depth: Float) -> Bool {
         switch self {
         case .plain, .edge: return true
-        case .ambiguous: return false
+        case .ambiguous, .previewSurface, .conflict: return false
         case let .missingCenter(near, far):
             guard let near, let far, depth.isFinite, depth > 0 else { return false }
             let tolerance = max(0.035, depth * 0.025)
-            return far - near <= 2 * tolerance && abs(depth - (near + far) * 0.5) <= tolerance
+            return near >= depth - tolerance && far - near <= 2 * tolerance
+                && abs(depth - (near + far) * 0.5) <= tolerance
         }
     }
 }
@@ -1554,6 +1589,9 @@ final class ARMeasureModel: ObservableObject {
     @Published var diagnosticReport = ""
     var placementStatus: String {
         if !trackingValid { return "Tracking" }
+        if reticle == nil && lengthDisc != nil {
+            return lastProjectionError > 3 ? "Preview · projection" : "Preview only"
+        }
         if lastProjectionError > 3 && reticle == nil { return "Projection > 3 pt" }
         if reticle == nil { return "No hit" }
         return lengthNeedsStability && !stability.isStable ? "Stabilizing" : "Ready"
@@ -1568,6 +1606,30 @@ final class ARMeasureModel: ObservableObject {
     let unit: RulerUnit
     var rangeWarning: String { unit == .inch ? "Stay within 16.4 ft" : "Stay within 5 m" }
     @Published private(set) var reticle: ReticleState?
+    @Published private(set) var lengthDisc: RulerDisc?
+    private var lastDiscTime: TimeInterval?
+    var previewOnly: Bool {
+        mode == .length && lengthDisc != nil && (reticle == nil || (lengthNeedsStability && !stability.isStable))
+    }
+
+    private func showDisc(_ disc: RulerDisc, at time: TimeInterval) {
+        let next: RulerDisc
+        if let old = lengthDisc, let lastDiscTime, time > lastDiscTime, time - lastDiscTime < 0.10 {
+            next = disc.blended(from: old, elapsed: time - lastDiscTime)
+        } else {
+            next = disc
+        }
+        if next != lengthDisc { lengthDisc = next }
+        lastDiscTime = time
+    }
+
+    // A rejected frame never refreshes this deadline or keeps any placeable data.
+    private func transientMiss(at time: TimeInterval?) {
+        guard trackingValid, let time, let lastDiscTime, time > lastDiscTime,
+              time - lastDiscTime < 0.10 else { clearReticle(); return }
+        invalidateMeasurement()
+    }
+
     @Published private(set) var overlay = RulerOverlay()
     var segmentLines: [SegmentLineOverlay] { overlay.lines }
     var endpointDots: [EndpointDotOverlay] { overlay.dots }
@@ -1736,7 +1798,12 @@ final class ARMeasureModel: ObservableObject {
         var planeID: UUID?
         var source: ReticleSource
         if mode == .length {
-            guard trackingValid, evidence != .ambiguous else { clearReticle(); return }
+            lastProjectionError = 0
+            guard trackingValid, evidence != .conflict else { clearReticle(); return }
+            if evidence == .ambiguous {
+                transientMiss(at: frameTime)
+                return
+            }
             guard let resolved = resolveLengthSurfaceHit(
                 target: target,
                 depthPoint: depthPoint,
@@ -1746,7 +1813,7 @@ final class ARMeasureModel: ObservableObject {
                 cameraPosition: cameraPosition,
                 project: project
             ) else {
-                clearReticle()
+                transientMiss(at: frameTime)
                 isOutOfRange = (depthZ ?? 0) > 5
                 return
             }
@@ -1754,6 +1821,17 @@ final class ARMeasureModel: ObservableObject {
                 .min { $0.distance < $1.distance }
             let disagreement = depthPoint.flatMap { depth in ray.map { $0.position.distance(to: depth) } } ?? 0
             let candidateDepth = forwardDepth(resolved.position, cameraTransform: cameraTransform)
+            if evidence == .previewSurface {
+                guard let frameTime, let normal = resolved.normal,
+                      candidateDepth > 0, let pixel = project(resolved.position),
+                      pixel.distance(to: target) <= 3 else { transientMiss(at: frameTime); return }
+                let disc = projectedDisc(at: resolved.position, normal: normal, camera: cameraPosition,
+                                         cameraTransform: cameraTransform, project: project)
+                let ratio = discScreenRatio(normal: normal, viewDirection: cameraPosition - resolved.position)
+                invalidateMeasurement()
+                showDisc(RulerDisc(diameter: disc.diameter, ratio: ratio, rotation: disc.rotation), at: frameTime)
+                return
+            }
             guard evidence.permits(candidateDepth),
                   !(evidence == .edge && disagreement > 0.05 && resolved.source != .depth) else {
                 clearReticle()
@@ -1898,7 +1976,7 @@ final class ARMeasureModel: ObservableObject {
             lastCapture = frameTime
             lastProjectionError = actualProjection?.distance(to: target) ?? .infinity
             if frameTime != nil && (actualProjection == nil || (endpoint == nil && lastProjectionError > 3)) {
-                clearReticle()
+                transientMiss(at: frameTime)
                 return
             }
         }
@@ -1932,6 +2010,9 @@ final class ARMeasureModel: ObservableObject {
             next.diameter = disc.diameter
             next.rotation = disc.rotation
         }
+        if mode == .length, let frameTime {
+            showDisc(RulerDisc(diameter: next.diameter, ratio: next.discRatio, rotation: next.rotation), at: frameTime)
+        }
         reticle = next
         // 超出测距范围提示（构建 39）：落点离相机超过 5 米，
         // 激光雷达深度不可靠，提示用户走近到 5 米以内再量。
@@ -1952,6 +2033,12 @@ final class ARMeasureModel: ObservableObject {
     }
 
     func clearReticle() {
+        if lengthDisc != nil { lengthDisc = nil }
+        lastDiscTime = nil
+        invalidateMeasurement()
+    }
+
+    private func invalidateMeasurement() {
         smoother.reset()
         smoothedNormal = nil
         stability.reset()
@@ -1982,7 +2069,7 @@ final class ARMeasureModel: ObservableObject {
         dragOffset = hypot(offset.width, offset.height) < 12 ? .zero : offset
         defer { dragOffset = .zero }
         guard reticle != nil else {
-            setMessage(isOutOfRange ? rangeWarning : "Move your phone and aim at a surface")
+            setMessage(previewOnly ? "Wait for the point to settle" : (isOutOfRange ? rangeWarning : "Move your phone and aim at a surface"))
             return
         }
         guard let lastTarget, screenDistance(lastTarget, currentReticleScreenPoint()) <= 3 else {
@@ -2781,6 +2868,7 @@ struct FloorSupport {
     private var nearCenterConflict = false
     private var centerMatches = false
     private var core = [0, 0, 0, 0]
+    var hasConflict: Bool { conflict || nearCenterConflict }
     var report: String { "n=\(reliable) inner=\(inner) conflict=\(conflict) core=\(nearCenterConflict)" }
 
     mutating func add(dx: Int, dy: Int, depth: Float, expected: Float, trusted: Bool) {

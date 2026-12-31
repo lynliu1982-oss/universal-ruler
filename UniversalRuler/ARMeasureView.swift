@@ -32,7 +32,8 @@ struct ARMeasureView: View {
             ZStack {
                 ARViewContainer(model: model)
                 ZStack {
-                    ARReticleOverlayView(reticle: model.reticle, aimScreenPoint: model.aimScreenPoint)
+                    ARReticleOverlayView(reticle: model.reticle, aimScreenPoint: model.aimScreenPoint,
+                                          disc: model.lengthDisc, previewOnly: model.previewOnly)
                     ARSegmentLinesCanvas(lines: model.segmentLines)
                     AREndpointDotsOverlayView(dots: model.endpointDots)
                     ARLabelOverlaysView(overlays: model.labelOverlays)
@@ -128,7 +129,7 @@ struct ARMeasureView: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(Color(red: 0.95, green: 0.65, blue: 0.1).opacity(0.9), in: Capsule())
-                        } else if model.reticle == nil && model.mode != .laser {
+                        } else if model.reticle == nil && !model.previewOnly && model.mode != .laser {
                             // 激光尺瞄点丢失时不切提示，底部距离框直接变灰（构建 124）。
                             Text("Move your phone and aim at a surface")
                                 .font(.system(size: 14))
@@ -233,6 +234,7 @@ struct ARMeasureView: View {
 
                             // 点按放点，按住拖动平移准星。
                             MeasurementPoint()
+                                .opacity(model.previewOnly ? 0.55 : 1)
                                 .gesture(
                                     DragGesture(minimumDistance: 0)
                                         .onChanged { value in
@@ -462,6 +464,8 @@ private func manualLengthDepth(frame: ARFrame, target: CGPoint, size: CGSize,
             }
         }
         guard nearby.count >= 6 else { return (nil, nil, nil, .ambiguous) }
+        // A low confidence center may veto the floor but never supplies a point.
+        if let raw = depthValue(atPixelX: x, y: y, depthMap: map) { nearby.append(raw) }
         return (nil, nil, nil, .missingCenter(near: nearby.min(), far: nearby.max()))
     }
     let camera = frame.camera
@@ -492,18 +496,20 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var pointAnchors: [String: ARAnchor] = [:]  // protractor
     private var missingSince: TimeInterval?
     private var checkReason = ""
-    private let localSurfaceID = UUID()
-    private var surfaceTrack: (id: UUID, point: ArPoint, time: TimeInterval, count: Int)?
+    private var surfaceTrack = RulerSurfaceTrack()
 
     private func supportedSurface(_ frame: ARFrame, target: CGPoint, size: CGSize,
                                 display: CGAffineTransform, geometry: [HitCandidate],
-                                estimated: [HitCandidate]) -> HitCandidate? {
+                                estimated: [HitCandidate], conflict: inout Bool) -> HitCandidate? {
         checkReason = "No surface"
         let real = geometry.min(by: { $0.distance < $1.distance })
         guard let floor = real ?? estimated.min(by: { $0.distance < $1.distance }),
               let normal = floor.normal, floor.distance <= 5 else { return nil }
         checkReason = "Closer foreground"
-        guard !estimated.contains(where: { $0.distance < floor.distance - 0.035 }) else { return nil }
+        if estimated.contains(where: { $0.distance < floor.distance - 0.035 }) {
+            conflict = true
+            return nil
+        }
         checkReason = "No depth / confidence"
         guard let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
         let map = data.depthMap
@@ -542,6 +548,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             }
         }
         checkReason = support.report
+        conflict = support.hasConflict
         if real == nil {
             // No known geometry: require both a measured center and full support.
             return support.verified && support.compactVerified ? floor : nil
@@ -576,7 +583,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         let camera = frame.camera
         guard case .normal = camera.trackingState else {
-            surfaceTrack = nil
+            surfaceTrack = RulerSurfaceTrack()
             if model.mode == .length && UserDefaults.standard.bool(forKey: "developerMode") {
                 let message = String(describing: camera.trackingState)
                 if model.diagnosticReport != message { model.diagnosticReport = message }
@@ -603,7 +610,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             ? RulerProjection(camera: camera, orientation: orientation, size: viewSize) : nil
         if let projection {
             guard syncPointAnchors(frame: frame, projection: projection) else {
-                surfaceTrack = nil
+                surfaceTrack = RulerSurfaceTrack()
                 rootAnchor?.isEnabled = false
                 return
             }
@@ -672,24 +679,19 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         checkReason = String(describing: evidence)
         let nearest = (geometryHits + estimatedHits).min { $0.distance < $1.distance }
+        var conflict = false
         if projection != nil, depthPoint == nil, let nearest,
            !evidence.permits(forwardDepth(nearest.position, cameraTransform: cameraTransform)),
-           let floor = supportedSurface(frame, target: screenPoint, size: viewSize,
-                                      display: displayTransform, geometry: geometryHits,
-                                      estimated: estimatedHits) {
-            let id = floor.planeId ?? localSurfaceID
-            var count = 1
-            if let old = surfaceTrack, old.id == id, frame.timestamp > old.time,
-               frame.timestamp - old.time < 0.10, simd_distance(old.point, floor.position) < 0.04 {
-                count = min(3, old.count + 1)
-            }
-            surfaceTrack = (id, floor.position, frame.timestamp, count)
-            if count == 3 {
-                estimatedHits = geometryHits.isEmpty ? [floor] : []
-                evidence = .edge // Keep the existing placement stability requirement.
-            }
+           let surface = supportedSurface(frame, target: screenPoint, size: viewSize,
+                                          display: displayTransform, geometry: geometryHits,
+                                          estimated: estimatedHits, conflict: &conflict) {
+            // Draw verified geometry immediately. Only the third consecutive observation
+            // can enter the usual placement stability and endpoint checks.
+            estimatedHits = geometryHits.isEmpty ? [surface] : []
+            evidence = surfaceTrack.observe(surface, time: frame.timestamp)
         } else {
-            surfaceTrack = nil
+            if conflict { evidence = .conflict }
+            surfaceTrack = RulerSurfaceTrack()
         }
 
         // Resolve the measured point and project it in the shared camera viewport.
@@ -720,7 +722,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             let snapped = model.reticle?.snapKind == .endpoint
             if UserDefaults.standard.bool(forKey: "developerMode") {
                 let values = String(format: "Z %.3f m · ray %.3f m · %d ms", depthZ ?? 0, rayZ, lag)
-                let report = "\(model.placementStatus) · \(source) · \(surfaceTrack?.count ?? 0)/3\n\(values)\n\(checkReason)"
+                let report = "\(model.placementStatus) · \(source) · \(surfaceTrack.count)/3\n\(values)\n\(checkReason)"
                 model.diagnosticReport = report
                 ARMeasureModel.lastDiagnosticReport = report
             }
@@ -825,12 +827,14 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        surfaceTrack = RulerSurfaceTrack()
         model.suspendLengthTracking()
         model.clearReticle()
         model.setMessage("Reopen AR to try again")
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        surfaceTrack = RulerSurfaceTrack()
         model.suspendLengthTracking()
         model.clearReticle()
         model.setMessage("AR interrupted")
@@ -1451,25 +1455,34 @@ struct ARReticleOverlayView: View {
     let reticle: ReticleState?
     let aimScreenPoint: CGPoint
 
+    var disc: RulerDisc? = nil
+    var previewOnly = false
+
     var body: some View {
-        if let reticle {
+        if let shape = disc ?? reticle.map({ RulerDisc(diameter: $0.diameter, ratio: $0.discRatio, rotation: $0.rotation) }) {
+            let center = reticle?.screenPoint ?? aimScreenPoint
             Ellipse()
                 .stroke(.white, lineWidth: 3)
                 .shadow(color: .black.opacity(0.85), radius: 2)
-                .frame(width: reticle.diameter, height: max(reticle.diameter * CGFloat(reticle.discRatio), 4))
-                .rotationEffect(.radians(reticle.rotation))
-                .position(reticle.screenPoint)
-            if reticle.snapKind != .none {
+                .frame(width: shape.diameter, height: max(shape.diameter * CGFloat(shape.ratio), 4))
+                .rotationEffect(.radians(shape.rotation))
+                .position(center)
+            if previewOnly {
+                Circle().stroke(.white, lineWidth: 1.5)
+                    .frame(width: 7, height: 7)
+                    .shadow(color: .black, radius: 1)
+                    .position(center)
+            } else if let reticle, reticle.snapKind != .none {
                 Circle()
                     .fill(.green)
                     .frame(width: 10, height: 10)
-                    .position(reticle.screenPoint)
+                    .position(center)
             } else {
                 Circle()
                     .fill(.white)
                     .frame(width: 8, height: 8)
                     .overlay(Circle().stroke(.black.opacity(0.65), lineWidth: 1))
-                    .position(reticle.screenPoint)
+                    .position(center)
             }
         } else {
             ZStack {

@@ -1776,3 +1776,132 @@ extension ARMeasureMathTests {
         XCTAssertNil(surfaceDepth(normal: SIMD3(0,1,0), offset: -1, ray: ray))
     }
 }
+
+extension ARMeasureMathTests {
+    private func motionModel() -> ARMeasureModel {
+        let model = makeBuild31Model()
+        model.viewSize = CGSize(width: 400, height: 800)
+        model.setDepthSupported(true)
+        return model
+    }
+
+    private func aimFrame(_ model: ARMeasureModel, at time: TimeInterval,
+                          evidence: RulerEvidence = .plain, offset: CGFloat = 0,
+                          floor: HitCandidate? = nil) {
+        let point: ArPoint? = evidence == .plain ? ArPoint(0, 0, -1) : nil
+        model.resolveReticle(depthPoint: point, depthZ: point == nil ? nil : 1,
+                              depthNormal: nil, geometryHits: floor.map { [$0] } ?? [], estimatedHits: [],
+                              cameraPosition: .zero, cameraTransform: matrix_identity_float4x4,
+                              frameTime: time, evidence: evidence,
+                              project: { _ in CGPoint(x: 200 + offset, y: 400) })
+    }
+
+    func testFastPanOnSupportedFloorDrawsBeforeConfirmationAndRecovers() {
+        let model = motionModel()
+        let id = UUID()
+        var track = RulerSurfaceTrack()
+        let end = ProcessInfo.processInfo.systemUptime
+        for i in 0...15 {
+            let t = end - Double(15 - i) / 60
+            let depth = Float(2) + Float(min(i, 10)) * 0.08
+            let floor = HitCandidate(type: .existingPlaneGeometry, position: ArPoint(0, 0, -depth),
+                                     normal: ArPoint(0, 0.8, 0.6), planeId: id, distance: depth,
+                                     planeCenter: nil, planeExtent: nil, planeTransform: nil)
+            aimFrame(model, at: t, evidence: track.observe(floor, time: t), floor: floor)
+            XCTAssertNotNil(model.lengthDisc)
+            if i <= 11 { XCTAssertNil(model.reticle) }
+            if i < 15 {
+                XCTAssertTrue(model.previewOnly)
+                model.placePoint()
+                XCTAssertNil(model.pendingPoint)
+            }
+        }
+        XCTAssertFalse(model.previewOnly)
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint?.z ?? 0, -2.8, accuracy: 0.001)
+    }
+
+    func testShortMissAndOffRayPreviewNeverRefreshOrPlaceOldPoint() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime - 0.05
+        aimFrame(model, at: t)
+        let disc = model.lengthDisc
+        XCTAssertNotNil(disc)
+        aimFrame(model, at: t + 0.016, offset: 8)
+        XCTAssertNil(model.reticle)
+        XCTAssertTrue(model.previewOnly)
+        XCTAssertEqual(model.lengthDisc, disc)
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+        aimFrame(model, at: t + 0.04, evidence: .ambiguous)
+        XCTAssertTrue(model.previewOnly)
+        model.dragOffset = CGSize(width: 32, height: -12)
+        XCTAssertEqual(model.aimScreenPoint, CGPoint(x: 232, y: 388))
+        model.handleReticleDragEnded(at: model.dragOffset)
+        XCTAssertNil(model.pendingPoint)
+        aimFrame(model, at: t + 0.11, evidence: .ambiguous)
+        XCTAssertNil(model.lengthDisc)
+        XCTAssertNil(model.reticle)
+    }
+
+    func testTrackingLossDropsDiscAndRequiresNewMeasurementAfterRecovery() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime - 0.06
+        aimFrame(model, at: t)
+        model.suspendLengthTracking()
+        XCTAssertNil(model.lengthDisc)
+        aimFrame(model, at: t + 0.01)
+        XCTAssertNil(model.reticle)
+        XCTAssertNil(model.lengthDisc)
+        XCTAssertTrue(model.syncLengthPoses([:], time: t + 0.02))
+        aimFrame(model, at: t + 0.03, evidence: .ambiguous)
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+        aimFrame(model, at: t + 0.05)
+        XCTAssertFalse(model.previewOnly)
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint, ArPoint(0, 0, -1))
+    }
+
+    func testForegroundCornerCancelsPreviewWithoutMovingStartOrChoosingFloor() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime - 0.055
+        aimFrame(model, at: t)
+        model.placePoint()
+        let root = model.lengthPins.pending
+        XCTAssertNotNil(root)
+        let floor = HitCandidate(type: .existingPlaneGeometry, position: ArPoint(0, 0, -2.5),
+                                 normal: ArPoint(0, 0.8, 0.6), planeId: UUID(), distance: 2.5,
+                                 planeCenter: nil, planeExtent: nil, planeTransform: nil)
+        aimFrame(model, at: t + 0.01, evidence: .previewSurface, floor: floor)
+        XCTAssertTrue(model.previewOnly)
+        var support = FloorSupport()
+        for y in -6...6 {
+            for x in -6...6 {
+                let z: Float = 1.2 / (0.48 + Float(y) / 200)
+                support.add(dx: x, dy: y, depth: z, expected: z, trusted: true)
+            }
+        }
+        XCTAssertTrue(support.verified)
+        support.add(dx: 1, dy: 0, depth: 1.1, expected: 2.5, trusted: false)
+        XCTAssertFalse(support.verified)
+        XCTAssertTrue(support.hasConflict)
+        aimFrame(model, at: t + 0.02, evidence: support.hasConflict ? .conflict : .edge, floor: floor)
+        XCTAssertNil(model.lengthDisc)
+        XCTAssertNil(model.reticle)
+        model.placePoint()
+        XCTAssertFalse(RulerEvidence.missingCenter(near: 2.4, far: 2.5).permits(2.5))
+        XCTAssertEqual(model.lengthPins.pending, root)
+        XCTAssertEqual(model.pendingPoint, ArPoint(0, 0, -1))
+        XCTAssertTrue(model.segments.isEmpty)
+    }
+
+    func testDiscSmoothingUsesShortestEllipseRotation() {
+        let previous = RulerDisc(diameter: 32, ratio: 0.4, rotation: 0.01)
+        let next = RulerDisc(diameter: 96, ratio: 0.9, rotation: .pi - 0.01)
+        let blended = next.blended(from: previous, elapsed: 1.0 / 60)
+        XCTAssertLessThan(abs(blended.rotation), 0.01)
+        XCTAssertGreaterThan(blended.diameter, 32)
+        XCTAssertLessThan(blended.diameter, 96)
+    }
+}
