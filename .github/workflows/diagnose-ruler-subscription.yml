@@ -1,0 +1,65 @@
+name: Diagnose Ruler subscription
+on:
+  push:
+    branches: ['dot/diagnose-subscription-164']
+    paths: ['.github/workflows/diagnose-ruler-subscription.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inspect App Store subscription configuration
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" -q install pyjwt cryptography
+          "$RUNNER_TEMP/asc-venv/bin/python" - <<'PY'
+          import os, time, json, urllib.request, urllib.error
+          import jwt
+          now=int(time.time())
+          token=jwt.encode({"iss":os.environ["ASC_ISSUER_ID"],"iat":now,"exp":now+600,"aud":"appstoreconnect-v1"},os.environ["ASC_PRIVATE_KEY"],algorithm="ES256",headers={"kid":os.environ["ASC_KEY_ID"],"typ":"JWT"})
+          base="https://api.appstoreconnect.apple.com"
+          def get(path):
+              url=path if path.startswith(base+"/") else base+path
+              req=urllib.request.Request(url,headers={"Authorization":"Bearer "+token})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as res: return json.load(res)
+              except urllib.error.HTTPError as e:
+                  print("GET",path.split("?")[0],"HTTP",e.code)
+                  return {}
+          def pages(path):
+              out=[]
+              while path:
+                  d=get(path)
+                  out.extend(d.get("data",[]))
+                  path=(d.get("links") or {}).get("next")
+              return out
+          app=get("/v1/apps/6842782412").get("data",{})
+          print("App bundle",app.get("attributes",{}).get("bundleId"))
+          groups=pages("/v1/apps/6842782412/subscriptionGroups?limit=200")
+          print("Subscription groups",len(groups))
+          expected="com.lennywang1331.universalruler.weekly"
+          found=False
+          for group in groups:
+              subs=pages("/v1/subscriptionGroups/"+group["id"]+"/subscriptions?limit=200")
+              for sub in subs:
+                  a=sub.get("attributes",{})
+                  if a.get("productId") != expected: continue
+                  found=True
+                  print("MATCH product",a.get("productId"),"state",a.get("state"),"period",a.get("subscriptionPeriod"))
+                  for endpoint in ["subscriptionLocalizations","introductoryOffers","prices","subscriptionAvailability"]:
+                      d=get("/v1/subscriptions/"+sub["id"]+"/"+endpoint+"?limit=200")
+                      data=d.get("data",[])
+                      if isinstance(data,dict): data=[data]
+                      print(endpoint,"count",len(data))
+                      for entry in data:
+                          a=entry.get("attributes",{})
+                          print(endpoint,{k:a.get(k) for k in ["locale","name","description","state","duration","numberOfPeriods","offerMode","startDate","endDate"] if k in a})
+          print("Expected product found",found)
+          
+          PY
