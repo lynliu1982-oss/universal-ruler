@@ -1727,3 +1727,28 @@ extension ARMeasureMathTests {
         XCTAssertFalse(RulerAccessPolicy.requiresSubscription(firstSeen: end, now: first, isMember: false))
     }
 }
+
+extension ARMeasureMathTests {
+    func testObliqueFloorWithMissingCenterAndForegroundCorner() {
+        var floor = FloorSupport()
+        for y in -6...6 {
+            for x in -6...6 where x != 0 || y != 0 {
+                let z: Float = 1.2 / (0.45 + Float(y) / 200)
+                floor.add(dx: x, dy: y, depth: z + 0.005, expected: z, trusted: true)
+            }
+        }
+        XCTAssertTrue(floor.verified)
+        floor.add(dx: 0, dy: 0, depth: 1.4, expected: 2.67, trusted: false)
+        XCTAssertFalse(floor.verified)
+    }
+
+    func testFloorRejectsOneSidedSupport() {
+        var floor = FloorSupport()
+        for y in -6...6 {
+            for x in 0...6 {
+                floor.add(dx: x, dy: y, depth: 2.5, expected: 2.5, trusted: true)
+            }
+        }
+        XCTAssertFalse(floor.verified)
+    }
+}

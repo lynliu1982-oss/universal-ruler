@@ -483,6 +483,52 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var rulerAnchors: [UUID: ARAnchor] = [:]
     private var pointAnchors: [String: ARAnchor] = [:]  // protractor
     private var missingSince: TimeInterval?
+    private var floorTrack: (id: UUID, point: ArPoint, time: TimeInterval, count: Int)?
+
+    private func supportedFloor(_ frame: ARFrame, target: CGPoint, size: CGSize,
+                                display: CGAffineTransform, geometry: [HitCandidate],
+                                estimated: [HitCandidate]) -> HitCandidate? {
+        guard let floor = geometry.min(by: { $0.distance < $1.distance }),
+              let id = floor.planeId, floor.distance <= 5,
+              let anchor = frame.anchors.first(where: { $0.identifier == id }) as? ARPlaneAnchor,
+              anchor.alignment == .horizontal, anchor.classification == .floor,
+              !estimated.contains(where: { $0.distance < floor.distance - 0.035 }),
+              let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
+        let map = data.depthMap
+        let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+        let dims = CGSize(width: w, height: h)
+        guard CVPixelBufferGetWidth(quality) == w, CVPixelBufferGetHeight(quality) == h,
+              let pixel = reticleDepthPixel(screenPoint: target, viewportSize: size,
+                  displayTransform: display, depthSize: dims),
+              CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(quality, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(quality, .readOnly) }
+        guard let z = CVPixelBufferGetBaseAddress(map),
+              let q = CVPixelBufferGetBaseAddress(quality) else { return nil }
+        let camera = frame.camera
+        let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
+            imageSize: camera.imageResolution, depthSize: dims).inverse
+        let t = camera.transform
+        let height = t.columns.3.y - floor.position.y
+        guard height > 0.15 else { return nil }
+        let x = Int(pixel.x.rounded()), y = Int(pixel.y.rounded())
+        let zs = CVPixelBufferGetBytesPerRow(map), qs = CVPixelBufferGetBytesPerRow(quality)
+        var support = FloorSupport()
+        for j in max(0, y-6)...min(h-1, y+6) {
+            for i in max(0, x-6)...min(w-1, x+6) {
+                let ray = k * SIMD3<Float>(Float(i), Float(j), 1)
+                let down = -t.columns.0.y * ray.x + t.columns.1.y * ray.y + t.columns.2.y
+                guard down > 0 else { return nil }
+                let depth = z.load(fromByteOffset: j*zs + i*4, as: Float.self)
+                let confidence = q.load(fromByteOffset: j*qs + i, as: UInt8.self)
+                support.add(dx: i-x, dy: j-y, depth: depth, expected: height / down,
+                            trusted: confidence >= UInt8(ARConfidenceLevel.medium.rawValue))
+            }
+        }
+        return support.verified ? floor : nil
+    }
+
     private var lastDiagnostic: TimeInterval = 0
     private let diagnostics = Logger(subsystem: "com.lennywang1331.universalruler", category: "ARLength")
 
@@ -509,6 +555,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         let camera = frame.camera
         guard case .normal = camera.trackingState else {
+            floorTrack = nil
             if model.mode == .length {
                 model.suspendLengthTracking()
                 rootAnchor?.isEnabled = false
@@ -530,6 +577,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             ? RulerProjection(camera: camera, orientation: orientation, size: viewSize) : nil
         if let projection {
             guard syncPointAnchors(frame: frame, projection: projection) else {
+                floorTrack = nil
                 rootAnchor?.isEnabled = false
                 return
             }
@@ -593,8 +641,29 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
         let geometryHits = hits(.existingPlaneGeometry)
             .map(hitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPosition))
-        let estimatedHits = hits(.estimatedPlane)
+        var estimatedHits = hits(.estimatedPlane)
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
+
+        // Retry only a rejected depth observation. Never substitute an estimated plane.
+        let nearest = (geometryHits + estimatedHits).min { $0.distance < $1.distance }
+        if projection != nil, depthPoint == nil, let nearest,
+           !evidence.permits(forwardDepth(nearest.position, cameraTransform: cameraTransform)),
+           let floor = supportedFloor(frame, target: screenPoint, size: viewSize,
+                                      display: displayTransform, geometry: geometryHits,
+                                      estimated: estimatedHits), let id = floor.planeId {
+            var count = 1
+            if let old = floorTrack, old.id == id, frame.timestamp > old.time,
+               frame.timestamp - old.time < 0.10, simd_distance(old.point, floor.position) < 0.04 {
+                count = min(3, old.count + 1)
+            }
+            floorTrack = (id, floor.position, frame.timestamp, count)
+            if count == 3 {
+                estimatedHits = []
+                evidence = .edge // Keep the existing placement stability requirement.
+            }
+        } else {
+            floorTrack = nil
+        }
 
         // Resolve the measured point and project it in the shared camera viewport.
         // 端点吸附（构建 31）：吸附目标只剩用户自己标过的点，系统不再

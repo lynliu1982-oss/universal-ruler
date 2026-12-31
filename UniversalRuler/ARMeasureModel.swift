@@ -2762,3 +2762,30 @@ func objectPrismMeshData(baseCorners: [ArPoint], origin: ArPoint) -> (vertices: 
     }
     return (vertices, indices)
 }
+
+// Verify each depth against its own ray / horizontal floor intersection.
+// Raw depth gradients on an oblique floor can exceed the edge threshold.
+struct FloorSupport {
+    private var quadrants = [0, 0, 0, 0]
+    private var inner = 0
+    private var reliable = 0
+    private var conflict = false
+
+    mutating func add(dx: Int, dy: Int, depth: Float, expected: Float, trusted: Bool) {
+        guard depth.isFinite, depth > 0, expected.isFinite, expected > 0 else { return }
+        let error = depth - expected
+        // Even a low-confidence closer sample may be a foreground corner.
+        let tolerance = max(Float(0.035), expected * 0.025)
+        if error < -tolerance || (trusted && error > tolerance) { conflict = true }
+        guard trusted, abs(error) <= tolerance else { return }
+        reliable += 1
+        if max(abs(dx), abs(dy)) <= 2 { inner += 1 }
+        if dx != 0 && dy != 0 {
+            quadrants[(dx > 0 ? 1 : 0) + (dy > 0 ? 2 : 0)] += 1
+        }
+    }
+
+    var verified: Bool {
+        !conflict && inner >= 6 && reliable >= 48 && quadrants.allSatisfy { $0 >= 6 }
+    }
+}
