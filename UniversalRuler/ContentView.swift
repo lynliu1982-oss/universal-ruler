@@ -2961,6 +2961,13 @@ private struct RulerPaywall: View {
                 .contentShape(Capsule())
             }
             .disabled(store.busy)
+            if !store.active {
+                Text("Access all measuring tools.")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color(white: 0.18))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("paywall.subscription.benefits")
+            }
             if store.active {
                 Text("Subscription active").font(.subheadline)
             } else if let product = store.product {

@@ -167,4 +167,14 @@ final class HomeNavigationTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Measure Height"].waitForExistence(timeout: 15))
         XCTAssertFalse(app.staticTexts["height.debug.status"].exists)
     }
+
+    func testPaywallShowsSubscriptionBenefits() {
+        continueAfterFailure = false
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en",
+                               "--ruler-ui-test", "--ruler-test-soft-paywall"]
+        app.launch()
+        let benefits = app.staticTexts["paywall.subscription.benefits"]
+        XCTAssertTrue(benefits.waitForExistence(timeout: 15))
+        XCTAssertEqual(benefits.label, "Access all measuring tools.")
+    }
 }
