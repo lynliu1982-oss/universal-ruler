@@ -9,7 +9,7 @@ permissions:
 jobs:
   build-ios:
     timeout-minutes: 80
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - name: Checkout app code
         uses: actions/checkout@v4
