@@ -4,6 +4,7 @@ import StoreKit
 import UIKit
 import Photos
 import CoreImage
+import Security
 
 // All SwiftUI pages and strings rendered outside SwiftUI use this language selection.
 enum RulerLanguage {
@@ -163,6 +164,7 @@ struct ContentView: View {
 
     private func openModule(_ item: HomeModule) {
         guard dragging == nil, selectedModule == nil else { return }
+        UsageCounter.shared.tap("module_" + item.rawValue)
         selectedModule = item
     }
 
@@ -372,7 +374,7 @@ struct ContentView: View {
                 RulerSettings(language: $language).environment(\.locale, appLocale)
             }
         }.environment(\.locale, appLocale)
-        .onAppear { ReviewKit.scheduleOnLaunch() }
+        .onAppear { ReviewKit.scheduleOnLaunch(); UsageCounter.shared.start() }
     }
 
     @ViewBuilder
@@ -412,9 +414,11 @@ struct ContentView: View {
         HStack(spacing: 8) {
             headerButton("crown.fill", label: "Subscriptions",
                          color: Color(red: 0.90, green: 0.61, blue: 0.05)) {
+                UsageCounter.shared.tap("home_crown")
                 showSubscriptions = true
             }
             headerButton("gearshape", label: "Settings", color: ink) {
+                UsageCounter.shared.tap("home_settings")
                 showSettings = true
             }
         }
@@ -2648,6 +2652,7 @@ private struct ReviewCardView: View {
 
     private func rate() {
         guard !busy else { return }
+        UsageCounter.shared.tap("app_store_review")
         busy = true
         failed = false
         Task {
@@ -2856,7 +2861,7 @@ private struct RulerPaywall: View {
             Button {
                 if store.active { manage = true }
                 else if store.product == nil { Task { await store.load() } }
-                else { Task { await store.purchase() } }
+                else { UsageCounter.shared.tap("free_trial"); Task { await store.purchase() } }
             } label: {
                 Group {
                     if store.busy { ProgressView().tint(.black) }
@@ -2897,5 +2902,84 @@ private struct RulerPaywall: View {
             Button("Privacy") { privacy = true }.frame(minHeight: 44)
         }
         .font(.footnote).foregroundStyle(Color(white: 0.32))
+    }
+}
+
+// 使用计数（2027-01-01 用户定）：每个按钮一个字段，按设备+日期累计点击次数。
+// 本地计数存 UserDefaults，定时批量上传；接口地址等后端建好后填 endpoint（留空只计数不上传）。
+final class UsageCounter {
+    static let shared = UsageCounter()
+    // TODO: 后端管理会话建好数据库后把接收接口地址填这里。
+    private let endpoint = ""
+    private let defaults = UserDefaults.standard
+    private let storeKey = "usageCountsByDay"
+    private var timer: Timer?
+
+    private var deviceID: String {
+        let account = "usageDeviceID"
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrAccount as String: account,
+                                    kSecReturnData as String: true]
+        var item: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+           let data = item as? Data, let id = String(data: data, encoding: .utf8) { return id }
+        let id = UUID().uuidString
+        let add: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                  kSecAttrAccount as String: account,
+                                  kSecValueData as String: Data(id.utf8),
+                                  kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock]
+        SecItemAdd(add as CFDictionary, nil)
+        return id
+    }
+
+    func tap(_ field: String) {
+        let day = Self.dayString(Date())
+        var all = defaults.dictionary(forKey: storeKey) as? [String: [String: Int]] ?? [:]
+        var today = all[day] ?? [:]
+        today[field, default: 0] += 1
+        all[day] = today
+        defaults.set(all, forKey: storeKey)
+    }
+
+    func start() {
+        upload()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.upload() }
+    }
+
+    private func upload() {
+        guard let url = URL(string: endpoint), !endpoint.isEmpty,
+              let all = defaults.dictionary(forKey: storeKey) as? [String: [String: Int]], !all.isEmpty
+        else { return }
+        let rows = all.keys.sorted().map { day -> [String: Any] in
+            var row: [String: Any] = ["device_id": deviceID, "date": day]
+            for (field, count) in all[day] ?? [:] { row[field] = count }
+            return row
+        }
+        guard let body = try? JSONSerialization.data(withJSONObject: ["app": "universal_ruler", "rows": rows])
+        else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        URLSession.shared.dataTask(with: request) { [weak self] _, response, _ in
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
+            // 上传成功清掉已传日期；今天的保留继续累计，下轮重传当天整行（服务器按设备+日期覆盖）。
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var current = self.defaults.dictionary(forKey: self.storeKey) as? [String: [String: Int]] ?? [:]
+                let today = Self.dayString(Date())
+                for day in all.keys where day != today { current.removeValue(forKey: day) }
+                self.defaults.set(current, forKey: self.storeKey)
+            }
+        }.resume()
+    }
+
+    private static func dayString(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
     }
 }
