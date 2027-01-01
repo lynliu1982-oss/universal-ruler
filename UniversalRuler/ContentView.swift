@@ -2775,7 +2775,7 @@ private struct RulerPaywall: View {
                             .accessibilityHidden(true)
                         Text("Universal Ruler").font(.title2.bold()).minimumScaleFactor(0.7)
                         Spacer()
-                        Button { dismiss() } label: {
+                        Button { UsageCounter.shared.tap("paywall_close"); dismiss() } label: {
                             Image(systemName: "xmark").font(.headline).foregroundStyle(.secondary)
                                 .frame(width: 44, height: 44).background(.white.opacity(0.64), in: Circle())
                         }.accessibilityLabel(Text("Close"))
