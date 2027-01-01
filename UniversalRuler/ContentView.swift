@@ -164,7 +164,7 @@ struct ContentView: View {
 
     private func openModule(_ item: HomeModule) {
         guard dragging == nil, selectedModule == nil else { return }
-        UsageCounter.shared.tap("module_" + item.rawValue)
+        UsageCounter.shared.tap("mod_" + item.rawValue)
         selectedModule = item
     }
 
@@ -2910,7 +2910,7 @@ private struct RulerPaywall: View {
 final class UsageCounter {
     static let shared = UsageCounter()
     // TODO: 后端管理会话建好数据库后把接收接口地址填这里。
-    private let endpoint = ""
+    private let endpoint = "https://voicebrain.duckdns.org/usage/universal-ruler"
     private let defaults = UserDefaults.standard
     private let storeKey = "usageCountsByDay"
     private var timer: Timer?
@@ -2948,29 +2948,37 @@ final class UsageCounter {
     }
 
     private func upload() {
-        guard let url = URL(string: endpoint), !endpoint.isEmpty,
+        guard let url = URL(string: endpoint),
               let all = defaults.dictionary(forKey: storeKey) as? [String: [String: Int]], !all.isEmpty
         else { return }
-        let rows = all.keys.sorted().map { day -> [String: Any] in
-            var row: [String: Any] = ["device_id": deviceID, "date": day]
-            for (field, count) in all[day] ?? [:] { row[field] = count }
-            return row
+        // 增量上传：batch_id 持久化，失败重试用同一个，服务端去重；成功后清零这批。
+        let batchKey = "usagePendingBatch"
+        var batchID = defaults.string(forKey: batchKey)
+        if batchID == nil { batchID = UUID().uuidString; defaults.set(batchID, forKey: batchKey) }
+        let sent = all
+        let rows = sent.keys.sorted().suffix(31).map { day in
+            ["date": day, "counts": sent[day] ?? [:]] as [String: Any]
         }
-        guard let body = try? JSONSerialization.data(withJSONObject: ["app": "universal_ruler", "rows": rows])
-        else { return }
+        let payload: [String: Any] = ["device_id": deviceID, "batch_id": batchID!, "rows": rows]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
         URLSession.shared.dataTask(with: request) { [weak self] _, response, _ in
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return }
-            // 上传成功清掉已传日期；今天的保留继续累计，下轮重传当天整行（服务器按设备+日期覆盖）。
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
                 var current = self.defaults.dictionary(forKey: self.storeKey) as? [String: [String: Int]] ?? [:]
-                let today = Self.dayString(Date())
-                for day in all.keys where day != today { current.removeValue(forKey: day) }
+                for (day, fields) in sent {
+                    for (field, count) in fields {
+                        let left = (current[day]?[field] ?? 0) - count
+                        if left > 0 { current[day]?[field] = left } else { current[day]?.removeValue(forKey: field) }
+                    }
+                    if current[day]?.isEmpty == true { current.removeValue(forKey: day) }
+                }
                 self.defaults.set(current, forKey: self.storeKey)
+                self.defaults.removeObject(forKey: batchKey)
             }
         }.resume()
     }
