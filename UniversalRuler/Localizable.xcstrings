@@ -1,106 +1,106 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "Unlock AR ruler, height, distance and more.": {
+    "AR ruler, height, distance and more.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "解锁 AR 尺、测身高、测距离等工具。"
+            "value": "AR 尺、测身高、测距离等工具。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "解鎖 AR 尺、測身高、測距離等工具。"
+            "value": "AR 尺、測身高、測距離等工具。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "AR定規、身長、距離の測定などを解放。"
+            "value": "AR定規、身長測定、距離測定など。"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "AR-Lineal, Größen- und Abstandsmessung und mehr freischalten."
+            "value": "AR-Lineal, Körpergröße, Entfernung und mehr."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Débloquez la règle AR, la mesure de taille et de distance, et plus."
+            "value": "Règle AR, taille, distance et plus."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Desbloquea la regla AR, la medición de altura y distancia y más."
+            "value": "Regla AR, altura, distancia y más."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Desbloqueie a régua AR, medição de altura e distância e muito mais."
+            "value": "Régua AR, altura, distância e mais."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "AR 자, 키 및 거리 측정 등 다양한 도구를 잠금 해제하세요。"
+            "value": "AR 자, 키 측정, 거리 측정 등."
           }
         }
       }
     },
-    "7-day free trial for eligible users. Renews weekly until canceled.": {
+    "Use all tools free for 7 days.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "符合条件的用户可免费试用 7 天。之后每周自动续订，可随时取消。"
+            "value": "用户可免费使用 7 天。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "符合條件的用戶可免費試用 7 天。之後每週自動續訂，可隨時取消。"
+            "value": "使用者可免費使用 7 天。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "対象ユーザーは7日間無料。解約するまで毎週自動更新されます。"
+            "value": "すべてのツールを7日間無料で使えます。"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "7 Tage gratis für berechtigte Nutzer. Verlängert sich wöchentlich bis zur Kündigung."
+            "value": "Alle Werkzeuge 7 Tage kostenlos nutzen."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Essai gratuit de 7 jours pour les utilisateurs éligibles. Renouvellement hebdomadaire jusqu’à annulation."
+            "value": "Tous les outils sont utilisables gratuitement pendant 7 jours."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Prueba gratis de 7 días para usuarios elegibles. Se renueva semanalmente hasta que canceles."
+            "value": "Todas las herramientas se pueden usar gratis durante 7 días."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Teste grátis de 7 dias para usuários elegíveis. Renovação semanal até o cancelamento."
+            "value": "Use todas as ferramentas grátis por 7 dias."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "대상 사용자는 7일 무료 체험. 취소할 때까지 매주 자동 갱신됩니다."
+            "value": "모든 도구를 7일 동안 무료로 사용할 수 있습니다."
           }
         }
       }

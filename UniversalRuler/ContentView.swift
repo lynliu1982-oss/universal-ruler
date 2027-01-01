@@ -2961,12 +2961,12 @@ private struct RulerPaywall: View {
                 .contentShape(Capsule())
             }
             .disabled(store.busy)
-            Text("Unlock AR ruler, height, distance and more.")
+            Text("AR ruler, height, distance and more.")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color(white: 0.18))
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("paywall.subscription.benefits")
-            Text("7-day free trial for eligible users. Renews weekly until canceled.")
+            Text("Use all tools free for 7 days.")
                 .font(.footnote)
                 .foregroundStyle(Color(white: 0.26))
                 .fixedSize(horizontal: false, vertical: true)
@@ -2980,6 +2980,7 @@ private struct RulerPaywall: View {
                     } else {
                         Text("\(product.displayPrice)/week.")
                     }
+                    Text("Renews automatically until canceled.")
                 }.font(.footnote)
             } else if !store.busy {
                 Text("Subscription unavailable.").font(.footnote)
