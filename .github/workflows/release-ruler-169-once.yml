@@ -1,4 +1,4 @@
-name: Universal Ruler Build 169 signed release
+name: Universal Ruler Build 169 corner stability signed release
 on:
   push:
     branches: ['dot/ar-corner-continuity-169']

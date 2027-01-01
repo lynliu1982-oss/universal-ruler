@@ -1580,12 +1580,6 @@ struct RulerPose {
         simd_distance(a.columns.2, b.columns.2) <= basis
     }
 
-    // Only an absent observation or recovery at the accepted location may
-    // bridge the display. Large jumps must hide even during the grace period.
-    func nearAcceptedPose(_ pose: simd_float4x4) -> Bool {
-        close(accepted, pose, meters: 0.015, basis: 0.025)
-    }
-
     // 拒绝缩放、反射、非有限值。跳变或中断后需要多个不同时间戳的稳定观测。
     mutating func observe(_ pose: simd_float4x4, time: TimeInterval) -> Bool {
         guard time.isFinite, time > (lastTime ?? -1) else { return false }
@@ -1600,7 +1594,7 @@ struct RulerPose {
               abs(simd_dot(x, y)) + abs(simd_dot(x, z)) + abs(simd_dot(y, z)) < 0.0001,
               simd_determinant(pose) > 0.999 else { suspend(); return false }
         if gap > 0.25 { suspend() }
-        if recovering || !nearAcceptedPose(pose) {
+        if recovering || !close(accepted, pose, meters: 0.015, basis: 0.025) {
             if let previous = candidate, close(previous, pose, meters: 0.003, basis: 0.006) {
                 count += 1
             } else {
@@ -1838,15 +1832,11 @@ final class ARMeasureModel: ObservableObject {
     private var edgeChallenger: (point: ArPoint, time: TimeInterval, count: Int)?
     private var lastProjectionError: CGFloat = 0
     private var trackingValid = true
-    private var lastValidPinFrame: TimeInterval?
-    private(set) var previewingPins = false
     var pinsChanged: (() -> Void)?
 
     func suspendLengthTracking() {
         guard mode == .length else { return }
         trackingValid = false
-        previewingPins = false
-        lastValidPinFrame = nil
         lengthPins.suspend()
         clearReticle()
         publishOverlay(RulerOverlay())
@@ -1859,26 +1849,12 @@ final class ARMeasureModel: ObservableObject {
         guard mode == .length else { return true }
         let lockedID = lockedEndpoint.flatMap { lengthPins.endpoint(at: $0) }
         trackingValid = lengthPins.update(poses, time: time)
-        previewingPins = false
         guard trackingValid else {
             clearReticle()
-            // One absent ARAnchor used to blank every line for the entire
-            // recovery window. Reproject the last accepted geometry only.
-            // Neither a miss nor a recovery sample extends the deadline.
-            if let lastValidPinFrame, time > lastValidPinFrame, time - lastValidPinFrame < 0.18,
-               lengthPins.roots.allSatisfy({ entry in
-                   guard let pose = poses[entry.key] else { return true }
-                   return entry.value.nearAcceptedPose(pose)
-               }) {
-                previewingPins = true
-            } else {
-                lastValidPinFrame = nil
-                publishOverlay(RulerOverlay())
-            }
+            publishOverlay(RulerOverlay())
             if startDirection != nil { startDirection = nil }
             return false
         }
-        lastValidPinFrame = time
         if measurement.syncLength(lengthPins) {
             if let id = lockedID { lockedEndpoint = lengthPins.world(id) }
             segments = measurement.completed
@@ -2548,8 +2524,6 @@ final class ARMeasureModel: ObservableObject {
         measurement.clear()
         if mode == .length {
             lengthPins = RulerPins()
-            lastValidPinFrame = nil
-            previewingPins = false
             trackingValid = true
             publishOverlay(RulerOverlay())
             clearReticle()

@@ -652,15 +652,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             guard syncPointAnchors(frame: frame, projection: projection) else {
                 surfaceTrack = RulerSurfaceTrack()
                 rootAnchor?.isEnabled = false
-                if model.previewingPins {
-                    updateLabelOverlays(arView: arView, projection: projection)
-                }
-                if UserDefaults.standard.bool(forKey: "developerMode") {
-                    let state = model.previewingPins ? "Anchor preview" : "Anchor unavailable"
-                    let report = "\(state) · max Δt \(maxIntervalMS) ms"
-                    if model.diagnosticReport != report { model.diagnosticReport = report }
-                    ARMeasureModel.lastDiagnosticReport = report
-                }
                 return
             }
             rootAnchor?.isEnabled = true
@@ -1120,10 +1111,6 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if let pending = model.pendingPoint, direction == nil,
            let point = visible(pending) {
             dots.append(EndpointDotOverlay(id: "pending", point: point, isPending: true, scale: dotScale(pending)))
-        }
-        if model.previewingPins {
-            model.publishOverlay(RulerOverlay(lines: lines, dots: dots, labels: overlays))
-            return
         }
         for shape in model.activeShapes {
             if let point = visible(shape.center) {
