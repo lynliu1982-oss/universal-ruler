@@ -482,7 +482,7 @@ private func manualLengthDepth(frame: ARFrame, target: CGPoint, size: CGSize,
 
 /// Read the raw (not temporally smoothed) depth and confidence from one frame.
 private func measuredForegroundEdge(frame: ARFrame, aim: CGPoint, size: CGSize,
-                                    display: CGAffineTransform) -> (ArPoint, RulerEdgePixel)? {
+                                    display: CGAffineTransform, hint: RulerEdgeHint?) -> (ArPoint, RulerEdgePixel)? {
     guard let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
     let map = data.depthMap
     let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
@@ -495,7 +495,7 @@ private func measuredForegroundEdge(frame: ARFrame, aim: CGPoint, size: CGSize,
           let q = CVPixelBufferGetBaseAddress(quality) else { return nil }
     let zs = CVPixelBufferGetBytesPerRow(map), qs = CVPixelBufferGetBytesPerRow(quality)
     guard let pixel = foregroundEdgePixel(aim: aim, viewport: size, display: display,
-                                         width: w, height: h, read: { x, y in
+                                         width: w, height: h, hint: hint, read: { x, y in
         let depth = z.load(fromByteOffset: y*zs + x*4, as: Float.self)
         let confidence = q.load(fromByteOffset: y*qs + x, as: UInt8.self)
         return (depth, confidence >= UInt8(ARConfidenceLevel.medium.rawValue))
@@ -728,15 +728,25 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             surfaceTrack = RulerSurfaceTrack()
         }
 
-        // Never displace a usable center hit, even while its surface is stabilizing.
-        if projection != nil, model.depthSupported, depthPoint == nil,
-           evidence.needsEdgeSearch(rayDepth: nearest.map { forwardDepth($0.position, cameraTransform: cameraTransform) }),
-           let (point, pixel) = measuredForegroundEdge(frame: frame, aim: screenPoint, size: viewSize,
-                                                      display: displayTransform) {
-            depthPoint = point
-            depthZ = pixel.depth
-            evidence = .foregroundEdge(screen: pixel.screen)
-            checkReason = String(format: "Near edge %.1f pt · ", Double(pixel.screen.distance(to: screenPoint))) + checkReason
+        // Compare the foreground with the center before committing to either.
+        // A successful center fit can be the floor on the far side of a corner.
+        if let projection, model.depthSupported {
+            let hint = model.foregroundHint(at: frame.timestamp, cameraTransform: cameraTransform,
+                                            project: projection.project)
+            let rayZ = nearest.map { forwardDepth($0.position, cameraTransform: cameraTransform) }
+            let fallback = evidence.needsEdgeSearch(rayDepth: rayZ)
+            let splitCenter = depthPoint != nil && evidence == .edge
+            if fallback || splitCenter || hint != nil,
+               let (point, pixel) = measuredForegroundEdge(frame: frame, aim: screenPoint, size: viewSize,
+                                                          display: displayTransform, hint: hint),
+               pixel.preferred(over: fallback ? nil : (depthZ ?? rayZ), aim: screenPoint, hint: hint) {
+                depthPoint = point
+                depthZ = pixel.depth
+                depthNormal = nil
+                evidence = .foregroundEdge(screen: pixel.screen)
+                let state = hint?.matches(pixel) == true ? "Lock" : "Acquire"
+                checkReason = state + String(format: " edge %.1f pt · ", Double(pixel.screen.distance(to: screenPoint))) + checkReason
+            }
         }
 
         // Resolve the measured point and project it in the shared camera viewport.

@@ -1996,3 +1996,130 @@ extension ARMeasureMathTests {
         XCTAssertNil(model.pendingPoint)
     }
 }
+
+extension ARMeasureMathTests {
+    func testEdgeLockRanksReprojectedCornerBeforeNearestScreenPixel() throws {
+        let aim = CGPoint(x: 200, y: 200)
+        func sample(_ hint: RulerEdgeHint?) -> RulerEdgePixel? {
+            foregroundEdgePixel(aim: aim, viewport: CGSize(width: 400, height: 400),
+                                display: .identity, width: 100, height: 100, hint: hint) { x, _ in
+                x <= 49 ? (1.2, true) : (2.5, true)
+            }
+        }
+        XCTAssertEqual(sample(nil)?.x, 49)
+        let hint = RulerEdgeHint(screen: CGPoint(x: 192, y: 200), depth: 1.2)
+        let corner = try XCTUnwrap(sample(hint))
+        XCTAssertEqual(corner.x, 48)
+        XCTAssertEqual(corner.y, 50)
+        XCTAssertTrue(corner.preferred(over: 2.5, aim: aim, hint: nil))
+        XCTAssertTrue(corner.preferred(over: 1.2, aim: aim, hint: hint))
+        XCTAssertFalse(corner.preferred(over: 0.7, aim: aim, hint: hint))
+        XCTAssertFalse(corner.preferred(over: 1.2, aim: aim, hint: nil))
+        XCTAssertEqual(sample(RulerEdgeHint(screen: hint.screen, depth: 2.5))?.x, 49)
+    }
+
+    private func lockFrame(_ model: ARMeasureModel, _ t: TimeInterval, x: Float = -0.008, z: Float = 1.2,
+                           cameraShift: CGFloat = 0, kind: RulerEvidence? = nil) {
+        let point = ArPoint(x, 0, -z)
+        func project(_ p: ArPoint) -> CGPoint {
+            CGPoint(x: 200 + CGFloat(p.x) * 1000 + cameraShift, y: 400)
+        }
+        let evidence = kind ?? .foregroundEdge(screen: project(point))
+        let missing = evidence == .ambiguous || evidence == .conflict
+        model.resolveReticle(depthPoint: missing ? nil : point, depthZ: missing ? nil : z, depthNormal: nil,
+                              geometryHits: [], estimatedHits: [], cameraPosition: .zero,
+                              cameraTransform: matrix_identity_float4x4, frameTime: t,
+                              evidence: evidence, project: project)
+    }
+
+    func testEdgeAlternatingWithBackgroundKeepsOnePlaceableForeground() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in 0..<7 {
+            let time = t - Double(6-i) / 90
+            if i.isMultiple(of: 2) {
+                lockFrame(model, time, z: i == 0 ? 1.2 : 1.208)
+            } else {
+                lockFrame(model, time, x: 0, z: 2.5, kind: .plain)
+            }
+            XCTAssertEqual(model.reticle?.source, .foregroundEdge)
+            XCTAssertEqual(model.reticle?.position, ArPoint(-0.008, 0, -1.2))
+            if i < 6 { XCTAssertTrue(model.previewOnly) }
+        }
+        XCTAssertFalse(model.previewOnly)
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint, ArPoint(-0.008, 0, -1.2))
+    }
+
+    func testEdgeLockDampsAdjacentPixelsAndFollowsCamera() throws {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in 0..<8 {
+            let x: Float = i.isMultiple(of: 2) ? -0.009 : -0.004
+            lockFrame(model, t - Double(8-i) / 120, x: x)
+            if i > 0 {
+                let reticle = try XCTUnwrap(model.reticle)
+                XCTAssertEqual(reticle.screenPoint.x, 193.5, accuracy: 0.01)
+                XCTAssertEqual(reticle.position.x, -0.0065, accuracy: 0.0001)
+            }
+        }
+        XCTAssertFalse(model.previewOnly)
+        lockFrame(model, t, x: -0.0065, cameraShift: 5)
+        XCTAssertEqual(model.reticle?.screenPoint.x ?? 0, 198.5, accuracy: 0.01)
+        XCTAssertFalse(model.previewOnly)
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint?.x ?? 0, -0.0065, accuracy: 0.0001)
+    }
+
+    func testEdgeMissCannotBuildConfidenceOrRefreshDeadline() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime - 0.15
+        lockFrame(model, t)
+        for i in 1...5 {
+            lockFrame(model, t + Double(i) / 60, kind: .ambiguous)
+            XCTAssertTrue(model.previewOnly)
+            model.placePoint()
+            XCTAssertNil(model.pendingPoint)
+        }
+        lockFrame(model, t + 0.11, kind: .ambiguous)
+        XCTAssertNil(model.reticle)
+        XCTAssertNil(model.lengthDisc)
+    }
+
+    func testEdgeLockReleasesForCloserObjectConflictTrackingLossAndPan() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime - 0.1
+        lockFrame(model, t)
+        lockFrame(model, t + 0.01, x: 0, z: 0.65, kind: .plain)
+        XCTAssertEqual(model.reticle?.position.z, -0.65)
+        lockFrame(model, t + 0.02)
+        lockFrame(model, t + 0.03, kind: .conflict)
+        XCTAssertNil(model.reticle)
+        lockFrame(model, t + 0.04)
+        model.suspendLengthTracking()
+        XCTAssertNil(model.reticle)
+        XCTAssertTrue(model.syncLengthPoses([:], time: t + 0.05))
+        lockFrame(model, t + 0.06)
+        lockFrame(model, t + 0.07, cameraShift: 2, kind: .ambiguous)
+        XCTAssertNotNil(model.reticle)
+        // Cumulative camera motion is relative to the last measured frame.
+        lockFrame(model, t + 0.08, cameraShift: 4, kind: .ambiguous)
+        XCTAssertNil(model.reticle)
+    }
+
+    func testDirectCenterOnSameCornerDoesNotRestartStability() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in 0..<4 {
+            if i.isMultiple(of: 2) {
+                lockFrame(model, t - Double(3-i) / 60, x: -0.002)
+            } else {
+                lockFrame(model, t - Double(3-i) / 60, x: 0, kind: .edge)
+            }
+        }
+        XCTAssertEqual(model.reticle?.source, .foregroundEdge)
+        XCTAssertFalse(model.previewOnly)
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint, ArPoint(-0.002, 0, -1.2))
+    }
+}

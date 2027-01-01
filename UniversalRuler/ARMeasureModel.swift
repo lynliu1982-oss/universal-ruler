@@ -414,11 +414,32 @@ struct RulerEdgePixel {
 
 let kRulerEdgeRadius: CGFloat = 12
 
-/// Search only after the normal center and surface checks have failed.
+/// Reproject the previous measured corner into each new camera frame.
+/// A hint only ranks real samples. It never supplies depth to the new ray.
+struct RulerEdgeHint {
+    let screen: CGPoint
+    let depth: Float
+
+    func matches(_ pixel: RulerEdgePixel) -> Bool {
+        abs(pixel.depth - depth) <= 0.025 && screen.distance(to: pixel.screen) <= 6
+    }
+}
+
+extension RulerEdgePixel {
+    func preferred(over centerDepth: Float?, aim: CGPoint, hint: RulerEdgeHint?) -> Bool {
+        guard let centerDepth else { return true }
+        // A supported foreground step wins against the background, even if
+        // the center itself is valid. Seed a lock for a matching center on the step.
+        if centerDepth - depth > max(0.055, depth * 0.045) { return true }
+        return abs(centerDepth - depth) <= 0.025 &&
+            (hint?.matches(self) == true || screen.distance(to: aim) <= 3)
+    }
+}
+
 /// Require a solid patch on the near side of an actual depth step. A flat
 /// floor with a hole, isolated glints and single-pixel streaks do not qualify.
 func foregroundEdgePixel(aim: CGPoint, viewport: CGSize, display: CGAffineTransform,
-                         width: Int, height: Int,
+                         width: Int, height: Int, hint: RulerEdgeHint? = nil,
                          read: (Int, Int) -> (depth: Float, trusted: Bool)) -> RulerEdgePixel? {
     guard let pixel = reticleDepthPixel(screenPoint: aim, viewportSize: viewport,
                                        displayTransform: display, depthSize: CGSize(width: width, height: height))
@@ -457,7 +478,7 @@ func foregroundEdgePixel(aim: CGPoint, viewport: CGSize, display: CGAffineTransf
     }
 
     var best: RulerEdgePixel?
-    var radius = kRulerEdgeRadius
+    var bestScore = CGFloat.infinity
     for dy in -4...4 {
         for dx in -4...4 {
             let depth = z(dx, dy)
@@ -466,9 +487,20 @@ func foregroundEdgePixel(aim: CGPoint, viewport: CGSize, display: CGAffineTransf
             let uv = CGPoint(x: CGFloat(x) / CGFloat(width), y: CGFloat(y) / CGFloat(height)).applying(display)
             let screen = CGPoint(x: uv.x * viewport.width, y: uv.y * viewport.height)
             let distance = aim.distance(to: screen)
-            guard distance <= radius, supported(dx, dy, depth) else { continue }
-            radius = distance
-            best = RulerEdgePixel(x: x, y: y, depth: depth, screen: screen)
+            guard distance <= kRulerEdgeRadius, supported(dx, dy, depth) else { continue }
+            let sample = RulerEdgePixel(x: x, y: y, depth: depth, screen: screen)
+            // Rank the same physical corner first, then proximity to the aim.
+            // Do not switch sides just because another pixel is one point closer.
+            let score: CGFloat
+            if let hint, hint.matches(sample) {
+                score = hint.screen.distance(to: screen) - kRulerEdgeRadius
+            } else {
+                score = distance
+            }
+            if score < bestScore {
+                bestScore = score
+                best = sample
+            }
         }
     }
     return best
@@ -1299,7 +1331,7 @@ struct ReticleState: Equatable {
     let normalReliable: Bool
     let planeId: UUID?
     let snapKind: SnapKind
-    let screenPoint: CGPoint
+    var screenPoint: CGPoint
     /// 圆盘短长轴比 = |法线 · 视线方向|：1 正圆，0 细线。
     let discRatio: Double
     let source: ReticleSource
@@ -1781,6 +1813,7 @@ final class ARMeasureModel: ObservableObject {
     private(set) var lengthPins = RulerPins()
     private var lengthNeedsStability = false
     private var lastCapture: TimeInterval?
+    private var lastEdgeObservation: CGPoint?
     private var lastProjectionError: CGFloat = 0
     private var trackingValid = true
     var pinsChanged: (() -> Void)?
@@ -1861,6 +1894,19 @@ final class ARMeasureModel: ObservableObject {
         reticleScreenPoint(viewSize: viewSize, dragOffset: dragOffset)
     }
 
+    func foregroundHint(at time: TimeInterval, cameraTransform: simd_float4x4,
+                        project: (ArPoint) -> CGPoint?) -> RulerEdgeHint? {
+        guard mode == .length, trackingValid, let previous = reticle,
+              previous.source == .foregroundEdge, previous.snapKind == .none,
+              let lastCapture, time > lastCapture, time - lastCapture < 0.10,
+              let lastTarget, lastTarget.distance(to: currentReticleScreenPoint()) <= 2,
+              let screen = project(previous.position),
+              screen.distance(to: currentReticleScreenPoint()) <= kRulerEdgeRadius else { return nil }
+        let z = forwardDepth(previous.position, cameraTransform: cameraTransform)
+        guard z.isFinite, z > 0 else { return nil }
+        return RulerEdgeHint(screen: screen, depth: z)
+    }
+
     func resolveReticle(
         depthPoint: ArPoint?,
         depthZ: Float?,
@@ -1876,6 +1922,34 @@ final class ARMeasureModel: ObservableObject {
         let target = currentReticleScreenPoint()
         var measurementTarget = target
         let plane = selectPlaceableHit(geometryHits)
+        let hint = frameTime.flatMap { foregroundHint(at: $0, cameraTransform: cameraTransform, project: project) }
+        var evidence = evidence
+        if let hint, var previous = reticle, evidence != .conflict {
+            let rayDepth = (geometryHits + estimatedHits)
+                .map { forwardDepth($0.position, cameraTransform: cameraTransform) }
+                .filter { $0.isFinite && $0 > 0 }.min()
+            let centerZ = depthPoint.map { forwardDepth($0, cameraTransform: cameraTransform) } ?? depthZ
+            var nearSample: Float?
+            if case let .missingCenter(near, _) = evidence { nearSample = near }
+            let nearest = [centerZ, rayDepth, nearSample].compactMap { $0 }.min()
+            let closer = nearest.map { $0 < hint.depth - 0.035 } ?? false
+            let behind = (centerZ ?? rayDepth).map { $0 > hint.depth + max(0.055, hint.depth * 0.045) } ?? false
+            // Bridge one brief dropout or a background flash. Keep the original
+            // timestamp, projection gate and sample count. Never validate a miss.
+            if !closer, let lastEdgeObservation, hint.screen.distance(to: lastEdgeObservation) <= 3,
+               (behind || evidence == .ambiguous || (depthPoint == nil && nearest == nil)) {
+                previous.screenPoint = hint.screen
+                reticle = previous
+                return
+            }
+            // The center sometimes measures the same edge between two assisted
+            // samples. Keep the identity when the current measurement agrees.
+            if !closer, (evidence == .plain || evidence == .edge),
+               let depthPoint, previous.position.distance(to: depthPoint) <= 0.025,
+               hint.screen.distance(to: target) <= 3 {
+                evidence = .foregroundEdge(screen: target)
+            }
+        }
         var position: ArPoint
         var surfaceNormal: ArPoint?
         var planeID: UUID?
@@ -2061,18 +2135,35 @@ final class ARMeasureModel: ObservableObject {
            frameTime <= lastCapture || frameTime - lastCapture > 0.12 {
             stability.reset()
         }
+        // Use raw observations for stability. Once an edge is acquired, suppress
+        // sub-pixel noise in world space, never by freezing a screen coordinate.
+        var edgePosition: ArPoint?
+        if source == .foregroundEdge, endpoint == nil, let previous = reticle, let hint,
+           previous.position.distance(to: point) <= 0.025,
+           hint.screen.distance(to: measurementTarget) <= 6 {
+            if hint.screen.distance(to: measurementTarget) <= 3,
+               previous.position.distance(to: point) <= 0.015 {
+                edgePosition = previous.position
+            } else {
+                let midpoint = (previous.position + point) * 0.5
+                if let pixel = project(midpoint), pixel.distance(to: measurementTarget) <= 3,
+                   pixel.distance(to: target) <= kRulerEdgeRadius {
+                    edgePosition = midpoint
+                }
+            }
+        }
         if let previous = reticle, let lastTarget,
            previous.source != source || previous.planeId != planeID ||
            previous.position.distance(to: point) > 0.05 ||
            previous.snapKind != snapKind || screenDistance(lastTarget, target) > 2 ||
-           (source == .foregroundEdge && endpoint == nil && previous.screenPoint.distance(to: measurementTarget) > 4) {
+           (source == .foregroundEdge && endpoint == nil && edgePosition == nil) {
             stability.reset()
             smoother.reset()
             smoothedNormal = nil
         }
         stability.add(point)
         // 锁定后落点就是锁定坐标，不再经过平滑（锁定点在世界坐标里不动）。
-        let displayed = endpoint ?? ((mode == .length || depthSupported) ? point : smoother.smooth(point))
+        let displayed = endpoint ?? edgePosition ?? ((mode == .length || depthSupported) ? point : smoother.smooth(point))
         let actualProjection = project(displayed)
         if mode == .length {
             lastCapture = frameTime
@@ -2084,6 +2175,7 @@ final class ARMeasureModel: ObservableObject {
         }
         let projected = actualProjection ?? target
         lastTarget = target
+        lastEdgeObservation = source == .foregroundEdge ? projected : nil
         lastResolvedTime = ProcessInfo.processInfo.systemUptime
 
         // 法线平滑（构建 41）：逐帧法线噪声让圆盘椭圆颤动，
@@ -2147,6 +2239,7 @@ final class ARMeasureModel: ObservableObject {
         clearEndpointLock()
         lastTarget = nil
         lastCapture = nil
+        lastEdgeObservation = nil
         lengthNeedsStability = false
         liveAngle = nil
         isOutOfRange = false
