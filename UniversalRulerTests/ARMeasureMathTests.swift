@@ -2123,3 +2123,148 @@ extension ARMeasureMathTests {
         XCTAssertEqual(model.pendingPoint, ArPoint(-0.002, 0, -1.2))
     }
 }
+
+extension ARMeasureMathTests {
+    func testAlternatingLeftRightCornerDoesNotOscillateOrCommitChallenger() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in 0...60 {
+            let left = i.isMultiple(of: 2)
+            lockFrame(model, t - Double(60-i) / 60, x: left ? -0.008 : 0.008)
+            XCTAssertEqual(model.reticle?.screenPoint.x ?? 0, 192, accuracy: 0.01)
+            XCTAssertEqual(model.reticle?.position, ArPoint(-0.008, 0, -1.2))
+            if !left {
+                XCTAssertTrue(model.previewOnly)
+                model.placePoint()
+                XCTAssertNil(model.pendingPoint)
+            } else if i >= 6 {
+                XCTAssertFalse(model.previewOnly)
+            }
+        }
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint, ArPoint(-0.008, 0, -1.2))
+    }
+
+    func testPersistentCornerSwitchNeedsAgreementAndFreshPlacementSamples() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in 0...9 {
+            lockFrame(model, t - Double(9-i) / 60, x: i < 4 ? -0.008 : 0.008)
+            let expected: CGFloat = i < 6 ? 192 : 208
+            XCTAssertEqual(model.reticle?.screenPoint.x ?? 0, expected, accuracy: 0.01)
+            if (4...8).contains(i) {
+                model.placePoint()
+                XCTAssertNil(model.pendingPoint)
+            }
+        }
+        model.placePoint()
+        XCTAssertEqual(model.pendingPoint, ArPoint(0.008, 0, -1.2))
+    }
+
+    func testEdgeSwitchCannotSurviveOcclusionOrTrackingLoss() {
+        let model = motionModel()
+        let t = ProcessInfo.processInfo.systemUptime - 0.09
+        lockFrame(model, t)
+        lockFrame(model, t + 0.01, x: 0.008)
+        lockFrame(model, t + 0.02, x: 0.008, z: 0.8)
+        XCTAssertEqual(model.reticle?.position, ArPoint(0.008, 0, -0.8))
+        lockFrame(model, t + 0.03, x: -0.008, z: 0.8)
+        model.suspendLengthTracking()
+        XCTAssertNil(model.reticle)
+        XCTAssertNil(model.lengthDisc)
+        XCTAssertTrue(model.syncLengthPoses([:], time: t + 0.04))
+        lockFrame(model, t + 0.05, x: -0.008, z: 0.8)
+        XCTAssertTrue(model.previewOnly)
+        model.placePoint()
+        XCTAssertNil(model.pendingPoint)
+    }
+
+    func testCornerReconfirmsFreshForegroundWithoutBackgroundButCannotSeedIt() throws {
+        let aim = CGPoint(x: 200, y: 200)
+        let hint = RulerEdgeHint(screen: CGPoint(x: 192, y: 200), depth: 1.2)
+        func sample(_ previous: RulerEdgeHint?, depth: Float = 1.2,
+                    trust: Bool = true, obstruction: Bool = false) -> RulerEdgePixel? {
+            foregroundEdgePixel(aim: aim, viewport: CGSize(width: 400, height: 400),
+                                display: .identity, width: 100, height: 100, hint: previous) { x, y in
+                if obstruction && x == 50 && y == 50 { return (0.75, false) }
+                if x <= 48 { return (depth, trust) }
+                return (2.5, false)
+            }
+        }
+        XCTAssertNil(sample(nil))
+        let measured = try XCTUnwrap(sample(hint, depth: 1.207))
+        XCTAssertTrue(measured.confirmedWithoutBackground)
+        XCTAssertEqual(measured.screen, hint.screen)
+        XCTAssertEqual(measured.depth, 1.207, accuracy: 0.0001)
+        XCTAssertNil(sample(hint, depth: 2.5))
+        XCTAssertNil(sample(hint, trust: false))
+        XCTAssertNil(sample(hint, obstruction: true))
+        XCTAssertNil(sample(RulerEdgeHint(screen: aim, depth: 1.2)))
+    }
+
+    func testDiagonalCornerRequiresSixConnectedTrustedPixelsAndBackground() throws {
+        func triangle(_ omitTip: Bool, background: Bool = true) -> RulerEdgePixel? {
+            counterPixel { x, y in
+                let dx = x - 51, dy = y - 50
+                if dx >= 0 && dy >= 0 && dx + dy <= 2 && !(omitTip && dy == 2) {
+                    return (1.2, true)
+                }
+                return (2.5, background)
+            }
+        }
+        let sample = try XCTUnwrap(triangle(false))
+        XCTAssertEqual(sample.x, 51)
+        XCTAssertEqual(sample.y, 50)
+        XCTAssertNil(triangle(true))
+        XCTAssertNil(triangle(false, background: false))
+    }
+}
+
+extension ARMeasureMathTests {
+    func testOneMissingAnchorBridgesOnlyDrawingAndRecoversAtSameWorldPoint() throws {
+        let model = motionModel()
+        let original = ArPoint(0, 0, -1)
+        placePoints(model, [original])
+        let id = try XCTUnwrap(model.lengthPins.pending)
+        let pose = try XCTUnwrap(model.lengthPins.roots[id]?.accepted)
+        XCTAssertTrue(model.syncLengthPoses([id: pose], time: 1))
+        XCTAssertFalse(model.syncLengthPoses([:], time: 1.016))
+        XCTAssertTrue(model.previewingPins)
+        lockFrame(model, 1.016)
+        XCTAssertNil(model.reticle)
+        model.placePoint()
+        XCTAssertTrue(model.segments.isEmpty)
+        for i in 0..<5 {
+            XCTAssertFalse(model.syncLengthPoses([id: pose], time: 1.032 + Double(i) / 60))
+            XCTAssertTrue(model.previewingPins)
+            XCTAssertEqual(model.pendingPoint, original)
+        }
+        XCTAssertTrue(model.syncLengthPoses([id: pose], time: 1.15))
+        XCTAssertFalse(model.previewingPins)
+        XCTAssertEqual(model.pendingPoint, original)
+    }
+
+    func testAnchorPreviewExpiresAndStopsImmediatelyOnJumpOrTrackingLoss() throws {
+        let model = motionModel()
+        placePoints(model, [ArPoint(0, 0, -1)])
+        let id = try XCTUnwrap(model.lengthPins.pending)
+        var pose = try XCTUnwrap(model.lengthPins.roots[id]?.accepted)
+        XCTAssertTrue(model.syncLengthPoses([id: pose], time: 2))
+        XCTAssertFalse(model.syncLengthPoses([:], time: 2.01))
+        XCTAssertTrue(model.previewingPins)
+        XCTAssertFalse(model.syncLengthPoses([:], time: 2.19))
+        XCTAssertFalse(model.previewingPins)
+        for i in 0...7 { _ = model.syncLengthPoses([id: pose], time: 2.2 + Double(i) / 60) }
+        XCTAssertFalse(model.syncLengthPoses([:], time: 2.33))
+        XCTAssertTrue(model.previewingPins)
+        model.suspendLengthTracking()
+        XCTAssertFalse(model.previewingPins)
+        XCTAssertFalse(model.syncLengthPoses([:], time: 2.34))
+        XCTAssertFalse(model.previewingPins)
+        for i in 0...7 { _ = model.syncLengthPoses([id: pose], time: 2.35 + Double(i) / 60) }
+        pose.columns.3.x = 0.18
+        XCTAssertFalse(model.syncLengthPoses([id: pose], time: 2.48))
+        XCTAssertFalse(model.previewingPins)
+        XCTAssertEqual(model.pendingPoint, ArPoint(0, 0, -1))
+    }
+}

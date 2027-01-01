@@ -410,6 +410,7 @@ struct RulerEdgePixel {
     let y: Int
     let depth: Float
     let screen: CGPoint
+    var confirmedWithoutBackground = false
 }
 
 let kRulerEdgeRadius: CGFloat = 12
@@ -436,8 +437,9 @@ extension RulerEdgePixel {
     }
 }
 
-/// Require a solid patch on the near side of an actual depth step. A flat
-/// floor with a hole, isolated glints and single-pixel streaks do not qualify.
+/// Acquisition requires a real depth step. When tracking an acquired corner,
+/// the same measured foreground can remain visible while background confidence
+/// drops. In both cases the candidate and five connected neighbours must be real.
 func foregroundEdgePixel(aim: CGPoint, viewport: CGSize, display: CGAffineTransform,
                          width: Int, height: Int, hint: RulerEdgeHint? = nil,
                          read: (Int, Int) -> (depth: Float, trusted: Bool)) -> RulerEdgePixel? {
@@ -458,20 +460,23 @@ func foregroundEdgePixel(aim: CGPoint, viewport: CGSize, display: CGAffineTransf
     }
 
     func z(_ dx: Int, _ dy: Int) -> Float { trusted[(dy + 6) * 13 + dx + 6] }
-    func supported(_ x: Int, _ y: Int, _ depth: Float) -> Bool {
+    func hasStep(_ x: Int, _ y: Int, _ depth: Float) -> Bool {
         let jump = max(Float(0.055), depth * 0.045)
         var behind = 0
         for j in -2...2 {
             for i in -2...2 where z(x+i, y+j) > depth + jump { behind += 1 }
         }
-        guard behind >= 3 else { return false }
-        // A corner may have support in just one quadrant. Require a contiguous
-        // 2 by 3 or 3 by 2 patch including the actual candidate pixel.
+        return behind >= 3
+    }
+    func supported(_ x: Int, _ y: Int, _ depth: Float) -> Bool {
+        // Allow a diagonal corner (rows 3+2+1) as well as a rectangle.
+        // Both require an intact 2x2 core and two attached trusted samples.
         for i in [-1, 1] {
             for j in [-1, 1] {
                 func same(_ a: Int, _ b: Int) -> Bool { abs(z(x + a*i, y + b*j) - depth) <= 0.025 }
-                if same(1,0) && same(0,1) && same(1,1) &&
-                    ((same(2,0) && same(2,1)) || (same(0,2) && same(1,2))) { return true }
+                guard same(1,0), same(0,1), same(1,1) else { continue }
+                let across = same(2,0), down = same(0,2)
+                if (across && down) || (across && same(2,1)) || (down && same(1,2)) { return true }
             }
         }
         return false
@@ -488,7 +493,14 @@ func foregroundEdgePixel(aim: CGPoint, viewport: CGSize, display: CGAffineTransf
             let screen = CGPoint(x: uv.x * viewport.width, y: uv.y * viewport.height)
             let distance = aim.distance(to: screen)
             guard distance <= kRulerEdgeRadius, supported(dx, dy, depth) else { continue }
-            let sample = RulerEdgePixel(x: x, y: y, depth: depth, screen: screen)
+            var sample = RulerEdgePixel(x: x, y: y, depth: depth, screen: screen)
+            if !hasStep(dx, dy, depth) {
+                // Never seed from a hole in a flat floor. Reconfirmation is
+                // stricter than ranking, within the existing position deadband.
+                guard let hint, abs(depth - hint.depth) <= 0.015,
+                      hint.screen.distance(to: screen) <= 3 else { continue }
+                sample.confirmedWithoutBackground = true
+            }
             // Rank the same physical corner first, then proximity to the aim.
             // Do not switch sides just because another pixel is one point closer.
             let score: CGFloat
@@ -1568,6 +1580,12 @@ struct RulerPose {
         simd_distance(a.columns.2, b.columns.2) <= basis
     }
 
+    // Only an absent observation or recovery at the accepted location may
+    // bridge the display. Large jumps must hide even during the grace period.
+    func nearAcceptedPose(_ pose: simd_float4x4) -> Bool {
+        close(accepted, pose, meters: 0.015, basis: 0.025)
+    }
+
     // 拒绝缩放、反射、非有限值。跳变或中断后需要多个不同时间戳的稳定观测。
     mutating func observe(_ pose: simd_float4x4, time: TimeInterval) -> Bool {
         guard time.isFinite, time > (lastTime ?? -1) else { return false }
@@ -1582,7 +1600,7 @@ struct RulerPose {
               abs(simd_dot(x, y)) + abs(simd_dot(x, z)) + abs(simd_dot(y, z)) < 0.0001,
               simd_determinant(pose) > 0.999 else { suspend(); return false }
         if gap > 0.25 { suspend() }
-        if recovering || !close(accepted, pose, meters: 0.015, basis: 0.025) {
+        if recovering || !nearAcceptedPose(pose) {
             if let previous = candidate, close(previous, pose, meters: 0.003, basis: 0.006) {
                 count += 1
             } else {
@@ -1703,6 +1721,7 @@ final class ARMeasureModel: ObservableObject {
     @Published var diagnosticReport = ""
     var placementStatus: String {
         if !trackingValid { return "Tracking" }
+        if let edgeChallenger { return "Edge switch \(edgeChallenger.count)/3" }
         if reticle == nil && lengthDisc != nil {
             return lastProjectionError > 3 ? "Preview · projection" : "Preview only"
         }
@@ -1723,7 +1742,8 @@ final class ARMeasureModel: ObservableObject {
     @Published private(set) var lengthDisc: RulerDisc?
     private var lastDiscTime: TimeInterval?
     var previewOnly: Bool {
-        mode == .length && lengthDisc != nil && (reticle == nil || (lengthNeedsStability && !stability.isStable))
+        mode == .length && lengthDisc != nil &&
+            (reticle == nil || edgeChallenger != nil || (lengthNeedsStability && !stability.isStable))
     }
 
     private func showDisc(_ disc: RulerDisc, at time: TimeInterval) {
@@ -1814,13 +1834,19 @@ final class ARMeasureModel: ObservableObject {
     private var lengthNeedsStability = false
     private var lastCapture: TimeInterval?
     private var lastEdgeObservation: CGPoint?
+    // A challenger is not a measurement until the switch is accepted.
+    private var edgeChallenger: (point: ArPoint, time: TimeInterval, count: Int)?
     private var lastProjectionError: CGFloat = 0
     private var trackingValid = true
+    private var lastValidPinFrame: TimeInterval?
+    private(set) var previewingPins = false
     var pinsChanged: (() -> Void)?
 
     func suspendLengthTracking() {
         guard mode == .length else { return }
         trackingValid = false
+        previewingPins = false
+        lastValidPinFrame = nil
         lengthPins.suspend()
         clearReticle()
         publishOverlay(RulerOverlay())
@@ -1833,12 +1859,26 @@ final class ARMeasureModel: ObservableObject {
         guard mode == .length else { return true }
         let lockedID = lockedEndpoint.flatMap { lengthPins.endpoint(at: $0) }
         trackingValid = lengthPins.update(poses, time: time)
+        previewingPins = false
         guard trackingValid else {
             clearReticle()
-            publishOverlay(RulerOverlay())
+            // One absent ARAnchor used to blank every line for the entire
+            // recovery window. Reproject the last accepted geometry only.
+            // Neither a miss nor a recovery sample extends the deadline.
+            if let lastValidPinFrame, time > lastValidPinFrame, time - lastValidPinFrame < 0.18,
+               lengthPins.roots.allSatisfy({ entry in
+                   guard let pose = poses[entry.key] else { return true }
+                   return entry.value.nearAcceptedPose(pose)
+               }) {
+                previewingPins = true
+            } else {
+                lastValidPinFrame = nil
+                publishOverlay(RulerOverlay())
+            }
             if startDirection != nil { startDirection = nil }
             return false
         }
+        lastValidPinFrame = time
         if measurement.syncLength(lengthPins) {
             if let id = lockedID { lockedEndpoint = lengthPins.world(id) }
             segments = measurement.completed
@@ -1924,6 +1964,8 @@ final class ARMeasureModel: ObservableObject {
         let plane = selectPlaceableHit(geometryHits)
         let hint = frameTime.flatMap { foregroundHint(at: $0, cameraTransform: cameraTransform, project: project) }
         var evidence = evidence
+        let pendingSwitch = edgeChallenger
+        edgeChallenger = nil
         if let hint, var previous = reticle, evidence != .conflict {
             let rayDepth = (geometryHits + estimatedHits)
                 .map { forwardDepth($0.position, cameraTransform: cameraTransform) }
@@ -1936,8 +1978,10 @@ final class ARMeasureModel: ObservableObject {
             let behind = (centerZ ?? rayDepth).map { $0 > hint.depth + max(0.055, hint.depth * 0.045) } ?? false
             // Bridge one brief dropout or a background flash. Keep the original
             // timestamp, projection gate and sample count. Never validate a miss.
+            let missing = depthPoint == nil &&
+                (nearest == nil || (nearSample != nil && !evidence.permits(rayDepth ?? 0)))
             if !closer, let lastEdgeObservation, hint.screen.distance(to: lastEdgeObservation) <= 3,
-               (behind || evidence == .ambiguous || (depthPoint == nil && nearest == nil)) {
+               (behind || evidence == .ambiguous || missing) {
                 previous.screenPoint = hint.screen
                 reticle = previous
                 return
@@ -1946,7 +1990,8 @@ final class ARMeasureModel: ObservableObject {
             // samples. Keep the identity when the current measurement agrees.
             if !closer, (evidence == .plain || evidence == .edge),
                let depthPoint, previous.position.distance(to: depthPoint) <= 0.025,
-               hint.screen.distance(to: target) <= 3 {
+               hint.screen.distance(to: target) <= 6 {
+                // The usual midpoint path below still checks the 3 pt projection limit.
                 evidence = .foregroundEdge(screen: target)
             }
         }
@@ -2131,6 +2176,28 @@ final class ARMeasureModel: ObservableObject {
             lockedEndpoint = nil
             lockedEndpointScreenPoint = nil
         }
+        // A single competing pixel on the opposite side must not replace
+        // the visible corner. Compare in this frame's camera coordinates.
+        // The old capture expires normally, even under continuous competition.
+        if let hint, let frameTime, endpoint == nil, var previous = reticle,
+           let lastEdgeObservation, hint.screen.distance(to: lastEdgeObservation) <= 3,
+           let pixel = project(point), pixel.distance(to: measurementTarget) <= 3,
+           hint.screen.distance(to: pixel) > 6,
+           forwardDepth(point, cameraTransform: cameraTransform) >= hint.depth - 0.025 {
+            var count = 1
+            if let pendingSwitch, frameTime > pendingSwitch.time,
+               pendingSwitch.point.distance(to: point) <= 0.015,
+               let prior = project(pendingSwitch.point), prior.distance(to: pixel) <= 3 {
+                count = pendingSwitch.count + 1
+            }
+            if count < 3 {
+                edgeChallenger = (point, frameTime, count)
+                lengthNeedsStability = true
+                previous.screenPoint = hint.screen
+                reticle = previous
+                return
+            }
+        }
         if let frameTime, let lastCapture, mode == .length,
            frameTime <= lastCapture || frameTime - lastCapture > 0.12 {
             stability.reset()
@@ -2240,6 +2307,7 @@ final class ARMeasureModel: ObservableObject {
         lastTarget = nil
         lastCapture = nil
         lastEdgeObservation = nil
+        edgeChallenger = nil
         lengthNeedsStability = false
         liveAngle = nil
         isOutOfRange = false
@@ -2343,7 +2411,7 @@ final class ARMeasureModel: ObservableObject {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if mode == .length {
-            guard trackingValid, !lengthNeedsStability || stability.isStable else {
+            guard trackingValid, edgeChallenger == nil, !lengthNeedsStability || stability.isStable else {
                 setMessage("Wait for the point to settle")
                 return
             }
@@ -2480,6 +2548,8 @@ final class ARMeasureModel: ObservableObject {
         measurement.clear()
         if mode == .length {
             lengthPins = RulerPins()
+            lastValidPinFrame = nil
+            previewingPins = false
             trackingValid = true
             publishOverlay(RulerOverlay())
             clearReticle()

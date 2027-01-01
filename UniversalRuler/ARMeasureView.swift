@@ -592,6 +592,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     }
 
     private var lastDiagnostic: TimeInterval = 0
+    private var previousFrameTime: TimeInterval?
+    private var maxIntervalMS = 0
     private let diagnostics = Logger(subsystem: "com.lennywang1331.universalruler", category: "ARLength")
 
     // 自动识别（矩形）：Vision 在后台队列跑，结果带时间戳存下来，
@@ -633,6 +635,10 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             updateProtractorDiscs(arView: arView)
             return
         }
+        if let previousFrameTime, frame.timestamp > previousFrameTime {
+            maxIntervalMS = max(maxIntervalMS, Int((frame.timestamp - previousFrameTime) * 1000))
+        }
+        previousFrameTime = frame.timestamp
         let cameraTransform = camera.transform
         let cameraPosition = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let screenPoint = model.currentReticleScreenPoint()
@@ -646,6 +652,15 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             guard syncPointAnchors(frame: frame, projection: projection) else {
                 surfaceTrack = RulerSurfaceTrack()
                 rootAnchor?.isEnabled = false
+                if model.previewingPins {
+                    updateLabelOverlays(arView: arView, projection: projection)
+                }
+                if UserDefaults.standard.bool(forKey: "developerMode") {
+                    let state = model.previewingPins ? "Anchor preview" : "Anchor unavailable"
+                    let report = "\(state) · max Δt \(maxIntervalMS) ms"
+                    if model.diagnosticReport != report { model.diagnosticReport = report }
+                    ARMeasureModel.lastDiagnosticReport = report
+                }
                 return
             }
             rootAnchor?.isEnabled = true
@@ -744,7 +759,8 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 depthZ = pixel.depth
                 depthNormal = nil
                 evidence = .foregroundEdge(screen: pixel.screen)
-                let state = hint?.matches(pixel) == true ? "Lock" : "Acquire"
+                let state = pixel.confirmedWithoutBackground ? "Reconfirmed" :
+                    (hint?.matches(pixel) == true ? "Lock" : "Acquire")
                 checkReason = state + String(format: " edge %.1f pt · ", Double(pixel.screen.distance(to: screenPoint))) + checkReason
             }
         }
@@ -771,13 +787,14 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         )
         if projection != nil, frame.timestamp - lastDiagnostic > 0.20 {
             lastDiagnostic = frame.timestamp
+            defer { maxIntervalMS = 0 }
             let lag = Int((ProcessInfo.processInfo.systemUptime - frame.timestamp) * 1000)
             let source = model.reticle?.source.label ?? "unresolved"
             let rayZ = (geometryHits + estimatedHits).map { forwardDepth($0.position, cameraTransform: cameraTransform) }.min() ?? 0
             let snapped = model.reticle?.snapKind == .endpoint
             if UserDefaults.standard.bool(forKey: "developerMode") {
                 let values = String(format: "Z %.3f m · ray %.3f m · %d ms", depthZ ?? 0, rayZ, lag)
-                let report = "\(model.placementStatus) · \(source) · \(surfaceTrack.count)/3\n\(values)\n\(checkReason)"
+                let report = "\(model.placementStatus) · \(source) · \(surfaceTrack.count)/3\n\(values) · Δmax \(maxIntervalMS) ms\n\(checkReason)"
                 model.diagnosticReport = report
                 ARMeasureModel.lastDiagnosticReport = report
             }
@@ -1103,6 +1120,10 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         if let pending = model.pendingPoint, direction == nil,
            let point = visible(pending) {
             dots.append(EndpointDotOverlay(id: "pending", point: point, isPending: true, scale: dotScale(pending)))
+        }
+        if model.previewingPins {
+            model.publishOverlay(RulerOverlay(lines: lines, dots: dots, labels: overlays))
+            return
         }
         for shape in model.activeShapes {
             if let point = visible(shape.center) {
@@ -1523,8 +1544,9 @@ struct ARReticleOverlayView: View {
                 .rotationEffect(.radians(shape.rotation))
                 .position(center)
             if previewOnly {
-                Circle().stroke(.white, lineWidth: 1.5)
-                    .frame(width: 7, height: 7)
+                let edge = reticle?.source == .foregroundEdge && reticle?.snapKind == SnapKind.none
+                Circle().strokeBorder(edge ? Color.yellow : Color.white, lineWidth: edge ? 2 : 1.5)
+                    .frame(width: edge ? 9 : 7, height: edge ? 9 : 7)
                     .shadow(color: .black, radius: 1)
                     .position(center)
             } else if let reticle, reticle.source == .foregroundEdge, reticle.snapKind == .none {
