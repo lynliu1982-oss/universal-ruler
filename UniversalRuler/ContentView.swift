@@ -2942,6 +2942,7 @@ final class UsageCounter {
     }
 
     func start() {
+        tap("app_launch")
         upload()
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.upload() }
