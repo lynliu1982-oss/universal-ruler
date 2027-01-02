@@ -49,7 +49,7 @@ struct RulerView: View {
 
                     // Uses the same persisted preference as Settings, without
                     // changing calibration or the two physical measurement lines.
-                    Button { inches.toggle() } label: {
+                    Button { unitPreference = inches ? .metric : .imperial } label: {
                         HStack(spacing: 6) {
                             Text(verbatim: "cm")
                                 .font(.subheadline.weight(inches ? .regular : .bold))
