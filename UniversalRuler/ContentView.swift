@@ -90,7 +90,7 @@ struct ContentView: View {
     @StateObject private var rulerSubscription = RulerSubscription()
 
     private enum HomeModule: String, CaseIterable {
-        case ar, height, laser, phone, object, level, protractor
+        case ar, height, phone, laser, level, protractor, object
     }
     @AppStorage("homeModuleOrder") private var savedOrder = ""
     @State private var dragging: HomeModule?

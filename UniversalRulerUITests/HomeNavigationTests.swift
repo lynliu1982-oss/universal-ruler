@@ -10,7 +10,7 @@ final class HomeNavigationTests: XCTestCase {
         continueAfterFailure = false
         app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en"]
         if fixedOrder {
-            app.launchArguments += ["-homeModuleOrder", "ar,height,laser,phone,object,level,protractor"]
+            app.launchArguments += ["-homeModuleOrder", "ar,height,phone,laser,level,protractor,object"]
         }
         app.launch()
         XCTAssertTrue(card("ar").waitForExistence(timeout: 20))
@@ -62,7 +62,7 @@ final class HomeNavigationTests: XCTestCase {
         XCTAssertEqual(card("phone").frame.midX, start.midX, accuracy: 6)
         XCTAssertTrue(card("ar").isHittable)
         XCTAssertLessThan(card("ar").frame.midX, card("height").frame.midX)
-        XCTAssertLessThan(card("laser").frame.midX, card("phone").frame.midX)
+        XCTAssertLessThan(card("phone").frame.midX, card("laser").frame.midX)
     }
 
     func testStationaryHoldDoesNotOpenOrMoveCard() {
