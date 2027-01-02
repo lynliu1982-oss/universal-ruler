@@ -1,161 +1,158 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "System Units": {
-      "extractionState": "manual",
+    "AR ruler, height, distance and more.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "跟随系统"
+            "value": "AR 尺、测身高、测距离等工具。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "跟隨系統"
+            "value": "AR 尺、測身高、測距離等工具。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "システム設定"
+            "value": "AR定規、身長測定、距離測定など。"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Systemeinheiten"
+            "value": "AR-Lineal, Körpergröße, Entfernung und mehr."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unités système"
+            "value": "Règle AR, taille, distance et plus."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unidades del sistema"
+            "value": "Regla AR, altura, distancia y más."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unidades do sistema"
+            "value": "Régua AR, altura, distância e mais."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "시스템 단위"
+            "value": "AR 자, 키 측정, 거리 측정 등."
           }
         }
       }
     },
-    "Metric (cm / m)": {
-      "extractionState": "manual",
+    "Use all tools free for 7 days.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "公制 (cm / m)"
+            "value": "用户可免费使用 7 天。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "公制 (cm / m)"
+            "value": "使用者可免費使用 7 天。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "メートル法 (cm / m)"
+            "value": "すべてのツールを7日間無料で使えます。"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Metrisch (cm / m)"
+            "value": "Alle Werkzeuge 7 Tage kostenlos nutzen."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Métrique (cm / m)"
+            "value": "Tous les outils sont utilisables gratuitement pendant 7 jours."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Métrico (cm / m)"
+            "value": "Todas las herramientas se pueden usar gratis durante 7 días."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Métrico (cm / m)"
+            "value": "Use todas as ferramentas grátis por 7 dias."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "미터법 (cm / m)"
+            "value": "모든 도구를 7일 동안 무료로 사용할 수 있습니다."
           }
         }
       }
     },
-    "Imperial (in / ft)": {
-      "extractionState": "manual",
+    "Access all measuring tools.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "英制 (in / ft)"
+            "value": "解锁全部测量工具。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "英制 (in / ft)"
+            "value": "解鎖全部測量工具。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ヤード・ポンド法 (in / ft)"
+            "value": "すべての測定ツールを利用できます。"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Britisch (in / ft)"
+            "value": "Alle Messwerkzeuge freischalten."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Impérial (in / ft)"
+            "value": "Accédez à tous les outils de mesure."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Imperial (in / ft)"
+            "value": "Accede a todas las herramientas de medición."
           }
         },
         "pt": {
           "stringUnit": {
             "state": "translated",
-            "value": "Imperial (in / ft)"
+            "value": "Acesse todas as ferramentas de medição."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "영미 단위 (in / ft)"
+            "value": "모든 측정 도구를 이용하세요."
           }
         }
       }
@@ -2414,6 +2411,59 @@
           "stringUnit": {
             "state": "translated",
             "value": "가까이 가거나 각도를 바꿔 주세요"
+          }
+        }
+      }
+    },
+    "Foreground edge": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前景边缘"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前景邊緣"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手前の縁"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vorderkante"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bord avant"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Borde delantero"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Borda frontal"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앞쪽 가장자리"
           }
         }
       }
@@ -7945,6 +7995,932 @@
           "stringUnit": {
             "state": "translated",
             "value": "정수리에서 바닥까지"
+          }
+        }
+      }
+    },
+    "Guide.0": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR Ruler"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR 尺"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR 尺"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR定規"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR-Lineal"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Règle AR"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regla de RA"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Régua AR"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AR 자"
+          }
+        }
+      }
+    },
+    "Guide.1": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aim at the start and end points. Tap + at each one to measure the length."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对准起点和终点，分别轻点「＋」测量长度。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "對準起點和終點，分別點一下「＋」測量長度。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "始点と終点に合わせて、それぞれ「＋」をタップすると長さが測れます。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peile Anfang und Ende an und tippe jeweils auf +, um die Länge zu messen."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visez chaque extrémité et touchez + à chaque fois pour mesurer la longueur."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apunta a cada extremo y toca + en cada uno para medir la longitud."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aponte para cada extremidade e toque em + para medir o comprimento."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "시작점과 끝점에 차례로 맞추고 각각 +를 탭해 길이를 재세요."
+          }
+        }
+      }
+    },
+    "Guide.2": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Measure Height"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测身高"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "量身高"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "身長測定"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Körpergröße messen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesurer la taille"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medir estatura"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medir altura"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키 측정"
+          }
+        }
+      }
+    },
+    "Guide.3": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep the whole person in view, from head to toe. Hold still until the measurement is complete."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让对方从头到脚都在画面里，拿稳手机，等待读数。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "讓對方從頭到腳都在畫面中，拿穩手機，等待測量完成。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "頭から足先まで画面に収め、測定が終わるまで動かさずに待ちます。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeige die Person von Kopf bis Fuß und halte das iPhone ruhig, bis die Messung fertig ist."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cadrez la personne de la tête aux pieds et gardez le téléphone immobile jusqu’au résultat."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encuadra a la persona de pies a cabeza y mantén el móvil quieto hasta ver el resultado."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enquadre a pessoa da cabeça aos pés e mantenha o celular imóvel até ver o resultado."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "머리부터 발끝까지 화면에 담고 측정이 끝날 때까지 휴대폰을 고정하세요."
+          }
+        }
+      }
+    },
+    "Guide.4": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laser Distance"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "激光尺"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "雷射測距"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "レーザー距離計"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laserentfernungsmesser"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Télémètre laser"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medidor láser"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medidor a laser"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "레이저 거리계"
+          }
+        }
+      }
+    },
+    "Guide.5": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aim the crosshair at a surface to see how far it is from your phone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把准星对准物体表面，即可查看手机到它的距离。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將準星對準物體表面，就能看到手機到它的距離。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "照準を物に合わせると、スマホからの距離が表示されます。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Richte das Fadenkreuz auf eine Fläche, um den Abstand zum iPhone zu sehen."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visez une surface pour voir la distance qui la sépare du téléphone."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apunta a una superficie para ver a qué distancia está del móvil."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mire em uma superfície para ver a distância até o celular."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "물체 표면에 조준점을 맞추면 휴대폰에서 물체까지의 거리가 표시됩니다."
+          }
+        }
+      }
+    },
+    "Guide.6": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Object Size"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测物体"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "測量物體"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "物のサイズ"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Objektmaße"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dimensions d’un objet"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medir objetos"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medir objetos"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "물체 크기"
+          }
+        }
+      }
+    },
+    "Guide.7": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Measure length, width and height to see if an object will fit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "量出长、宽、高，看看家具能不能放得下。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "量出長、寬、高，看看家具放不放得下。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "幅・奥行き・高さを測って、家具が置けるか確認できます。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Miss Länge, Breite und Höhe, um zu prüfen, ob dein Möbelstück passt."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesurez la longueur, la largeur et la hauteur pour vérifier si un meuble rentre."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mide el largo, el ancho y el alto para saber si cabe un mueble."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meça o comprimento, a largura e a altura para saber se o móvel cabe."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "가로, 세로, 높이를 재서 가구가 들어갈지 확인하세요."
+          }
+        }
+      }
+    },
+    "Guide.8": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More Measuring Tools"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多测量工具"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多測量工具"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他の測定ツール"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weitere Messwerkzeuge"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autres outils de mesure"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Más herramientas de medición"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mais ferramentas de medição"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "더 많은 측정 도구"
+          }
+        }
+      }
+    },
+    "Guide.9": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the screen ruler for small items, check if a shelf is level or measure an angle."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用手机尺量小物件，用水平仪找平，还能用量角器测角度。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用螢幕尺量小物件、用水平儀找平，還能用量角器量角度。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "画面の定規で小物を測ったり、水準器や分度器を使ったりできます。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Miss kleine Dinge mit dem Bildschirmlineal, prüfe die Ausrichtung mit der Wasserwaage oder miss Winkel."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesurez de petits objets avec la règle à l’écran, vérifiez le niveau ou mesurez un angle."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usa la regla en pantalla para objetos pequeños, comprueba el nivel o mide ángulos."
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use a régua na tela para medir objetos pequenos, confira o nível ou meça ângulos."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "화면 자로 작은 물건을 재고, 수평계와 각도기로 수평과 각도를 확인하세요."
+          }
+        }
+      }
+    },
+    "Guide.10": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一步"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下一步"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次へ"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weiter"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suivant"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Siguiente"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avançar"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다음"
+          }
+        }
+      }
+    },
+    "Guide.11": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "繼續"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続ける"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fortfahren"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continuer"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continuar"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continuar"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "계속"
+          }
+        }
+      }
+    },
+    "Guide.12": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show guide on every launch"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次启动都显示引导"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次啟動都顯示導覽"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動時に毎回ガイドを表示"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einführung bei jedem Start zeigen"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Afficher le guide à chaque lancement"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostrar la guía al iniciar la app"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostrar o guia ao abrir o app"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앱을 열 때마다 가이드 표시"
+          }
+        }
+      }
+    },
+    "Imperial (in / ft)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "英制 (in / ft)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "英制 (in / ft)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ヤード・ポンド法 (in / ft)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Britisch (in / ft)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impérial (in / ft)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imperial (in / ft)"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imperial (in / ft)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "영미 단위 (in / ft)"
+          }
+        }
+      }
+    },
+    "System Units": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟随系统"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跟隨系統"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "システム設定"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Systemeinheiten"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unités système"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unidades del sistema"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unidades do sistema"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "시스템 단위"
+          }
+        }
+      }
+    },
+    "Metric (cm / m)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公制 (cm / m)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公制 (cm / m)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メートル法 (cm / m)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metrisch (cm / m)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Métrique (cm / m)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Métrico (cm / m)"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Métrico (cm / m)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "미터법 (cm / m)"
           }
         }
       }

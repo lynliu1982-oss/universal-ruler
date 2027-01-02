@@ -1,0 +1,80 @@
+name: Confirm Ruler 160 and 161 internal distribution
+on:
+  push:
+    branches: ['dot/guide-161']
+    paths: ['.github/workflows/verify-ruler-160-161.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Prepare API client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/pip" install --quiet "PyJWT[crypto]==2.10.1"
+      - name: Confirm processed Build 160 and 161 and internal group
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          "$RUNNER_TEMP/check/bin/python" -u - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+          import jwt
+          
+          KEY_ID = os.environ["ASC_KEY_ID"]
+          ISSUER = os.environ["ASC_ISSUER_ID"]
+          PRIV = os.environ["ASC_PRIVATE_KEY"]
+          APP_ID = "6842782412"
+          GROUP_ID = "6b9c8578-0846-4d78-9791-cddea037e2df"  # 万能尺 内部测试
+          VERSION = "160 and 161"
+          BASE = "https://api.appstoreconnect.apple.com"
+          
+          def token():
+              now = int(time.time())
+              return jwt.encode({"iss": ISSUER, "iat": now, "exp": now + 900, "aud": "appstoreconnect-v1"},
+                                PRIV, algorithm="ES256", headers={"kid": KEY_ID, "typ": "JWT"})
+          
+          def api(method, path, body=None):
+              req = urllib.request.Request(BASE + path, data=json.dumps(body).encode() if body is not None else None,
+                                           method=method, headers={"Authorization": "Bearer " + token(), "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read().decode()
+                  return r.status, (json.loads(raw) if raw else {})
+          
+          def safe_get(path):
+              for _ in range(3):
+                  try:
+                      return api("GET", path)[1]
+                  except Exception as e:
+                      print("GET retry", e)
+                      time.sleep(5)
+              return None
+          
+          pending = {"160","161"}
+          for _ in range(4):
+              for v in sorted(pending):
+                  rows = (safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]={v}&limit=5") or {}).get("data",[])
+                  if not rows:
+                      print(v,"waiting for build")
+                      continue
+                  b=rows[0]
+                  bid=b["id"]
+                  a=b["attributes"]
+                  print(v,a["processingState"],"expired",a["expired"])
+                  if a["processingState"]!="VALID" or a["expired"]: continue
+                  groups=safe_get(f"/v1/betaGroups/{GROUP_ID}/builds?limit=200")
+                  if groups is None: continue
+                  if any(g["id"]==bid for g in groups["data"]):
+                      print("Confirmed internal group",v)
+                      pending.remove(v)
+                  else:
+                      try:
+                          print(v,api("POST",f"/v1/betaGroups/{GROUP_ID}/relationships/builds",{"data":[{"type":"builds","id":bid}]})[0])
+                      except urllib.error.HTTPError as e: print(v,e.code)
+              if not pending: break
+              time.sleep(15)
+          if pending: sys.exit("Pending: "+str(pending))
+          PY

@@ -169,6 +169,14 @@ func rulerLineDistanceMm(y1: CGFloat, y2: CGFloat, pxPerMm: Double) -> Double {
     return Double(abs(y2 - y1)) / pxPerMm
 }
 
+/// 四分之一转的对齐规则：竖握可以使用任意一条边；平放仅接近零度。
+/// ±180° 属于同一方向，越过角度表示的边界不会重复触发对齐。
+func rulerLevelAligned(angle: Double, allowsQuarterTurns: Bool) -> Bool {
+    guard angle.isFinite else { return false }
+    let alignedAngle = allowsQuarterTurns ? (angle / 90).rounded() * 90 : 0
+    return abs(angle - alignedAngle) < 0.5
+}
+
 /// 当前设备的型号标识（`utsname.machine`，如 `iPhone17,2`）。
 func currentMachineIdentifier() -> String? {
     var systemInfo = utsname()
@@ -240,5 +248,16 @@ final class RulerModel: ObservableObject {
     func clearManual() {
         defaults.removeObject(forKey: kCalibratedPxPerMmKey)
         reload()
+    }
+}
+
+
+/// A local usage window, separate from the verified StoreKit entitlement.
+enum RulerAccessPolicy {
+    static let freeWindow: TimeInterval = 7 * 24 * 60 * 60
+
+    static func requiresSubscription(firstSeen: Date?, now: Date, isMember: Bool) -> Bool {
+        guard !isMember, let firstSeen else { return false }
+        return now.timeIntervalSince(firstSeen) >= freeWindow
     }
 }

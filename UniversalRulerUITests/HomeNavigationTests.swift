@@ -8,7 +8,7 @@ final class HomeNavigationTests: XCTestCase {
 
     private func launch(fixedOrder: Bool = true) {
         continueAfterFailure = false
-        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en"]
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en", "--ruler-ui-test"]
         if fixedOrder {
             app.launchArguments += ["-homeModuleOrder", "ar,height,phone,laser,level,protractor,object"]
         }
@@ -43,6 +43,35 @@ final class HomeNavigationTests: XCTestCase {
         XCTAssertTrue(back.waitForExistence(timeout: 10))
         back.tap()
         XCTAssertTrue(card("ar").waitForExistence(timeout: 8))
+    }
+
+    func testScreenRulerUnitSwitchUpdatesReadingAndRetainsSelection() {
+        launch()
+        center("phone").tap()
+        let units = app.buttons["screenRuler.units"]
+        let reading = app.staticTexts["screenRuler.distance"]
+        XCTAssertTrue(units.waitForExistence(timeout: 10))
+        XCTAssertTrue(units.isHittable)
+        XCTAssertTrue(reading.waitForExistence(timeout: 5))
+        let original = units.value as? String
+        XCTAssertTrue(original == "cm" || original == "in")
+        let next = original == "cm" ? "in" : "cm"
+        XCTAssertTrue(reading.label.hasSuffix(" " + (original ?? "")))
+        units.tap()
+        let updated = NSPredicate(format: "value == %@", next)
+        expectation(for: updated, evaluatedWith: units)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(reading.label.hasSuffix(" " + next))
+        app.buttons["Back"].firstMatch.tap()
+        XCTAssertTrue(card("ar").waitForExistence(timeout: 8))
+        center("phone").tap()
+        XCTAssertTrue(units.waitForExistence(timeout: 8))
+        XCTAssertEqual(units.value as? String, next)
+        XCTAssertTrue(reading.label.hasSuffix(" " + next))
+        units.tap()
+        expectation(for: NSPredicate(format: "value == %@", original ?? ""), evaluatedWith: units)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(reading.label.hasSuffix(" " + (original ?? "")))
     }
 
     func testSlideStartingOnCardsScrollsBothWaysWithoutMovingTiles() {
@@ -109,5 +138,46 @@ final class HomeNavigationTests: XCTestCase {
         let restore = center(moved)
         restore.press(forDuration: 0.75, thenDragTo: center(firstFour[2]))
         waitForY(moved, near: slots[3].midY)
+    }
+
+    func testSoftAndHardPaywallCloseVisibility() {
+        app.launchArguments = ["-AppleLanguages", "(en)", "--ruler-test-soft-paywall"]
+        app.launch()
+        let close = app.buttons["paywall.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 15))
+        close.tap()
+        XCTAssertTrue(card("ar").waitForExistence(timeout: 10))
+        app.terminate()
+        app.launchArguments = ["-AppleLanguages", "(en)", "--ruler-test-hard-paywall"]
+        app.launch()
+        XCTAssertTrue(app.buttons["Restore Purchases"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["paywall.close"].exists)
+    }
+
+    func testHeightDiagnosticsOnlyInHeightCameraWhenDeveloperModeIsOn() {
+        continueAfterFailure = false
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en", "--ruler-ui-test", "-developerMode", "YES"]
+        app.launch()
+        center("height").tap()
+        XCTAssertTrue(app.staticTexts["height.debug.status"].waitForExistence(timeout: 15))
+        app.terminate()
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en", "--ruler-ui-test", "-developerMode", "NO"]
+        app.launch()
+        center("height").tap()
+        XCTAssertTrue(app.navigationBars["Measure Height"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.staticTexts["height.debug.status"].exists)
+    }
+
+    func testPaywallShowsSubscriptionBenefits() {
+        continueAfterFailure = false
+        app.launchArguments = ["-AppleLanguages", "(en)", "-rulerLanguage", "en",
+                               "--ruler-ui-test", "--ruler-test-soft-paywall"]
+        app.launch()
+        let benefits = app.staticTexts["paywall.subscription.benefits"]
+        XCTAssertTrue(benefits.waitForExistence(timeout: 15))
+        XCTAssertEqual(benefits.label, "AR ruler, height, distance and more.")
+        let terms = app.staticTexts["paywall.subscription.terms"]
+        XCTAssertTrue(terms.waitForExistence(timeout: 5))
+        XCTAssertEqual(terms.label, "Use all tools free for 7 days.")
     }
 }

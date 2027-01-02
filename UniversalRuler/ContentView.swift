@@ -1,10 +1,10 @@
 import SwiftUI
 import AVKit
 import StoreKit
+import Security
 import UIKit
 import Photos
 import CoreImage
-import Security
 
 // All SwiftUI pages and strings rendered outside SwiftUI use this language selection.
 enum RulerLanguage {
@@ -86,7 +86,18 @@ struct ContentView: View {
     @AppStorage("rulerLanguage") private var language = ""
     @State private var showSettings = false
     private var appLocale: Locale { Locale(identifier: RulerLanguage.identifier(language)) }
-    @State private var showSubscriptions = false
+    private static var needsGuide: Bool {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--ruler-") }) { return false }
+        #endif
+        let defaults = UserDefaults.standard
+        return !defaults.bool(forKey: "guide.completed") ||
+            (defaults.bool(forKey: "developerMode") && defaults.bool(forKey: "guide.repeat"))
+    }
+    @State private var showingGuide = ContentView.needsGuide
+    @State private var showSubscriptions = ContentView.needsGuide
+    @State private var hardPaywall = false
+    @State private var checkedLaunchAccess = false
     @StateObject private var rulerSubscription = RulerSubscription()
 
     private enum HomeModule: String, CaseIterable {
@@ -310,6 +321,9 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active && dragging != nil { finishDrag(commit: false) }
+            if phase == .active && checkedLaunchAccess {
+                Task { await recheckExpiredAccess() }
+            }
         }
         .onDisappear {
             if dragging != nil { finishDrag(commit: false) }
@@ -367,9 +381,35 @@ struct ContentView: View {
             .navigationTitle("Universal Ruler")
             .toolbar(.hidden, for: .navigationBar)
             .fullScreenCover(isPresented: $showSubscriptions) {
-                RulerPaywall(store: rulerSubscription).environment(\.locale, appLocale)
+                Group {
+                if showingGuide {
+                    RulerGuide {
+                        await rulerSubscription.refreshAccess()
+                        UserDefaults.standard.set(true, forKey: "guide.completed")
+                        checkedLaunchAccess = true
+                        if rulerSubscription.active {
+                            showSubscriptions = false
+                        } else {
+                            hardPaywall = RulerAccessPolicy.requiresSubscription(
+                                firstSeen: RulerFirstUseStore.firstSeen(), now: Date(), isMember: false)
+                        }
+                        showingGuide = false
+                    }
+                } else {
+                    RulerPaywall(store: rulerSubscription, hard: $hardPaywall)
+                }
             }
+            .environment(\.locale, appLocale)
+            .interactiveDismissDisabled(showingGuide || hardPaywall)
+            }
+            .task { await checkLaunchAccess() }
             .task { await rulerSubscription.observe() }
+            .onChange(of: rulerSubscription.active) { _, active in
+                if active && showSubscriptions && !showingGuide {
+                    hardPaywall = false
+                    showSubscriptions = false
+                }
+            }
             .sheet(isPresented: $showSettings) {
                 RulerSettings(language: $language).environment(\.locale, appLocale)
             }
@@ -390,6 +430,46 @@ struct ContentView: View {
                 Spacer(minLength: 0)
                 headerActions
             }
+        }
+    }
+
+    @MainActor
+    private func checkLaunchAccess() async {
+        guard !checkedLaunchAccess else { return }
+        if showingGuide { _ = RulerFirstUseStore.firstSeen(); return }
+        await rulerSubscription.refreshAccess()
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--ruler-test-hard-paywall") || args.contains("--ruler-test-soft-paywall") {
+            checkedLaunchAccess = true
+            hardPaywall = args.contains("--ruler-test-hard-paywall")
+            showSubscriptions = true
+            return
+        }
+        if args.contains("--ruler-ui-test") {
+            checkedLaunchAccess = true
+            return
+        }
+        #endif
+        checkedLaunchAccess = true
+        let firstSeen = RulerFirstUseStore.firstSeen()
+        guard !rulerSubscription.active else { return }
+        hardPaywall = RulerAccessPolicy.requiresSubscription(
+            firstSeen: firstSeen, now: Date(), isMember: false)
+        showSubscriptions = true
+    }
+
+    @MainActor
+    private func recheckExpiredAccess() async {
+        await rulerSubscription.refreshAccess()
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ruler-ui-test") { return }
+        #endif
+        guard !rulerSubscription.active else { return }
+        if RulerAccessPolicy.requiresSubscription(firstSeen: RulerFirstUseStore.firstSeen(),
+                                                  now: Date(), isMember: false) {
+            hardPaywall = true
+            showSubscriptions = true
         }
     }
 
@@ -499,6 +579,8 @@ private struct DeveloperBadge: View {
 }
 
 private struct RulerSettings: View {
+    @AppStorage("guide.repeat") private var repeatGuide = false
+    @AppStorage("developerMode") private var diagnosticsEnabled = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var language: String
@@ -551,7 +633,17 @@ private struct RulerSettings: View {
                         Divider()
                         Toggle("Detect rectangles", isOn: $detect).frame(minHeight: 40)
                     }
-                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                    group("Developer mode", symbol: "hammer") {
+                    Toggle("Developer mode", isOn: $diagnosticsEnabled)
+                    if diagnosticsEnabled {
+                        Toggle("Guide.12", isOn: $repeatGuide)
+                        Divider()
+                        Text("AR Ruler").bold()
+                        Text(verbatim: ARMeasureModel.lastDiagnosticReport)
+                            .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                    }
+                }
+                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
                        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
                         Text(verbatim: "v\(version) (\(build))")
                             .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
@@ -719,7 +811,7 @@ private struct HeightMeasureView: View {
         }
         .ignoresSafeArea()
         .overlay(alignment: .topLeading) {
-            if developerMode { debugPanel.padding(.leading, 8) }
+            if developerMode { HeightReadout(debug: debug).padding(.leading, 8) }
         }
         .overlay(alignment: .bottom) {
             VStack(spacing: 10) {
@@ -849,35 +941,7 @@ private struct HeightMeasureView: View {
         }
     }
 
-    private var debugPanel: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: RulerLanguage.text("Status") + ": " + RulerLanguage.text(debug.state))
-            Text(verbatim: RulerLanguage.text("Person detection") + ": " + RulerLanguage.text(debug.pose))
-            Text(verbatim: RulerLanguage.text("Head and feet") + ": " + debug.points)
-            Text(verbatim: RulerLanguage.text("Depth") + ": " + debug.estimate + "  " + RulerLanguage.text("Highest value") + ": " + RulerLanguage.text(debug.height))
-            Text(verbatim: RulerLanguage.text("Samples (cm, oldest first)") + " \(debug.sampleValues.count)/\(debug.sampleLimit)")
-            HStack(spacing: 6) {
-                ForEach(0..<debug.sampleLimit, id: \.self) { index in
-                    VStack(spacing: 1) {
-                        Text("#\(index + 1)").font(.caption2)
-                        if debug.sampleValues.indices.contains(index) {
-                            Text(String(format: "%.1f", Double(debug.sampleValues[index] * 100)))
-                        } else {
-                            Text("—")
-                        }
-                    }
-                    .frame(width: 46)
-                }
-            }
-            Text(verbatim: RulerLanguage.text("Spread (cm)") + ": " + debug.spread)
-            Text(verbatim: debug.humanBox == nil ? RulerLanguage.text("No person in frame") : RulerLanguage.text("Person confidence") + " " + String(format: "%.2f", debug.humanConf))
-        }
-        .font(.system(size: 13, weight: .medium, design: .monospaced))
-        .foregroundStyle(.green)
-        .padding(7)
-        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-        .allowsHitTesting(false)
-    }
+
 }
 
 // A rounded guide, independent of the raw mask used by measureStanding.
@@ -2754,6 +2818,10 @@ private final class RulerSubscription: ObservableObject {
 
 private struct RulerPaywall: View {
     @ObservedObject var store: RulerSubscription
+    @Binding var hard: Bool
+    @State private var logoTaps = 0
+    @State private var lastLogoTap: TimeInterval = 0
+    @State private var showDebugDays = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var privacy = false
@@ -2769,16 +2837,25 @@ private struct RulerPaywall: View {
             ScrollView {
                 VStack(spacing: 8) {
                     HStack(spacing: 8) {
-                        Image("TapeMeasureLogo").resizable().scaledToFit()
-                            .frame(width: 40, height: 40)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .accessibilityHidden(true)
+                        Button {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            logoTaps = now - lastLogoTap < 2 ? logoTaps + 1 : 1
+                            lastLogoTap = now
+                            if logoTaps >= 7 { logoTaps = 0; showDebugDays = true }
+                        } label: {
+                            Image("TapeMeasureLogo").resizable().scaledToFit()
+                                .frame(width: 40, height: 40)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityLabel(Text("Universal Ruler"))
                         Text("Universal Ruler").font(.title2.bold()).minimumScaleFactor(0.7)
                         Spacer()
-                        Button { UsageCounter.shared.tap("paywall_close"); dismiss() } label: {
-                            Image(systemName: "xmark").font(.headline).foregroundStyle(.secondary)
-                                .frame(width: 44, height: 44).background(.white.opacity(0.64), in: Circle())
-                        }.accessibilityLabel(Text("Close"))
+                        if !hard || store.active {
+                            Button { UsageCounter.shared.tap("paywall_close"); dismiss() } label: {
+                                Image(systemName: "xmark").font(.headline).foregroundStyle(.secondary)
+                                    .frame(width: 44, height: 44).background(.white.opacity(0.64), in: Circle())
+                            }.accessibilityLabel(Text("Close")).accessibilityIdentifier("paywall.close")
+                        }
                     }
                     Spacer(minLength: 0)
                     Text("One App to\nMeasure It All")
@@ -2830,6 +2907,15 @@ private struct RulerPaywall: View {
             store.notice = nil
             await store.load()
         }
+        .confirmationDialog("开发者页面", isPresented: $showDebugDays, titleVisibility: .visible) {
+            Button("天数归零") { RulerFirstUseStore.setElapsedDays(0); hard = false }
+            Button("天数打满（7天）") { RulerFirstUseStore.setElapsedDays(7); hard = !store.active }
+            Button("减1天") { adjustDays(-1) }
+            Button("加1天") { adjustDays(1) }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text(String(format: "已用 %.2f 天", RulerFirstUseStore.elapsedDays()))
+        }
         .manageSubscriptionsSheet(isPresented: $manage)
         .onChange(of: manage) { _, showing in
             if !showing { Task { await store.load() } }
@@ -2848,6 +2934,12 @@ private struct RulerPaywall: View {
                 .toolbar { Button("Done") { privacy = false } }
             }
         }
+    }
+
+    private func adjustDays(_ change: Double) {
+        let days = max(0, RulerFirstUseStore.elapsedDays() + change)
+        RulerFirstUseStore.setElapsedDays(days)
+        hard = !store.active && days >= 7
     }
 
     private var actionTitle: LocalizedStringKey {
@@ -2873,10 +2965,19 @@ private struct RulerPaywall: View {
                 .contentShape(Capsule())
             }
             .disabled(store.busy)
+            Text("AR ruler, height, distance and more.")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(white: 0.18))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("paywall.subscription.benefits")
+            Text("Use all tools free for 7 days.")
+                .font(.footnote)
+                .foregroundStyle(Color(white: 0.26))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("paywall.subscription.terms")
             if store.active {
                 Text("Subscription active").font(.subheadline)
             } else if let product = store.product {
-                Text("Cancel anytime").font(.subheadline)
                 VStack(spacing: 2) {
                     if store.trial {
                         Text("After the 7-day trial, \(product.displayPrice)/week.")
@@ -2990,5 +3091,166 @@ final class UsageCounter {
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
         return f.string(from: date)
+    }
+}
+
+/// The local clock controls the paywall only; it never grants StoreKit entitlements.
+private enum RulerFirstUseStore {
+    private static let service = "com.lennywang1331.universalruler"
+    private static let account = "universalRuler.firstSeen.v1"
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: account]
+    }
+
+    static func firstSeen() -> Date? {
+        var q = query
+        q[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        if status == errSecSuccess, let data = item as? Data,
+           let seconds = Double(String(decoding: data, as: UTF8.self)), seconds.isFinite, seconds > 0 {
+            return Date(timeIntervalSince1970: seconds)
+        }
+        // Do not replace an inaccessible or corrupt item with a new date.
+        guard status == errSecItemNotFound else { return nil }
+        let now = Date()
+        var add = query
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        add[kSecValueData as String] = Data(String(now.timeIntervalSince1970).utf8)
+        let saved = SecItemAdd(add as CFDictionary, nil)
+        if saved == errSecDuplicateItem { return firstSeen() }
+        return saved == errSecSuccess ? now : nil
+    }
+
+    static func elapsedDays() -> Double {
+        guard let first = firstSeen() else { return 0 }
+        return max(0, Date().timeIntervalSince(first) / 86400)
+    }
+
+    static func setElapsedDays(_ days: Double) {
+        let stamp = Date().timeIntervalSince1970 - max(0, days) * 86400
+        let attributes: [String: Any] = [kSecValueData as String: Data(String(stamp).utf8)]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = query
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            add[kSecValueData as String] = Data(String(stamp).utf8)
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+}
+
+private struct HeightReadout: View {
+    let debug: HeightDebug
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: RulerLanguage.text("Status") + ": " + RulerLanguage.text(debug.state))
+                .accessibilityIdentifier("height.debug.status")
+            Text(verbatim: RulerLanguage.text("Person detection") + ": " + RulerLanguage.text(debug.pose))
+            Text(verbatim: RulerLanguage.text("Head and feet") + ": " + debug.points)
+            Text(verbatim: RulerLanguage.text("Depth") + ": " + debug.estimate + "  " + RulerLanguage.text("Highest value") + ": " + RulerLanguage.text(debug.height))
+            Text(verbatim: RulerLanguage.text("Samples (cm, oldest first)") + " \(debug.sampleValues.count)/\(debug.sampleLimit)")
+            HStack(spacing: 6) {
+                ForEach(0..<debug.sampleLimit, id: \.self) { index in
+                    VStack(spacing: 1) {
+                        Text("#\(index + 1)").font(.caption2)
+                        if debug.sampleValues.indices.contains(index) {
+                            Text(String(format: "%.1f", Double(debug.sampleValues[index] * 100)))
+                        } else {
+                            Text("—")
+                        }
+                    }
+                    .frame(width: 46)
+                }
+            }
+            Text(verbatim: RulerLanguage.text("Spread (cm)") + ": " + debug.spread)
+            Text(verbatim: debug.humanBox == nil ? RulerLanguage.text("No person in frame") : RulerLanguage.text("Person confidence") + " " + String(format: "%.2f", debug.humanConf))
+        }
+        .font(.system(size: 13, weight: .medium, design: .monospaced))
+        .foregroundStyle(.green)
+        .padding(7)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+        .allowsHitTesting(false)
+    }
+}
+
+private struct RulerGuide: View {
+    let finish: @MainActor () async -> Void
+    @State private var page = 0
+    @State private var finishing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let art = ["HomeSofa", "HomeHeight", "HomeLaser", "HomeChair", "HomeLevel"]
+    private let titles: [LocalizedStringKey] = ["Guide.0", "Guide.2", "Guide.4", "Guide.6", "Guide.8"]
+    private let details: [LocalizedStringKey] = ["Guide.1", "Guide.3", "Guide.5", "Guide.7", "Guide.9"]
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Text("Universal Ruler").font(.headline)
+                Spacer()
+                Text(verbatim: "\(page + 1) / 5").monospacedDigit().foregroundStyle(.secondary)
+            }.padding(.horizontal, 24)
+            TabView(selection: $page) {
+                ForEach(0..<5, id: \.self) { index in
+                    GeometryReader { box in
+                        ScrollView {
+                            VStack(spacing: 18) {
+                                artwork(index)
+                                    .frame(height: min(330, box.size.height * 0.51))
+                                    .padding(.bottom, 8)
+                                Text(titles[index]).font(.largeTitle.bold())
+                                Text(details[index]).font(.title3).foregroundStyle(.secondary)
+                                    .lineSpacing(4)
+                            }
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                            .frame(maxWidth: .infinity, minHeight: box.size.height)
+                        }.scrollBounceBehavior(.basedOnSize)
+                    }.tag(index)
+                }
+            }.tabViewStyle(.page(indexDisplayMode: .never)).disabled(finishing)
+            HStack(spacing: 7) {
+                ForEach(0..<5, id: \.self) { i in
+                    Capsule().fill(Color.primary.opacity(page == i ? 0.85 : 0.16))
+                        .frame(width: page == i ? 22 : 7, height: 7)
+                }
+            }.accessibilityHidden(true)
+            Button {
+                if page < 4 {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) { page += 1 }
+                } else if !finishing {
+                    finishing = true
+                    Task { await finish() }
+                }
+            } label: {
+                HStack {
+                    if finishing { ProgressView() }
+                    Text(page == 4 ? LocalizedStringKey("Guide.11") : LocalizedStringKey("Guide.10"))
+                    Image(systemName: "arrow.right")
+                }
+                .font(.headline).frame(maxWidth: .infinity, minHeight: 56)
+                .foregroundStyle(.black).background(Color.yellow, in: Capsule())
+            }.buttonStyle(.plain).disabled(finishing).padding(.horizontal, 24)
+        }
+        .padding(.vertical, 16).background { RulerBackdrop() }
+    }
+
+    private func artwork(_ index: Int) -> some View {
+        ZStack {
+            Circle().fill(.ultraThinMaterial)
+            if index == 4 {
+                VStack(spacing: 0) {
+                    Image(art[index]).resizable().scaledToFit()
+                    HStack(spacing: 8) {
+                        Image("HomeScreen").resizable().scaledToFit()
+                        Image("HomeAngle").resizable().scaledToFit()
+                    }
+                }.padding(12)
+            } else {
+                Image(art[index]).resizable().scaledToFit().padding(12)
+            }
+        }.shadow(color: .black.opacity(0.10), radius: 12, y: 8).accessibilityHidden(true)
     }
 }

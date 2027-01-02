@@ -20,6 +20,7 @@ import simd
 // 绝不用手机陀螺仪：圆盘只反映被测表面的状态，不是手机水平仪。
 
 struct ARMeasureView: View {
+    @AppStorage("developerMode") private var showDiagnostics = false
     @StateObject private var model: ARMeasureModel
 
     init(mode: ARMeasureMode = .length) {
@@ -31,7 +32,8 @@ struct ARMeasureView: View {
             ZStack {
                 ARViewContainer(model: model)
                 ZStack {
-                    ARReticleOverlayView(reticle: model.reticle, aimScreenPoint: model.aimScreenPoint)
+                    ARReticleOverlayView(reticle: model.reticle, aimScreenPoint: model.aimScreenPoint,
+                                          disc: model.lengthDisc, previewOnly: model.previewOnly)
                     ARSegmentLinesCanvas(lines: model.segmentLines)
                     AREndpointDotsOverlayView(dots: model.endpointDots)
                     ARLabelOverlaysView(overlays: model.labelOverlays)
@@ -91,6 +93,13 @@ struct ARMeasureView: View {
             VStack {
                 if model.mode != .laser {
                     MeasurementTopBar(clear: { model.clearAll() })
+                if showDiagnostics && model.mode == .length {
+                    Text(verbatim: model.diagnosticReport)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.green).padding(6)
+                        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+                        .allowsHitTesting(false)
+                }
                 }
 
                 // 提示 / 落点来源（测量时才显示）。
@@ -120,7 +129,7 @@ struct ARMeasureView: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(Color(red: 0.95, green: 0.65, blue: 0.1).opacity(0.9), in: Capsule())
-                        } else if model.reticle == nil && model.mode != .laser {
+                        } else if model.reticle == nil && !model.previewOnly && model.mode != .laser {
                             // 激光尺瞄点丢失时不切提示，底部距离框直接变灰（构建 124）。
                             Text("Move your phone and aim at a surface")
                                 .font(.system(size: 14))
@@ -225,6 +234,7 @@ struct ARMeasureView: View {
 
                             // 点按放点，按住拖动平移准星。
                             MeasurementPoint()
+                                .opacity(model.previewOnly ? 0.55 : 1)
                                 .gesture(
                                     DragGesture(minimumDistance: 0)
                                         .onChanged { value in
@@ -454,6 +464,8 @@ private func manualLengthDepth(frame: ARFrame, target: CGPoint, size: CGSize,
             }
         }
         guard nearby.count >= 6 else { return (nil, nil, nil, .ambiguous) }
+        // A low confidence center may veto the floor but never supplies a point.
+        if let raw = depthValue(atPixelX: x, y: y, depthMap: map) { nearby.append(raw) }
         return (nil, nil, nil, .missingCenter(near: nearby.min(), far: nearby.max()))
     }
     let camera = frame.camera
@@ -466,6 +478,40 @@ private func manualLengthDepth(frame: ARFrame, target: CGPoint, size: CGSize,
     let point = unprojectDepthPoint(pixelX: Float(pixel.x), pixelY: Float(pixel.y),
                                    depth: fit.depth, intrinsics: k, cameraTransform: camera.transform)
     return (point, fit.depth, fit.normal, fit.edge ? .edge : .plain)
+}
+
+/// Read the raw (not temporally smoothed) depth and confidence from one frame.
+private func measuredForegroundEdge(frame: ARFrame, aim: CGPoint, size: CGSize,
+                                    display: CGAffineTransform, hint: RulerEdgeHint?) -> (ArPoint, RulerEdgePixel)? {
+    guard let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
+    let map = data.depthMap
+    let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+    guard CVPixelBufferGetWidth(quality) == w, CVPixelBufferGetHeight(quality) == h,
+          CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+    guard CVPixelBufferLockBaseAddress(quality, .readOnly) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(quality, .readOnly) }
+    guard let z = CVPixelBufferGetBaseAddress(map),
+          let q = CVPixelBufferGetBaseAddress(quality) else { return nil }
+    let zs = CVPixelBufferGetBytesPerRow(map), qs = CVPixelBufferGetBytesPerRow(quality)
+    guard let pixel = foregroundEdgePixel(aim: aim, viewport: size, display: display,
+                                         width: w, height: h, hint: hint, read: { x, y in
+        let depth = z.load(fromByteOffset: y*zs + x*4, as: Float.self)
+        let confidence = q.load(fromByteOffset: y*qs + x, as: UInt8.self)
+        return (depth, confidence >= UInt8(ARConfidenceLevel.medium.rawValue))
+    }) else { return nil }
+    let camera = frame.camera
+    let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
+                                  imageSize: camera.imageResolution, depthSize: CGSize(width: w, height: h))
+    // Also bound the lateral offset at long range, where 12 pt can span many centimeters.
+    guard let center = reticleDepthPixel(screenPoint: aim, viewportSize: size, displayTransform: display,
+                                         depthSize: CGSize(width: w, height: h)) else { return nil }
+    let dx = (Float(pixel.x) - Float(center.x)) / k.columns.0.x
+    let dy = (Float(pixel.y) - Float(center.y)) / k.columns.1.y
+    guard simd_length(SIMD2<Float>(dx, dy)) * pixel.depth <= 0.04 else { return nil }
+    let point = unprojectDepthPoint(pixelX: pixel.x, pixelY: pixel.y, depth: pixel.depth,
+                                    intrinsics: k, cameraTransform: camera.transform)
+    return (point, pixel)
 }
 
 // MARK: - AR 会话协调器：每帧管线 + RealityKit 实体同步
@@ -483,7 +529,71 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     private var rulerAnchors: [UUID: ARAnchor] = [:]
     private var pointAnchors: [String: ARAnchor] = [:]  // protractor
     private var missingSince: TimeInterval?
+    private var checkReason = ""
+    private var surfaceTrack = RulerSurfaceTrack()
+
+    private func supportedSurface(_ frame: ARFrame, target: CGPoint, size: CGSize,
+                                display: CGAffineTransform, geometry: [HitCandidate],
+                                estimated: [HitCandidate], conflict: inout Bool) -> HitCandidate? {
+        checkReason = "No surface"
+        let real = geometry.min(by: { $0.distance < $1.distance })
+        guard let floor = real ?? estimated.min(by: { $0.distance < $1.distance }),
+              let normal = floor.normal, floor.distance <= 5 else { return nil }
+        checkReason = "Closer foreground"
+        if estimated.contains(where: { $0.distance < floor.distance - 0.035 }) {
+            conflict = true
+            return nil
+        }
+        checkReason = "No depth / confidence"
+        guard let data = frame.sceneDepth, let quality = data.confidenceMap else { return nil }
+        let map = data.depthMap
+        let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+        let dims = CGSize(width: w, height: h)
+        guard CVPixelBufferGetWidth(quality) == w, CVPixelBufferGetHeight(quality) == h,
+              let pixel = reticleDepthPixel(screenPoint: target, viewportSize: size,
+                  displayTransform: display, depthSize: dims),
+              CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(quality, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(quality, .readOnly) }
+        guard let z = CVPixelBufferGetBaseAddress(map),
+              let q = CVPixelBufferGetBaseAddress(quality) else { return nil }
+        let camera = frame.camera
+        let k = scaledDepthIntrinsics(cameraIntrinsics: camera.intrinsics,
+            imageSize: camera.imageResolution, depthSize: dims).inverse
+        let t = camera.transform
+        let origin = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let offset = simd_dot(normal, floor.position - origin)
+        checkReason = "Grazing angle"
+        guard abs(offset) > 0.08 else { return nil }
+        let x = Int(pixel.x.rounded()), y = Int(pixel.y.rounded())
+        let zs = CVPixelBufferGetBytesPerRow(map), qs = CVPixelBufferGetBytesPerRow(quality)
+        var support = FloorSupport()
+        for j in max(0, y-6)...min(h-1, y+6) {
+            for i in max(0, x-6)...min(w-1, x+6) {
+                let ray = k * SIMD3<Float>(Float(i), Float(j), 1)
+                let world = t * SIMD4<Float>(ray.x, -ray.y, -1, 0)
+                let direction = SIMD3<Float>(world.x, world.y, world.z)
+                guard let expected = surfaceDepth(normal: normal, offset: offset, ray: direction) else { return nil }
+                let depth = z.load(fromByteOffset: j*zs + i*4, as: Float.self)
+                let confidence = q.load(fromByteOffset: j*qs + i, as: UInt8.self)
+                support.add(dx: i-x, dy: j-y, depth: depth, expected: expected,
+                            trusted: confidence >= UInt8(ARConfidenceLevel.medium.rawValue))
+            }
+        }
+        checkReason = support.report
+        conflict = support.hasConflict
+        if real == nil {
+            // No known geometry: require both a measured center and full support.
+            return support.verified && support.compactVerified ? floor : nil
+        }
+        let vertical = abs(normal.y) < 0.15
+        return support.verified || (vertical && support.compactVerified) ? floor : nil
+    }
+
     private var lastDiagnostic: TimeInterval = 0
+    private var previousFrameTime: TimeInterval?
+    private var maxIntervalMS = 0
     private let diagnostics = Logger(subsystem: "com.lennywang1331.universalruler", category: "ARLength")
 
     // 自动识别（矩形）：Vision 在后台队列跑，结果带时间戳存下来，
@@ -509,6 +619,12 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
 
         let camera = frame.camera
         guard case .normal = camera.trackingState else {
+            surfaceTrack = RulerSurfaceTrack()
+            if model.mode == .length && UserDefaults.standard.bool(forKey: "developerMode") {
+                let message = String(describing: camera.trackingState)
+                if model.diagnosticReport != message { model.diagnosticReport = message }
+                ARMeasureModel.lastDiagnosticReport = message
+            }
             if model.mode == .length {
                 model.suspendLengthTracking()
                 rootAnchor?.isEnabled = false
@@ -519,6 +635,10 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             updateProtractorDiscs(arView: arView)
             return
         }
+        if let previousFrameTime, frame.timestamp > previousFrameTime {
+            maxIntervalMS = max(maxIntervalMS, Int((frame.timestamp - previousFrameTime) * 1000))
+        }
+        previousFrameTime = frame.timestamp
         let cameraTransform = camera.transform
         let cameraPosition = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
         let screenPoint = model.currentReticleScreenPoint()
@@ -530,6 +650,7 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
             ? RulerProjection(camera: camera, orientation: orientation, size: viewSize) : nil
         if let projection {
             guard syncPointAnchors(frame: frame, projection: projection) else {
+                surfaceTrack = RulerSurfaceTrack()
                 rootAnchor?.isEnabled = false
                 return
             }
@@ -593,8 +714,47 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
         }
         let geometryHits = hits(.existingPlaneGeometry)
             .map(hitCandidate(type: .existingPlaneGeometry, cameraPosition: cameraPosition))
-        let estimatedHits = hits(.estimatedPlane)
+        var estimatedHits = hits(.estimatedPlane)
             .map(hitCandidate(type: .estimatedPlane, cameraPosition: cameraPosition))
+
+        checkReason = String(describing: evidence)
+        let nearest = (geometryHits + estimatedHits).min { $0.distance < $1.distance }
+        var conflict = false
+        if projection != nil, depthPoint == nil, let nearest,
+           !evidence.permits(forwardDepth(nearest.position, cameraTransform: cameraTransform)),
+           let surface = supportedSurface(frame, target: screenPoint, size: viewSize,
+                                          display: displayTransform, geometry: geometryHits,
+                                          estimated: estimatedHits, conflict: &conflict) {
+            // Draw verified geometry immediately. Only the third consecutive observation
+            // can enter the usual placement stability and endpoint checks.
+            estimatedHits = geometryHits.isEmpty ? [surface] : []
+            evidence = surfaceTrack.observe(surface, time: frame.timestamp)
+        } else {
+            if conflict { evidence = .conflict }
+            surfaceTrack = RulerSurfaceTrack()
+        }
+
+        // Compare the foreground with the center before committing to either.
+        // A successful center fit can be the floor on the far side of a corner.
+        if let projection, model.depthSupported {
+            let hint = model.foregroundHint(at: frame.timestamp, cameraTransform: cameraTransform,
+                                            project: projection.project)
+            let rayZ = nearest.map { forwardDepth($0.position, cameraTransform: cameraTransform) }
+            let fallback = evidence.needsEdgeSearch(rayDepth: rayZ)
+            let splitCenter = depthPoint != nil && evidence == .edge
+            if fallback || splitCenter || hint != nil,
+               let (point, pixel) = measuredForegroundEdge(frame: frame, aim: screenPoint, size: viewSize,
+                                                          display: displayTransform, hint: hint),
+               pixel.preferred(over: fallback ? nil : (depthZ ?? rayZ), aim: screenPoint, hint: hint) {
+                depthPoint = point
+                depthZ = pixel.depth
+                depthNormal = nil
+                evidence = .foregroundEdge(screen: pixel.screen)
+                let state = pixel.confirmedWithoutBackground ? "Reconfirmed" :
+                    (hint?.matches(pixel) == true ? "Lock" : "Acquire")
+                checkReason = state + String(format: " edge %.1f pt · ", Double(pixel.screen.distance(to: screenPoint))) + checkReason
+            }
+        }
 
         // Resolve the measured point and project it in the shared camera viewport.
         // 端点吸附（构建 31）：吸附目标只剩用户自己标过的点，系统不再
@@ -616,12 +776,19 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
                 return arView.project(point)
             }
         )
-        if projection != nil, frame.timestamp - lastDiagnostic > 0.5 {
+        if projection != nil, frame.timestamp - lastDiagnostic > 0.20 {
             lastDiagnostic = frame.timestamp
+            defer { maxIntervalMS = 0 }
             let lag = Int((ProcessInfo.processInfo.systemUptime - frame.timestamp) * 1000)
             let source = model.reticle?.source.label ?? "unresolved"
             let rayZ = (geometryHits + estimatedHits).map { forwardDepth($0.position, cameraTransform: cameraTransform) }.min() ?? 0
             let snapped = model.reticle?.snapKind == .endpoint
+            if UserDefaults.standard.bool(forKey: "developerMode") {
+                let values = String(format: "Z %.3f m · ray %.3f m · %d ms", depthZ ?? 0, rayZ, lag)
+                let report = "\(model.placementStatus) · \(source) · \(surfaceTrack.count)/3\n\(values) · Δmax \(maxIntervalMS) ms\n\(checkReason)"
+                model.diagnosticReport = report
+                ARMeasureModel.lastDiagnosticReport = report
+            }
             diagnostics.debug("frame=\(frame.timestamp) ageMs=\(lag) z=\(depthZ ?? 0) rayZ=\(rayZ) source=\(source, privacy: .public) snap=\(snapped)")
         }
 
@@ -723,12 +890,14 @@ private final class ARCoordinator: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        surfaceTrack = RulerSurfaceTrack()
         model.suspendLengthTracking()
         model.clearReticle()
         model.setMessage("Reopen AR to try again")
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        surfaceTrack = RulerSurfaceTrack()
         model.suspendLengthTracking()
         model.clearReticle()
         model.setMessage("AR interrupted")
@@ -1349,25 +1518,41 @@ struct ARReticleOverlayView: View {
     let reticle: ReticleState?
     let aimScreenPoint: CGPoint
 
+    var disc: RulerDisc? = nil
+    var previewOnly = false
+
     var body: some View {
-        if let reticle {
+        if let shape = disc ?? reticle.map({ RulerDisc(diameter: $0.diameter, ratio: $0.discRatio, rotation: $0.rotation) }) {
+            let center = reticle?.screenPoint ?? aimScreenPoint
             Ellipse()
                 .stroke(.white, lineWidth: 3)
                 .shadow(color: .black.opacity(0.85), radius: 2)
-                .frame(width: reticle.diameter, height: max(reticle.diameter * CGFloat(reticle.discRatio), 4))
-                .rotationEffect(.radians(reticle.rotation))
-                .position(reticle.screenPoint)
-            if reticle.snapKind != .none {
+                .frame(width: shape.diameter, height: max(shape.diameter * CGFloat(shape.ratio), 4))
+                .rotationEffect(.radians(shape.rotation))
+                .position(center)
+            if previewOnly {
+                let edge = reticle?.source == .foregroundEdge && reticle?.snapKind == SnapKind.none
+                Circle().strokeBorder(edge ? Color.yellow : Color.white, lineWidth: edge ? 2 : 1.5)
+                    .frame(width: edge ? 9 : 7, height: edge ? 9 : 7)
+                    .shadow(color: .black, radius: 1)
+                    .position(center)
+            } else if let reticle, reticle.source == .foregroundEdge, reticle.snapKind == .none {
+                Circle()
+                    .fill(.yellow)
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(.black.opacity(0.7), lineWidth: 1))
+                    .position(center)
+            } else if let reticle, reticle.snapKind != .none {
                 Circle()
                     .fill(.green)
                     .frame(width: 10, height: 10)
-                    .position(reticle.screenPoint)
+                    .position(center)
             } else {
                 Circle()
                     .fill(.white)
                     .frame(width: 8, height: 8)
                     .overlay(Circle().stroke(.black.opacity(0.65), lineWidth: 1))
-                    .position(reticle.screenPoint)
+                    .position(center)
             }
         } else {
             ZStack {

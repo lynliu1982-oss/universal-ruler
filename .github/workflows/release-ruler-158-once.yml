@@ -1,0 +1,293 @@
+name: Universal Ruler Build 158 signed release
+on:
+  push:
+    branches: ['dot/membership-gate-158']
+    paths: ['.github/workflows/release-ruler-158-once.yml']
+permissions:
+  contents: read
+concurrency:
+  group: universal-ruler-build-158
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    needs: ui
+    timeout-minutes: 38
+    # Xcode version selection: same verified approach as the shared workflow —
+    # Use standard macOS 26 ARM64 capacity after Intel runner cancelled without steps.
+    # The "Show Xcode version" step below prints the exact version used so
+    # every run is traceable; if a future Xcode breaks the build, pin with
+    # `sudo xcode-select -s /Applications/Xcode_<ver>.app` in that step.
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout app code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Show Xcode version
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+
+      - name: Prepare Metal compiler
+        run: |
+          set -euo pipefail
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+
+      - name: Install signing certificate
+        env:
+          P12_BASE64: ${{ secrets.SIGNING_CERT_P12 }}
+          P12_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain-db
+          security create-keychain -p "$P12_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$P12_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$P12_BASE64" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security import $RUNNER_TEMP/cert.p12 -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+      - name: Install provisioning profile
+        env:
+          PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
+          ls -l "$HOME/Library/MobileDevice/Provisioning Profiles/"
+
+      - name: Write ExportOptions.plist
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>Z7Q6D9UZ85</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.lennywang1331.universalruler</key>
+              <string>Universal Ruler Distribution</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$RUNNER_TEMP/ExportOptions.plist"
+
+      - name: Install App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          # xcodebuild / Xcode convention: ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          # Plain <KEY_ID>.p8 copy in the same dir (same key, alternate name).
+          printf '%s' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/${ASC_KEY_ID}.p8
+          # xcrun altool looks the key up as ~/private_keys/AuthKey_<KEY_ID>.p8
+          # (this is the location the shared workflow uses); keep both copies.
+          mkdir -p ~/private_keys
+          printf '%s' "$ASC_PRIVATE_KEY" > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          ls -l ~/.appstoreconnect/private_keys/ ~/private_keys/
+
+      - name: Archive
+        run: |
+          set -euo pipefail
+          xcodebuild -project UniversalRuler.xcodeproj \
+            -scheme UniversalRuler \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/UniversalRuler.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM=Z7Q6D9UZ85 \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="Universal Ruler Distribution" \
+            archive
+
+      - name: Export IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/UniversalRuler.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+          ls -lh "$RUNNER_TEMP/export/"
+
+      - name: Upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          IPA=$(ls "$RUNNER_TEMP/export"/*.ipa | head -n 1)
+          python3 - "$IPA" <<'PY'
+          import sys, zipfile, plistlib
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = [n for n in z.namelist() if n.startswith("Payload/") and n.count("/") == 2 and n.endswith(".app/Info.plist")]
+              assert len(names) == 1
+              p = plistlib.loads(z.read(names[0]))
+              assert p["CFBundleIdentifier"] == "com.lennywang1331.universalruler"
+              assert p["CFBundleVersion"] == "158"
+              print("Verified Universal Ruler 158 IPA")
+          PY
+          echo "Uploading $IPA"
+          if ! xcrun altool --upload-app -f "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" -t ios 2>&1 | tee "$RUNNER_TEMP/altool.log"; then
+            echo "::error::altool upload failed — see log above"
+            tail -n 50 "$RUNNER_TEMP/altool.log"
+            exit 1
+          fi
+          echo "Upload finished"
+
+
+  verify:
+    needs: build-ios
+    runs-on: ubuntu-latest
+    timeout-minutes: 42
+    steps:
+      - name: Prepare API client
+        run: |
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/pip" install --quiet "PyJWT[crypto]==2.10.1"
+      - name: Confirm processed Build 158 and internal group
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          "$RUNNER_TEMP/check/bin/python" -u - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+          import jwt
+          
+          KEY_ID = os.environ["ASC_KEY_ID"]
+          ISSUER = os.environ["ASC_ISSUER_ID"]
+          PRIV = os.environ["ASC_PRIVATE_KEY"]
+          APP_ID = "6842782412"
+          GROUP_ID = "6b9c8578-0846-4d78-9791-cddea037e2df"  # 万能尺 内部测试
+          VERSION = "158"
+          BASE = "https://api.appstoreconnect.apple.com"
+          
+          def token():
+              now = int(time.time())
+              return jwt.encode({"iss": ISSUER, "iat": now, "exp": now + 900, "aud": "appstoreconnect-v1"},
+                                PRIV, algorithm="ES256", headers={"kid": KEY_ID, "typ": "JWT"})
+          
+          def api(method, path, body=None):
+              req = urllib.request.Request(BASE + path, data=json.dumps(body).encode() if body is not None else None,
+                                           method=method, headers={"Authorization": "Bearer " + token(), "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read().decode()
+                  return r.status, (json.loads(raw) if raw else {})
+          
+          def safe_get(path):
+              for _ in range(3):
+                  try:
+                      return api("GET", path)[1]
+                  except Exception as e:
+                      print("GET retry", e)
+                      time.sleep(5)
+              return None
+          
+          def read_build():
+              data = safe_get(f"/v1/builds?filter[app]={APP_ID}&filter[version]=158&limit=5") or {}
+              return next((item for item in data.get('data',[]) if item['attributes']['version']=='158'),None)
+          
+          def group_status(bid):
+              group = safe_get(f"/v1/betaGroups/{GROUP_ID}/builds?limit=200") or {}
+              detail = safe_get(f"/v1/builds/{bid}/buildBetaDetail") or {}
+              state = detail.get("data",{}).get("attributes",{}).get("internalBuildState")
+              member = any(x["id"]==bid for x in group.get("data",[]))
+              print("Ruler 158 internal state",state,"member",member)
+              return state,member
+          
+          for attempt in range(90):
+              item = read_build()
+              if item:
+                  state = item["attributes"].get("processingState")
+                  print("Ruler 158 build",state)
+                  if state == "VALID": break
+                  if state in ["FAILED","INVALID"]: sys.exit("Build failed validation")
+              if attempt%4 == 0:
+                  d = safe_get(f"/v1/apps/{APP_ID}/buildUploads?limit=50") or {}
+                  for upload in d.get('data',[]):
+                      a = upload["attributes"]
+                      if str(a.get("cfBundleVersion"))!="158": continue
+                      status = (a.get("state") or {}).get("state")
+                      print("Ruler 158 upload state",status)
+                      if status == "FAILED":
+                          for e in a["state"].get("errors") or []:
+                              print("Ruler 158 error",e.get("code"),str(e.get("description"))[:250])
+                          sys.exit("Apple delivery failed")
+              time.sleep(20)
+          else:
+              sys.exit("Apple still processing")
+          assert not item['attributes'].get('expired'), 'Build expired'
+          bid = item['id']
+          for retry in range(30):
+              state,member = group_status(bid)
+              if state == "IN_BETA_TESTING" and member:
+                  print("Verified internal group for build 158")
+                  break
+              if not member and retry in [0,8,16]:
+                  try:
+                      response = api("POST",f"/v1/betaGroups/{GROUP_ID}/relationships/builds",{"data":[{"type":"builds","id":bid}]})
+                      print("Ruler 158 assignment",response[0])
+                  except urllib.error.HTTPError as e: print("Ruler 158 group response",e.code)
+              time.sleep(10)
+          else:
+              sys.exit("Internal status not confirmed")
+          PY
+
+  ui:
+    runs-on: macos-26
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare an iOS simulator
+        run: |
+          set -euo pipefail
+          XCODE=$(python3 -c 'import glob, re; apps=[x for x in glob.glob("/Applications/Xcode_26*.app") if re.search(r"Xcode_26(\.\d+)*\.app$",x)];print(max(apps,key=lambda s:tuple(map(int,re.findall(r"\d+",s)))))')
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          if ! xcrun metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; items=[v for v in json.load(sys.stdin)["runtimes"] if v["isAvailable"] and v["name"].startswith("iOS 26.")]; print(max(items,key=lambda r:tuple(int(x) for x in r["version"].split(".")))["identifier"])')
+          SIM=$(xcrun simctl create "Ruler iPhone 13 Pro" com.apple.CoreSimulator.SimDeviceType.iPhone-13-Pro "$RUNTIME")
+          echo "Using runtime $RUNTIME"
+          xcrun simctl list devices | grep "$SIM"
+          echo "SIM=$SIM" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM" || true
+      - name: Compile Ruler and the actual UI test runner
+        run: |
+          set -euo pipefail
+          xcodebuild build-for-testing -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -quiet
+      - name: Confirm simulator boot
+        run: xcrun simctl bootstatus "$SIM" -b
+      - name: Prelaunch app so the first test gets a warm simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl install "$SIM" "$RUNNER_TEMP/build/Build/Products/Debug-iphonesimulator/UniversalRuler.app"
+          xcrun simctl launch "$SIM" com.lennywang1331.universalruler
+          sleep 18
+          xcrun simctl terminate "$SIM" com.lennywang1331.universalruler || true
+      - name: Run home gestures, screen ruler units, and all unit tests
+        run: |
+          set -euo pipefail
+          xcodebuild test-without-building -scheme UniversalRuler -project UniversalRuler.xcodeproj -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNNER_TEMP/build" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 -only-testing:UniversalRulerUITests -only-testing:UniversalRulerTests -retry-tests-on-failure -test-iterations 2
